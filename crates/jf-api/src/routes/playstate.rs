@@ -83,11 +83,84 @@ async fn data_dto(state: &AppState, v: &Viewer, id: JfId) -> ApiResult<Json<Valu
 /// The item's user data after a change, also pushed to the user's other
 /// devices.
 async fn changed(state: &AppState, v: &Viewer, id: JfId) -> ApiResult<Json<Value>> {
+    changed_because(state, v, id, "UpdateUserData").await
+}
+
+async fn changed_because(
+    state: &AppState,
+    v: &Viewer,
+    id: JfId,
+    reason: &str,
+) -> ApiResult<Json<Value>> {
     let dto = data_dto(state, v, id).await?;
     if let Some(user) = v.user {
         state.hub.user_data_changed(user, dto.0.clone()).await;
+        user_data_saved(state, user, id, &dto.0, reason).await;
     }
     Ok(dto)
+}
+
+/// The "user data saved" webhook: played, favourite, position.
+async fn user_data_saved(state: &AppState, user: JfId, id: JfId, dto: &Value, reason: &str) {
+    use jf_webhook::{Data, NotificationType};
+    if !crate::events::wanted(state, NotificationType::UserDataSaved).await {
+        return;
+    }
+    let (Ok(Some(u)), Ok(Some(item))) = (state.db.user_by_id(user).await, state.db.item(id).await)
+    else {
+        return;
+    };
+    let mut d = Data::new(NotificationType::UserDataSaved);
+    crate::events::add_item(state, &mut d, &item).await;
+    crate::events::add_user(&mut d, &u);
+    d.set("SaveReason", reason);
+    d.set("Played", dto["Played"].as_bool().unwrap_or(false));
+    d.set("IsFavorite", dto["IsFavorite"].as_bool().unwrap_or(false));
+    d.set("PlayCount", dto["PlayCount"].as_i64().unwrap_or(0));
+    d.set(
+        "PlaybackPositionTicks",
+        dto["PlaybackPositionTicks"].as_i64().unwrap_or(0),
+    );
+    d.opt("Rating", dto["Rating"].as_f64());
+    d.opt("Likes", dto["Likes"].as_bool());
+    crate::events::emit(state, d).await;
+}
+
+/// The playback webhooks: started, progress, stopped.
+async fn playback_webhook(
+    s: &AppState,
+    auth: &Authed,
+    kind: jf_webhook::NotificationType,
+    item: JfId,
+    r: &PlaybackReport,
+    played_to_completion: Option<bool>,
+) {
+    use jf_webhook::Data;
+    if !crate::events::wanted(s, kind).await {
+        return;
+    }
+    let Some((user, session)) = auth.user.as_ref() else {
+        return;
+    };
+    let Ok(Some(item)) = s.db.item(item).await else {
+        return;
+    };
+    // Theme songs and trailers aren't playback anyone wants to hear about.
+    if item.extra_type.is_some() {
+        return;
+    }
+    let mut d = Data::new(kind);
+    crate::events::add_item(s, &mut d, &item).await;
+    crate::events::add_playback(
+        &mut d,
+        r.position_ticks.unwrap_or(0),
+        r.is_paused,
+        r.play_method.as_deref(),
+    );
+    d.opt("MediaSourceId", r.media_source_id.clone());
+    crate::events::add_session(&mut d, user, session);
+    d.opt("PlayedToCompletion", played_to_completion);
+    crate::events::emit(s, d).await;
 }
 
 async fn set_played(
@@ -366,6 +439,7 @@ pub struct PlaybackReport {
     pub audio_stream_index: Option<i32>,
     pub subtitle_stream_index: Option<i32>,
     pub is_paused: bool,
+    pub play_method: Option<String>,
     pub event_name: Option<String>,
     pub failed: bool,
 }
@@ -441,6 +515,15 @@ async fn playing(
     if let Some((user, item)) = report_target(&s, &auth, &r).await? {
         log_event(&s, &auth, user, item, PlayEventKind::Start, Some(&r)).await;
         s.sessions.started(&auth, item, &r).await;
+        playback_webhook(
+            &s,
+            &auth,
+            jf_webhook::NotificationType::PlaybackStart,
+            item,
+            &r,
+            None,
+        )
+        .await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -468,6 +551,15 @@ async fn progress(
             log_event(&s, &auth, user, item, k, Some(&r)).await;
         }
         s.sessions.progress(&auth, item, &r).await;
+        playback_webhook(
+            &s,
+            &auth,
+            jf_webhook::NotificationType::PlaybackProgress,
+            item,
+            &r,
+            None,
+        )
+        .await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -499,8 +591,17 @@ async fn stopped(
             PlayEventKind::Stop
         };
         log_event(&s, &auth, user, item, kind, Some(&r)).await;
+        playback_webhook(
+            &s,
+            &auth,
+            jf_webhook::NotificationType::PlaybackStop,
+            item,
+            &r,
+            Some(played),
+        )
+        .await;
         let v = viewer(&auth, None)?;
-        let _ = changed(&s, &v, item).await;
+        let _ = changed_because(&s, &v, item, "PlaybackFinished").await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

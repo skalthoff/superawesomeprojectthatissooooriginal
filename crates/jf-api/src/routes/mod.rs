@@ -15,6 +15,10 @@ mod playback;
 mod playlists;
 pub(crate) mod playstate;
 pub(crate) mod quickconnect;
+
+/// The named configuration that holds webhook settings, in the Webhook
+/// plugin's shape.
+pub(crate) const WEBHOOK_CONFIG: &str = "webhook";
 mod recommend;
 pub(crate) mod sessions;
 mod socket;
