@@ -13,6 +13,8 @@ pub fn router() -> Router<AppState> {
         .route("/system/info/public", get(public_info))
         .route("/system/info", get(info))
         .route("/system/ping", get(ping).post(ping))
+        .route("/system/endpoint", get(endpoint))
+        .route("/playback/bitratetest", get(bitrate_test))
         .route("/health", get(health))
 }
 
@@ -27,6 +29,66 @@ async fn health(State(state): State<AppState>) -> (StatusCode, &'static str) {
             (StatusCode::SERVICE_UNAVAILABLE, "Unhealthy")
         }
     }
+}
+
+/// `GET /System/Endpoint`: is the caller on the local network? Jellyfin
+/// Web asks this before changing playback quality, and keeps separate
+/// quality settings for home and away.
+async fn endpoint(
+    State(state): State<AppState>,
+    _auth: Authed,
+    parts: axum::http::request::Parts,
+) -> Json<Value> {
+    let ip = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| crate::network::client_ip(c.0.ip(), &parts.headers, &state.config.known_proxies));
+    // No connection info means an in-process call (tests): local.
+    let in_network = ip.is_none_or(crate::network::is_local);
+    let is_local = ip.is_none_or(|ip| ip.is_loopback());
+    Json(json!({ "IsLocal": is_local, "IsInNetwork": in_network }))
+}
+
+/// `GET /Playback/BitrateTest?Size=n`: `n` bytes that don't compress, for
+/// the clients' speed test (Jellyfin Web's "Auto" quality).
+async fn bitrate_test(_auth: Authed, q: crate::query::Q) -> axum::response::Response {
+    const MAX: u64 = 100 * 1024 * 1024;
+    const CHUNK: u64 = 64 * 1024;
+    let size = q.int::<u64>("Size").unwrap_or(102_400).min(MAX);
+    // xorshift: cheap bytes that no proxy can compress.
+    let chunks = futures_util::stream::unfold(
+        (size, 0x9E37_79B9_7F4A_7C15u64),
+        |(left, mut x)| async move {
+            if left == 0 {
+                return None;
+            }
+            let n = left.min(CHUNK) as usize;
+            let mut buf = Vec::with_capacity(n + 8);
+            while buf.len() < n {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+            buf.truncate(n);
+            Some((Ok::<_, std::io::Error>(buf), (left - n as u64, x)))
+        },
+    );
+    let mut resp = axum::response::Response::new(axum::body::Body::from_stream(chunks));
+    let h = resp.headers_mut();
+    h.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/octet-stream"),
+    );
+    h.insert(
+        axum::http::header::CONTENT_LENGTH,
+        axum::http::HeaderValue::from(size),
+    );
+    h.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    resp
 }
 
 /// Best guess at the address clients reached us on.
