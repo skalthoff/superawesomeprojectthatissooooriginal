@@ -13,6 +13,9 @@ jf-service.workspace = true
 jf-subtitles.workspace = true
 image.workspace = true
 md-5.workspace = true
+pbkdf2.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 argon2.workspace = true
 axum.workspace = true
 chrono.workspace = true
@@ -27,6 +30,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
+tokio-tungstenite = "0.29"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tempfile = "3"
 image.workspace = true
 

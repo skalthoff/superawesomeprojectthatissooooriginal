@@ -33,8 +33,17 @@ async fn authenticate_by_name(
         .user_by_name(name.trim())
         .await?
         .ok_or(ApiError::Unauthorized)?;
-    if !verify_password(&user, pw).await? {
+    if !verify_password(&user, pw.clone()).await? {
         return Err(ApiError::Unauthorized);
+    }
+    // An imported Jellyfin hash is replaced with Argon2 on first login.
+    if user
+        .password_hash
+        .as_deref()
+        .is_some_and(crate::auth::is_legacy_hash)
+    {
+        let hash = crate::auth::hash_password(pw).await?;
+        state.db.set_password_hash(user.id, Some(&hash)).await?;
     }
     if user.policy.get("IsDisabled").and_then(Value::as_bool) == Some(true) {
         return Err(ApiError::Forbidden);
@@ -132,6 +141,10 @@ async fn user_by_id(
 async fn logout(State(state): State<AppState>, auth: Authed) -> ApiResult<StatusCode> {
     if let Some((_, session)) = auth.user {
         state.db.delete_session(&session.token).await?;
+        state
+            .hub
+            .close_session(&crate::hub::session_id(&session.token))
+            .await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

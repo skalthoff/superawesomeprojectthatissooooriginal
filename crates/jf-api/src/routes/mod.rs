@@ -5,7 +5,8 @@ mod library;
 mod localization;
 mod playback;
 pub(crate) mod playstate;
-mod sessions;
+pub(crate) mod sessions;
+mod socket;
 mod startup;
 pub(crate) mod subtitles;
 mod system;
@@ -32,6 +33,7 @@ pub fn router() -> Router<AppState> {
         .merge(images::router())
         .merge(playback::router())
         .merge(subtitles::router())
+        .merge(socket::router())
         // Not implemented yet, but asked for by clients during setup and
         // login. Answer with "off" / "empty" rather than 404.
         .route("/quickconnect/enabled", get(|| async { axum::Json(false) }))

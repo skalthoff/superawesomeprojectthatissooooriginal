@@ -21,6 +21,8 @@ pub struct AppState {
     pub subtitles: jf_subtitles::extract::Extractor,
     /// What each device is playing now.
     pub sessions: crate::live::LiveSessions,
+    /// Open `/socket` connections.
+    pub hub: crate::hub::Hub,
 }
 
 impl AppState {
@@ -29,8 +31,12 @@ impl AppState {
         let default_name = hostname();
         let settings = db.server_settings(&default_name).await?;
         let prober = Prober::new(&config.ffprobe, config.probe_concurrency);
+        let refresher = Refresher::new(db.clone(), prober);
+        let hub = crate::hub::Hub::default();
+        hub.follow_refreshes(&refresher);
         Ok(Self {
-            refresher: Refresher::new(db.clone(), prober),
+            refresher,
+            hub,
             sessions: crate::live::LiveSessions::default(),
             subtitles: jf_subtitles::extract::Extractor::new(&config.ffmpeg, &config.cache_dir),
             db,

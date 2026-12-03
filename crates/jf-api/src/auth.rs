@@ -280,6 +280,9 @@ pub async fn verify_password(user: &User, password: String) -> Result<bool, ApiE
         return Ok(password.is_empty());
     };
     run_hashing(move || {
+        if is_legacy_hash(&hash) {
+            return verify_jellyfin_hash(&hash, &password);
+        }
         PasswordHash::new(&hash)
             .map(|h| {
                 Argon2::default()
@@ -291,6 +294,60 @@ pub async fn verify_password(user: &User, password: String) -> Result<bool, ApiE
     .await
 }
 
+/// A hash imported from Jellyfin (`$PBKDF2-SHA512$iterations=…$salt$hash`).
+/// Logging in with one upgrades it to Argon2.
+pub fn is_legacy_hash(hash: &str) -> bool {
+    hash.starts_with("$PBKDF2$") || hash.starts_with("$PBKDF2-SHA512$")
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// Upstream's `CryptographyProvider.Verify`: PBKDF2 with SHA-1 (32-byte
+/// output) or SHA-512 (64-byte output) over the UTF-8 password.
+fn verify_jellyfin_hash(stored: &str, password: &str) -> bool {
+    let mut parts = stored.split('$').skip(1);
+    let Some(id) = parts.next() else {
+        return false;
+    };
+    let rest: Vec<&str> = parts.collect();
+    let (params, salt, hash) = match rest.as_slice() {
+        [p, s, h] if p.contains('=') => (*p, *s, *h),
+        [s, h] => ("", *s, *h),
+        _ => return false,
+    };
+    let iterations: u32 = params
+        .split(',')
+        .find_map(|kv| kv.strip_prefix("iterations="))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1000);
+    let (Some(salt), Some(expected)) = (from_hex(salt), from_hex(hash)) else {
+        return false;
+    };
+    let mut out = vec![0u8; expected.len()];
+    match id {
+        "PBKDF2" if expected.len() == 32 => {
+            pbkdf2::pbkdf2_hmac::<sha1::Sha1>(password.as_bytes(), &salt, iterations, &mut out);
+        }
+        "PBKDF2-SHA512" if expected.len() == 64 => {
+            pbkdf2::pbkdf2_hmac::<sha2::Sha512>(password.as_bytes(), &salt, iterations, &mut out);
+        }
+        _ => return false,
+    }
+    // Constant time.
+    out.iter()
+        .zip(&expected)
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
 /// A new random access token.
 pub fn new_token() -> String {
     uuid::Uuid::new_v4().simple().to_string()
@@ -298,6 +355,25 @@ pub fn new_token() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn verifies_jellyfin_pbkdf2_hashes() {
+        // The published PBKDF2-HMAC-SHA512 vector (password "password",
+        // salt "salt", one iteration), in Jellyfin's stored format.
+        let stored = "$PBKDF2-SHA512$iterations=1$73616C74$867F70CF1ADE02CFF3752599A3A53DC4AF34C7A669815AE5D513554E1C8CF252C02D470A285A0501BAD999BFE943C08F050235D7D68B1DA55E63F73B60A57FCE";
+        assert!(is_legacy_hash(stored));
+        assert!(verify_jellyfin_hash(stored, "password"));
+        assert!(!verify_jellyfin_hash(stored, "Password"));
+        assert!(!verify_jellyfin_hash("$PBKDF2-SHA512$garbage", "x"));
+        // The SHA-1 form older servers wrote (RFC 6070, 2 iterations,
+        // first 20 bytes extended to Jellyfin's 32).
+        let mut out = [0u8; 32];
+        pbkdf2::pbkdf2_hmac::<sha1::Sha1>(b"password", b"salt", 2, &mut out);
+        assert_eq!(
+            out[..20],
+            from_hex("EA6C014DC72D6F8CCD1ED92ACE1D41F0D8DE8957").unwrap()[..]
+        );
+    }
+
     use super::*;
 
     #[test]
