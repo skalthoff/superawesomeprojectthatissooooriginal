@@ -124,6 +124,9 @@ pub struct VaapiSdr {
     pub h264: bool,
     pub hevc: bool,
     pub av1: bool,
+    /// The VA-API encoders work in low-power mode (VDENC) only, as on
+    /// Arc, where the full-power entrypoints don't exist.
+    pub low_power: bool,
 }
 
 impl VaapiSdr {
@@ -466,7 +469,7 @@ pub fn build(
                     map_video = "[vout]".to_owned();
                 }
             }
-            encoder_args(&mut a, codec, hdr, &level, tier, spec, vin);
+            encoder_args(&mut a, codec, hdr, &level, tier, spec, vin, tb);
         }
     }
 
@@ -702,6 +705,7 @@ fn video_chain(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encoder_args(
     a: &mut Vec<OsString>,
     codec: VideoCodec,
@@ -710,6 +714,7 @@ fn encoder_args(
     tier: Tier,
     spec: &EncodeSpec,
     vin: &VideoIn,
+    tb: &Toolbox,
 ) {
     let b = level.video_bitrate;
     let rate = [
@@ -748,6 +753,9 @@ fn encoder_args(
             a.extend(rate.iter().map(OsString::from));
         }
         Some(Accel::Vaapi) => {
+            if tb.vaapi_sdr.low_power {
+                push(a, &["-low_power", "1"]);
+            }
             push(a, &["-rc_mode", "VBR"]);
             a.extend(rate.iter().map(OsString::from));
         }
@@ -1014,6 +1022,29 @@ mod tests {
         assert!(a.contains(
             "format=nv12:out_range=tv:extra_hw_frames=24,hwmap=derive_device=qsv:mode=write:reverse=1:extra_hw_frames=16,format=qsv"
         ), "{a}");
+    }
+
+    #[test]
+    fn vaapi_low_power_on_arc() {
+        let mut t = tb(None);
+        t.qsv_map = None;
+        let a = joined(&build(
+            &spec(),
+            Tier::Gpu(Accel::Vaapi),
+            &t,
+            0,
+            Path::new("/c"),
+        ));
+        assert!(!a.contains("-low_power"), "{a}");
+        t.vaapi_sdr.low_power = true;
+        let a = joined(&build(
+            &spec(),
+            Tier::Gpu(Accel::Vaapi),
+            &t,
+            0,
+            Path::new("/c"),
+        ));
+        assert!(a.contains("_vaapi -low_power 1 -rc_mode VBR"), "{a}");
     }
 
     #[test]

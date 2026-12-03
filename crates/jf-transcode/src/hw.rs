@@ -374,13 +374,45 @@ pub async fn detect(ffmpeg: &Path, cfg: &Transcoding) -> Hardware {
                         if !encoders.contains(&name) {
                             continue;
                         }
-                        let r =
-                            try_transcode(ffmpeg, &clip, &hw.toolbox, Accel::Vaapi, codec).await;
+                        // Arc encodes in low-power mode (VDENC) only; other
+                        // GPUs may have only the full-power mode. Once one
+                        // codec works, the others must use the same mode.
+                        let modes: &[bool] = match (sup.any(), sup.low_power) {
+                            (false, _) => &[true, false],
+                            (true, true) => &[true],
+                            (true, false) => &[false],
+                        };
+                        let mut r = Err(String::new());
+                        let mut errors = Vec::new();
+                        for &lp in modes {
+                            let mut tb = hw.toolbox.clone();
+                            tb.vaapi_sdr.low_power = lp;
+                            r = try_transcode(ffmpeg, &clip, &tb, Accel::Vaapi, codec).await;
+                            match &r {
+                                Ok(()) => {
+                                    sup.low_power = lp;
+                                    break;
+                                }
+                                Err(e) => errors.push(format!(
+                                    "{}: {e}",
+                                    if lp { "low power" } else { "full power" }
+                                )),
+                            }
+                        }
                         let ok = r.is_ok();
-                        hw.notes.push(format!(
-                            "full GPU (VA-API decode, {name}): {}",
-                            r.err().map_or("ok".into(), |e| format!("failed: {e}"))
-                        ));
+                        let mode = if sup.low_power {
+                            "low power"
+                        } else {
+                            "full power"
+                        };
+                        hw.notes.push(if ok {
+                            format!("full GPU (VA-API decode, {name}, {mode}): ok")
+                        } else {
+                            format!(
+                                "full GPU (VA-API decode, {name}): failed: {}",
+                                errors.join(" | ")
+                            )
+                        });
                         match codec {
                             VideoCodec::H264 => sup.h264 = ok,
                             VideoCodec::Hevc => sup.hevc = ok,
