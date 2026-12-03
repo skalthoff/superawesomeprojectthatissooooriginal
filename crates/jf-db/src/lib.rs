@@ -75,6 +75,9 @@ pub type Result<T, E = DbError> = std::result::Result<T, E>;
 #[derive(Clone)]
 pub struct Db {
     pool: SqlitePool,
+    /// Sessions whose last-used time is being written, so each has at
+    /// most one write waiting.
+    touching: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl Db {
@@ -106,7 +109,10 @@ impl Db {
             .connect_with(options)
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            touching: std::sync::Arc::default(),
+        })
     }
 
     /// Run a trivial query, to tell whether the database answers.
