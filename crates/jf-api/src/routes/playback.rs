@@ -1,8 +1,9 @@
 //! Playback: `PlaybackInfo`, direct streams with byte ranges and
 //! downloads. Subtitles are in `subtitles.rs`.
 //!
-//! Until transcoding lands every source is offered for direct play and
-//! direct stream; the file is served as it is on disk.
+//! `PlaybackInfo` decides per source, from the client's `DeviceProfile`,
+//! whether it plays the file directly or gets an HLS `TranscodingUrl`
+//! (served by `hls.rs`).
 
 use std::path::PathBuf;
 
@@ -32,6 +33,8 @@ pub fn router() -> Router<AppState> {
             get(playback_info).post(playback_info),
         )
         .route("/videos/{id}/{file}", get(video_file))
+        // Direct audio; `/Audio/{id}/universal` is the transcoder's.
+        .route("/audio/{id}/{file}", get(video_file))
         .route("/items/{id}/download", get(download))
 }
 
@@ -48,33 +51,86 @@ async fn playback_info(
     if item.kind.media_type().is_none() {
         return Err(ApiError::BadRequest("item is not playable".into()));
     }
-    let mut sources = media_sources(&s, &item).await?;
+    let is_audio = item.kind == jf_core::item::ItemKind::Audio;
+    let mut sources = if is_audio {
+        vec![crate::item_dto::audio_source(&item)]
+    } else {
+        media_sources(&s, &item).await?
+    };
     if let Some(ms) = q.str("MediaSourceId") {
         sources.retain(|src| src["Id"].as_str() == Some(ms));
     }
     let token = auth.client.token.clone().unwrap_or_default();
+    let play_session = format!(
+        "{:x}",
+        Md5::digest(format!("{id}{token}{}", chrono::Utc::now()).as_bytes())
+    );
+    let ask = crate::routes::hls::PlaybackAsk::parse(&body, &q);
     for src in &mut sources {
         let sid = src["Id"].as_str().unwrap_or_default().to_owned();
         let container = src["Container"].as_str().unwrap_or("mkv").to_owned();
+        let base = if is_audio { "Audio" } else { "Videos" };
         src["DirectStreamUrl"] = format!(
-            "/Videos/{sid}/stream.{container}?Static=true&mediaSourceId={sid}&api_key={token}"
+            "/{base}/{sid}/stream.{container}?Static=true&mediaSourceId={sid}&api_key={token}"
         )
         .into();
-        // Every source is direct played until transcoding lands.
+        if is_audio {
+            continue;
+        }
+        // Direct play, remux or transcode, from the client's profile.
+        let info = match sid.parse::<JfId>() {
+            Ok(source_id) => {
+                s.db.item(source_id)
+                    .await?
+                    .and_then(|i| crate::item_dto::media_info(&i))
+                    .map(|m| (source_id, m))
+            }
+            Err(_) => None,
+        };
+        let plan = info.and_then(|(source_id, m)| {
+            m.streams.iter().any(|st| st.kind == "Video").then(|| {
+                crate::routes::hls::plan_source(
+                    &s,
+                    &ask,
+                    &m,
+                    source_id,
+                    &token,
+                    &play_session,
+                    auth.client.device_id.as_deref(),
+                )
+            })
+        });
+        let (method, out_container, hls) = match &plan {
+            Some(p) if p.transcoding_url.is_some() => {
+                src["SupportsDirectPlay"] = false.into();
+                src["SupportsDirectStream"] = p.direct_stream.into();
+                src["SupportsTranscoding"] = true.into();
+                src["TranscodingUrl"] = p.transcoding_url.clone().into();
+                src["TranscodingSubProtocol"] = "hls".into();
+                src["TranscodingContainer"] = p.container.into();
+                src["TranscodeReasons"] = p.reasons.clone().into();
+                (
+                    jf_subtitles::delivery::PlayMethod::Transcode,
+                    p.container.to_owned(),
+                    true,
+                )
+            }
+            _ => (
+                jf_subtitles::delivery::PlayMethod::DirectPlay,
+                container.clone(),
+                false,
+            ),
+        };
         crate::routes::subtitles::set_delivery(
             src,
             id,
             &token,
             &profiles,
-            jf_subtitles::delivery::PlayMethod::DirectPlay,
-            Some(&container),
-            false,
+            method,
+            Some(&out_container),
+            hls,
         );
     }
-    let play_session = format!(
-        "{:x}",
-        Md5::digest(format!("{id}{token}{}", chrono::Utc::now()).as_bytes())
-    );
     Ok(Json(json!({
         "MediaSources": sources,
         "PlaySessionId": play_session,
@@ -132,12 +188,23 @@ fn content_type(path: &std::path::Path) -> &'static str {
         Some("flac") => "audio/flac",
         Some("m4a" | "aac") => "audio/mp4",
         Some("ogg" | "oga" | "opus") => "audio/ogg",
+        Some("wav") => "audio/wav",
+        Some("aif" | "aiff") => "audio/aiff",
+        Some("wma") => "audio/x-ms-wma",
+        Some("ape") => "audio/x-ape",
+        Some("wv") => "audio/x-wavpack",
+        Some("dsf" | "dff") => "audio/dsd",
+        Some("mka") => "audio/x-matroska",
         _ => "application/octet-stream",
     }
 }
 
 /// Serve a file with range, HEAD and conditional-request support.
-async fn serve_file(path: PathBuf, req: Request, attachment: bool) -> ApiResult<Response> {
+pub(crate) async fn serve_file(
+    path: PathBuf,
+    req: Request,
+    attachment: bool,
+) -> ApiResult<Response> {
     if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
         return Err(ApiError::NotFound);
     }

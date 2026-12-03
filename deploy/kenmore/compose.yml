@@ -28,9 +28,14 @@ x-volumes: &volumes
   - /mnt/jellyfin-ssd/jellyfin-rs/config.toml:/etc/jellyfin-rs/config.toml:ro
   - /mnt/jellyfin-ssd/jellyfin-rs/data:/data     # SQLite database, metadata (NVMe)
   - /mnt/jellyfin-ssd/jellyfin-rs/cache:/cache   # images, transcode segments (NVMe)
-  # Media, read-only, at the SAME path the old containers used: item ids are
-  # a hash of the path, so history only lines up if the paths match.
-  - /mnt/speedy:/mnt/speedy:ro
+  # Media, read-only, at the SAME paths the old containers used (item ids are
+  # a hash of the path inside the container, so history only lines up if
+  # these match). Taken from `docker inspect jellyfin jellyfin-music`.
+  - /mnt/speedy/plex/movies:/media3:ro     # jellyfin: Movies
+  - /mnt/speedy/plex/tv:/media4:ro         # jellyfin: Shows
+  - /mnt/speedy/Music:/momusic:ro          # jellyfin-music
+  - /mnt/speedy/plex/music:/sMusic:ro      # jellyfin-music
+  - /mnt/speedy/35BMusic:/35BMusic:ro      # jellyfin-music
 
 services:
   jellyfin-rs:
@@ -39,7 +44,7 @@ services:
     restart: unless-stopped
     init: true
     ports:
-      - "${JF_PORT:-8097}:8096"
+      - "${JF_PORT:-8098}:8096"
     volumes: *volumes
     logging:
       driver: json-file
@@ -65,6 +70,20 @@ services:
       - /mnt/jellyfin-ssd/jellyfin-rs/config.toml:/etc/jellyfin-rs/config.toml:ro
       - /mnt/jellyfin-ssd/jellyfin-rs/data:/data
       - /mnt/jellyfin-ssd/jellyfin-rs/cache:/cache
-      - /mnt/speedy:/mnt/speedy:ro
+      - /mnt/speedy/plex/movies:/media3:ro
+      - /mnt/speedy/plex/tv:/media4:ro
+      - /mnt/speedy/Music:/momusic:ro
+      - /mnt/speedy/plex/music:/sMusic:ro
+      - /mnt/speedy/35BMusic:/35BMusic:ro
       - ${OLD_VIDEO_CONFIG:?set OLD_VIDEO_CONFIG in .env}:/old/jellyfin:ro
       - ${OLD_MUSIC_CONFIG:?set OLD_MUSIC_CONFIG in .env}:/old/jellyfin-music:ro
+
+# A fixed subnet, so the address nginx-proxy-manager's requests arrive from
+# (this network's gateway, 10.200.1.1) stays put for known_proxies in
+# config.toml. NPM runs on the host network and forwards to the published port.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.200.1.0/24
+          gateway: 10.200.1.1

@@ -86,6 +86,12 @@ pub(crate) async fn apply_id_filters(
                 && k == kind
             {
                 names.push(n);
+            } else if kind == ItemKind::Genre
+                && let Some(g) = s.db.item(id).await?
+                && g.kind == ItemKind::MusicGenre
+            {
+                // Music genres are stored items.
+                names.push(g.name);
             }
         }
         if names.is_empty() {
@@ -100,6 +106,15 @@ pub(crate) async fn apply_id_filters(
         if query.parent_id.is_none() {
             query.recursive = true;
         }
+    }
+    // An artist's or album's tracks are found across the library too.
+    if query.parent_id.is_none()
+        && !(query.artist_ids.is_empty()
+            && query.album_artist_ids.is_empty()
+            && query.contributing_artist_ids.is_empty()
+            && query.album_ids.is_empty())
+    {
+        query.recursive = true;
     }
     Ok(true)
 }

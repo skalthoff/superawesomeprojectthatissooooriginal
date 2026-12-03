@@ -53,6 +53,9 @@ pub struct Config {
     /// How many audio files to read tags (and cover art) from at once
     /// while scanning music.
     pub music_scan_concurrency: usize,
+    /// Where to look up lyrics for tracks that have none (LRCLIB); empty
+    /// turns internet lyrics off.
+    pub lrclib_url: String,
     /// Minutes between automatic scans of every library; 0 turns them off.
     pub scan_interval_minutes: u64,
     /// Internet metadata (TMDB, MusicBrainz, ...).
@@ -60,6 +63,72 @@ pub struct Config {
     /// Find intros and credits in TV episodes after each scan (audio
     /// fingerprints, on the CPU at low priority).
     pub detect_segments: bool,
+    /// How video is transcoded: GPU, quality ladder, segment cache.
+    pub transcoding: Transcoding,
+}
+
+/// Which hardware does the video work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HwAccel {
+    /// Try Intel QSV, then VA-API, then the CPU; the startup self-test
+    /// picks the first that works.
+    Auto,
+    Qsv,
+    Vaapi,
+    /// CPU only (libx264).
+    None,
+}
+
+/// How HDR is tone mapped to SDR on the GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TonemapMethod {
+    /// OpenCL if it works, otherwise the VA-API video processor.
+    Auto,
+    /// `tonemap_opencl` (better quality, needs Intel's OpenCL runtime).
+    Opencl,
+    /// `tonemap_vaapi` (fixed-function, lowest power).
+    Vpp,
+    /// Never tone map; HDR sources are sent to SDR clients untouched.
+    Off,
+}
+
+/// The `[transcoding]` table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Transcoding {
+    pub hw_accel: HwAccel,
+    /// The GPU's render node. kenmore's Arc A380 is `/dev/dri/renderD128`.
+    pub render_node: PathBuf,
+    pub tonemap: TonemapMethod,
+    /// Transcodes the GPU runs at once before new ones go to the CPU.
+    pub max_gpu_jobs: usize,
+    /// Transcodes the CPU runs at once; more wait for a free slot.
+    pub max_cpu_jobs: usize,
+    /// Target segment length in seconds. Shorter starts and seeks faster;
+    /// it is rounded to a whole number of frames per file.
+    pub segment_seconds: f64,
+    /// Size budget for kept segments, in GB. Watched segments stay until
+    /// the cache is over budget, oldest first.
+    pub cache_max_gb: u64,
+    /// Highest number of quality levels offered to adaptive players.
+    pub max_levels: usize,
+}
+
+impl Default for Transcoding {
+    fn default() -> Self {
+        Self {
+            hw_accel: HwAccel::Auto,
+            render_node: PathBuf::from("/dev/dri/renderD128"),
+            tonemap: TonemapMethod::Auto,
+            max_gpu_jobs: 6,
+            max_cpu_jobs: 2,
+            segment_seconds: 3.0,
+            cache_max_gb: 100,
+            max_levels: 4,
+        }
+    }
 }
 
 /// A credential: kept out of `Debug` output and logs.
@@ -140,9 +209,11 @@ impl Default for Config {
             ffprobe: PathBuf::from("ffprobe"),
             probe_concurrency: 4,
             music_scan_concurrency: 8,
+            lrclib_url: "https://lrclib.net".to_owned(),
             scan_interval_minutes: 12 * 60,
             metadata: MetadataConfig::default(),
             detect_segments: true,
+            transcoding: Transcoding::default(),
         }
     }
 }
@@ -259,6 +330,24 @@ mod tests {
         c.apply_env(|k| (k == "JELLYFIN_RS_TMDB_API_KEY").then(|| "from-env".to_owned()));
         assert_eq!(c.metadata.tmdb_api_key, Some(Secret::new("from-env")));
         assert!(c.metadata.discogs_token.is_none());
+    }
+
+    #[test]
+    fn transcoding_table() {
+        let c = Config::parse(
+            r#"
+            [transcoding]
+            hw_accel = "qsv"
+            tonemap = "vpp"
+            cache_max_gb = 20
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.transcoding.hw_accel, HwAccel::Qsv);
+        assert_eq!(c.transcoding.tonemap, TonemapMethod::Vpp);
+        assert_eq!(c.transcoding.cache_max_gb, 20);
+        assert_eq!(c.transcoding.max_gpu_jobs, 6);
+        assert!(Config::parse("[transcoding]\nhw_accel = \"cuda\"").is_err());
     }
 
     #[test]

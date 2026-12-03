@@ -335,6 +335,7 @@ pub async fn item_dtos(
     for i in items {
         related_ids.extend(i.series_id);
         related_ids.extend(i.season_id);
+        related_ids.extend(i.album_id);
     }
     related_ids.retain(|id| !ids.contains(id));
     let related: HashMap<JfId, Item> = if related_ids.is_empty() {
@@ -386,6 +387,19 @@ pub async fn item_dtos(
     if !seasons.is_empty() {
         counts.extend(state.db.episode_counts(counts_user, &seasons, true).await?);
     }
+    let music_ids: Vec<JfId> = items
+        .iter()
+        .filter(|i| is_music(i.kind))
+        .map(|i| i.id)
+        .collect();
+    let (links, stored_lyrics) = if music_ids.is_empty() {
+        (HashMap::new(), HashSet::new())
+    } else {
+        (
+            state.db.links_for(&music_ids).await?,
+            state.db.have_stored_lyrics(&music_ids).await?,
+        )
+    };
     let libraries: HashMap<JfId, Option<String>> =
         if items.iter().any(|i| i.kind == ItemKind::CollectionFolder) {
             state
@@ -415,6 +429,9 @@ pub async fn item_dtos(
         if item.id == jf_db::collections_folder_id() {
             v["Type"] = "ManualCollectionsFolder".into();
             v["CollectionType"] = "boxsets".into();
+        } else if item.id == jf_db::playlists_folder_id() {
+            v["Type"] = "ManualPlaylistsFolder".into();
+            v["CollectionType"] = "playlists".into();
         } else if item.kind == ItemKind::CollectionFolder {
             v["CollectionType"] = libraries.get(&item.id).cloned().flatten().into();
         }
@@ -473,6 +490,46 @@ pub async fn item_dtos(
             }
         }
 
+        if is_music(item.kind) {
+            music_fields(&mut v, item, links.get(&item.id), opts);
+            if stored_lyrics.contains(&item.id) {
+                v["HasLyrics"] = true.into();
+            }
+            if let Some(aid) = item.album_id
+                && let Some(album) = lookup(aid)
+            {
+                v["Album"] = album.name.clone().into();
+                v["AlbumId"] = json!(aid);
+                if let Some(t) = first_tag(images.get(&aid), "Primary") {
+                    v["AlbumPrimaryImageTag"] = t.into();
+                }
+            }
+            if item.kind == ItemKind::MusicAlbum && opts.has("ChildCount") {
+                let (_, n) = state
+                    .db
+                    .query_items(&ItemQuery {
+                        album_ids: vec![item.id],
+                        include_kinds: vec![ItemKind::Audio],
+                        recursive: true,
+                        limit: Some(0),
+                        ..ItemQuery::default()
+                    })
+                    .await?;
+                v["ChildCount"] = n.into();
+            }
+        }
+
+        if item.kind == ItemKind::Playlist
+            && let Some(info) = state.db.playlist_info(item.id).await?
+        {
+            let n = state.db.playlist_entries(item.id).await?.len();
+            v["ChildCount"] = n.into();
+            v["MediaType"] = info.media_type.as_deref().unwrap_or("Unknown").into();
+            v["CanDelete"] = user
+                .is_some_and(|u| info.owner_user_id == Some(u) || opts.is_admin)
+                .into();
+        }
+
         let c = counts.get(&item.id);
         if let Some(c) = c {
             v["ChildCount"] = c.total.into();
@@ -493,6 +550,13 @@ pub async fn item_dtos(
             v["UserData"] = user_data_dto(item, user_data.get(&item.id), c);
         }
 
+        if item.kind == ItemKind::Audio && (opts.has("MediaSources") || opts.has("MediaStreams")) {
+            let src = audio_source(item);
+            v["MediaStreams"] = src["MediaStreams"].clone();
+            if opts.has("MediaSources") {
+                v["MediaSources"] = json!([src]);
+            }
+        }
         if item.kind.media_type() == Some("Video")
             && (opts.has("MediaSources") || opts.has("MediaStreams"))
         {
@@ -520,6 +584,64 @@ pub async fn item_dtos(
         out.push(v);
     }
     Ok(out)
+}
+
+fn is_music(kind: ItemKind) -> bool {
+    matches!(kind, ItemKind::Audio | ItemKind::MusicAlbum)
+}
+
+/// A track's only media source.
+pub fn audio_source(item: &Item) -> Value {
+    let mut src = media_source(item, None, &[]);
+    if let Some(o) = src.as_object_mut() {
+        o.remove("VideoType");
+    }
+    src
+}
+
+/// Artists, album artists and genres of tracks and albums, with the ids of
+/// the artist and genre items they link to.
+fn music_fields(v: &mut Value, item: &Item, links: Option<&Vec<jf_db::Link>>, opts: &DtoOptions) {
+    let of = |t: jf_db::LinkType| -> Vec<Value> {
+        links
+            .into_iter()
+            .flatten()
+            .filter(|l| l.link_type == t)
+            .map(|l| json!({"Name": l.name, "Id": l.target_id}))
+            .collect()
+    };
+    let artists = of(jf_db::LinkType::Artist);
+    let album_artists = of(jf_db::LinkType::AlbumArtist);
+    v["Artists"] = artists
+        .iter()
+        .map(|a| a["Name"].clone())
+        .collect::<Vec<_>>()
+        .into();
+    v["ArtistItems"] = artists.into();
+    if let Some(first) = album_artists.first() {
+        v["AlbumArtist"] = first["Name"].clone();
+    }
+    v["AlbumArtists"] = album_artists.into();
+    if opts.has("Genres") {
+        let genres = of(jf_db::LinkType::Genre);
+        if !genres.is_empty() {
+            v["GenreItems"] = genres.into();
+        }
+    }
+    let meta = &item.metadata;
+    if item.kind == ItemKind::Audio {
+        if let Some(album) = meta.get("Album").filter(|a| a.is_string()) {
+            v["Album"] = album.clone();
+        }
+        let embedded = meta
+            .get("HasEmbeddedLyrics")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        v["HasLyrics"] = (item.lyric_path.is_some() || embedded).into();
+    }
+    if let Some(g) = meta.get("NormalizationGain").filter(|g| g.is_number()) {
+        v["NormalizationGain"] = g.clone();
+    }
 }
 
 /// The fields that come from the item row alone.

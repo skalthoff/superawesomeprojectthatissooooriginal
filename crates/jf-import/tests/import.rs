@@ -342,6 +342,27 @@ async fn imports_users_libraries_metadata_and_history() {
     .await
     .unwrap();
     m.execute("PRAGMA wal_checkpoint(TRUNCATE)").await.unwrap();
+    // Bob's playlist on the music server, shared with carol: the song
+    // twice, then a track known only by path.
+    let playlist = JfId::new_random();
+    m.execute(
+        format!(
+            "ALTER TABLE BaseItems ADD COLUMN Data TEXT;
+             INSERT INTO BaseItems (Id, Type, Name, Data) VALUES ('{}',
+               'MediaBrowser.Controller.Playlists.Playlist', 'Road trip',
+               '{{\"OwnerUserId\":\"{}\",\"PlaylistMediaType\":\"Audio\",
+                 \"Shares\":[{{\"UserId\":\"{}\",\"CanEdit\":true}}],
+                 \"LinkedChildren\":[{{\"ItemId\":\"{song}\"}},{{\"ItemId\":\"{song}\"}},
+                   {{\"Path\":\"/nowhere/b.flac\"}}]}}')",
+            g(playlist),
+            g(bob_music),
+            g(carol),
+            song = g(song),
+        )
+        .as_str(),
+    )
+    .await
+    .unwrap();
     m.execute(
         format!(
             "INSERT INTO Users (Id, Username, SubtitleMode, SyncPlayAccess)
@@ -458,6 +479,19 @@ async fn imports_users_libraries_metadata_and_history() {
     );
     let music = &reports[1].1;
     assert_eq!((music.users, music.users_merged), (1, 1));
+    assert_eq!((music.playlists, music.playlist_items), (1, 3));
+    let entries = db.playlist_entries(playlist).await.unwrap();
+    assert_eq!(
+        entries[2].1,
+        JfId::for_item(ItemKind::Audio.type_full_name(), "/nowhere/b.flac", false),
+        "an unscanned path is kept for the scanner to relink"
+    );
+    assert_eq!(entries[0], (song, song), "first entry id is the item id");
+    assert_eq!(entries[1].1, song);
+    assert_ne!(entries[1].0, song, "a repeat gets its own entry id");
+    let (owner, shares) = db.playlist_access(playlist).await.unwrap();
+    assert_eq!(owner, Some(bob), "owner moved to the merged account");
+    assert_eq!(shares, [(carol, true)]);
 
     // Users keep ids, policies and settings; the old password works.
     let a = db.user_by_id(alice).await.unwrap().unwrap();

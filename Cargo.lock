@@ -1258,10 +1258,12 @@ dependencies = [
  "jf-core",
  "jf-db",
  "jf-media",
+ "jf-music",
  "jf-providers",
  "jf-segments",
  "jf-service",
  "jf-subtitles",
+ "jf-transcode",
  "md-5",
  "pbkdf2",
  "serde",
@@ -1380,13 +1382,16 @@ dependencies = [
 name = "jf-music"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "chrono",
  "jf-core",
  "lofty",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
  "tracing",
 ]
 
@@ -1446,6 +1451,7 @@ dependencies = [
  "jf-media",
  "jf-segments",
  "jf-service",
+ "jf-transcode",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1477,6 +1483,20 @@ version = "0.1.0"
 dependencies = [
  "chardetng",
  "encoding_rs",
+ "jf-core",
+ "md-5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "jf-transcode"
+version = "0.1.0"
+dependencies = [
  "jf-core",
  "md-5",
  "serde",

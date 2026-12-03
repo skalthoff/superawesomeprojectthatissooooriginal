@@ -10,8 +10,10 @@ jf-core.workspace = true
 jf-db.workspace = true
 jf-media.workspace = true
 jf-service.workspace = true
+jf-music.workspace = true
 jf-subtitles.workspace = true
 jf-segments.workspace = true
+jf-transcode.workspace = true
 image.workspace = true
 jf-providers.workspace = true
 md-5.workspace = true
@@ -29,6 +31,7 @@ tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+futures-util = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 http-body-util.workspace = true

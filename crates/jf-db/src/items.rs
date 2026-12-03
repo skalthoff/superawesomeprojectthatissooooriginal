@@ -51,6 +51,10 @@ pub struct Item {
     pub locked_fields: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// A track's album.
+    pub album_id: Option<JfId>,
+    /// A lyrics file next to a track.
+    pub lyric_path: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -93,6 +97,8 @@ struct ItemRow {
     locked_fields: Option<String>,
     created_at: String,
     updated_at: String,
+    album_id: Option<String>,
+    lyric_path: Option<String>,
 }
 
 pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.parent_id, i.library_id, i.series_id,
@@ -101,7 +107,8 @@ pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.parent_id, i.library_id, 
     i.forced_sort_name, i.overview, i.tagline, i.official_rating, i.community_rating,
     i.critic_rating, i.production_year, i.premiere_date, i.end_date, i.index_number,
     i.index_number_end, i.parent_index_number, i.run_time_ticks, i.metadata, i.container,
-    i.size, i.file_modified_at, i.media_info, i.locked_fields, i.created_at, i.updated_at";
+    i.size, i.file_modified_at, i.media_info, i.locked_fields, i.created_at, i.updated_at,
+    i.album_id, i.lyric_path";
 
 fn id(s: Option<String>) -> Option<JfId> {
     s.and_then(|s| s.parse().ok())
@@ -165,6 +172,8 @@ impl From<ItemRow> for Item {
                 .unwrap_or_default(),
             created_at: parse_time(&r.created_at),
             updated_at: parse_time(&r.updated_at),
+            album_id: id(r.album_id),
+            lyric_path: r.lyric_path,
         }
     }
 }
@@ -187,6 +196,12 @@ pub enum ItemSort {
     /// The user's last play time (needs `ItemQuery::user_id`).
     DatePlayed,
     PlayCount,
+    /// A track's album name.
+    Album,
+    /// The first album artist.
+    AlbumArtist,
+    /// The first artist.
+    Artist,
 }
 
 impl ItemSort {
@@ -207,6 +222,9 @@ impl ItemSort {
             "random" => Self::Random,
             "dateplayed" => Self::DatePlayed,
             "playcount" => Self::PlayCount,
+            "album" => Self::Album,
+            "albumartist" => Self::AlbumArtist,
+            "artist" => Self::Artist,
             _ => return None,
         })
     }
@@ -226,6 +244,9 @@ impl ItemSort {
             Self::Random => "random()",
             Self::DatePlayed => "u.last_played_at",
             Self::PlayCount => "u.play_count",
+            Self::Album => "lower(json_extract(i.metadata, '$.Album'))",
+            Self::AlbumArtist => "lower(json_extract(i.metadata, '$.AlbumArtists[0]'))",
+            Self::Artist => "lower(json_extract(i.metadata, '$.Artists[0]'))",
         }
     }
 }
@@ -274,9 +295,35 @@ pub struct ItemQuery {
     pub include_hidden: bool,
     /// Leave out virtual (folderless) seasons.
     pub exclude_virtual: bool,
+    /// Items with any of these as an artist or album artist.
+    pub artist_ids: Vec<JfId>,
+    pub album_artist_ids: Vec<JfId>,
+    /// Items with any of these as an artist but not as album artist.
+    pub contributing_artist_ids: Vec<JfId>,
+    /// Tracks of these albums.
+    pub album_ids: Vec<JfId>,
+    /// Only items that something in scope links to (artists, music genres).
+    pub linked: Option<LinkedFilter>,
     pub sort: Vec<(ItemSort, bool)>,
     pub start_index: u32,
     pub limit: Option<u32>,
+}
+
+/// Items named by links from other items: the artists or genres in use.
+#[derive(Debug, Clone, Default)]
+pub struct LinkedFilter {
+    pub link_types: Vec<crate::LinkType>,
+    /// Count links only from items in these libraries; `None` means all.
+    pub library_ids: Option<Vec<JfId>>,
+}
+
+fn push_ids<'a>(q: &mut QueryBuilder<'a, Sqlite>, ids: &'a [JfId]) {
+    q.push("(");
+    let mut sep = q.separated(", ");
+    for id in ids {
+        sep.push_bind(id.to_n());
+    }
+    q.push(")");
 }
 
 fn push_where(q: &mut QueryBuilder<'_, Sqlite>, first: &mut bool) {
@@ -451,12 +498,68 @@ impl ItemQuery {
             q.push("i.created_at > ")
                 .push_bind(t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
         }
+        for (ids, types, negate) in [
+            (&self.artist_ids, "'Artist', 'AlbumArtist'", None),
+            (&self.album_artist_ids, "'AlbumArtist'", None),
+            (
+                &self.contributing_artist_ids,
+                "'Artist'",
+                Some("'AlbumArtist'"),
+            ),
+        ] {
+            if ids.is_empty() {
+                continue;
+            }
+            push_where(q, &mut first);
+            q.push(format!(
+                "EXISTS (SELECT 1 FROM item_links l WHERE l.item_id = i.id \
+                 AND l.link_type IN ({types}) AND l.target_id IN "
+            ));
+            push_ids(q, ids);
+            if let Some(not) = negate {
+                q.push(format!(
+                    " AND NOT EXISTS (SELECT 1 FROM item_links n WHERE n.item_id = i.id \
+                     AND n.link_type = {not} AND n.target_id = l.target_id)"
+                ));
+            }
+            q.push(")");
+        }
+        if !self.album_ids.is_empty() {
+            push_where(q, &mut first);
+            q.push("i.album_id IN ");
+            push_ids(q, &self.album_ids);
+        }
+        if let Some(f) = &self.linked {
+            push_where(q, &mut first);
+            q.push(
+                "i.id IN (SELECT l.target_id FROM item_links l \
+                 JOIN items src ON src.id = l.item_id WHERE l.link_type IN (",
+            );
+            let mut sep = q.separated(", ");
+            for t in &f.link_types {
+                sep.push_bind(t.as_str());
+            }
+            q.push(")");
+            if let Some(libs) = &f.library_ids {
+                q.push(" AND src.library_id IN ");
+                if libs.is_empty() {
+                    q.push("(NULL)");
+                } else {
+                    push_ids(q, libs);
+                }
+            }
+            q.push(")");
+        }
         if let Some(libs) = &self.library_ids {
             push_where(q, &mut first);
             if libs.is_empty() {
                 q.push("0");
             } else {
-                q.push("(i.library_id IN (");
+                // By-name artists and genres belong to no library.
+                q.push(
+                    "(i.library_id IS NULL AND i.kind IN ('MusicArtist', 'MusicGenre', 'Playlist') \
+                     OR i.library_id IN (",
+                );
                 let mut sep = q.separated(", ");
                 for l in libs {
                     sep.push_bind(l.to_n());
@@ -468,6 +571,22 @@ impl ItemQuery {
                 }
                 q.push("))");
             }
+        }
+        if let Some(u) = self.user_id {
+            // Playlists only for their owner, the users they are shared
+            // with, or everyone when public.
+            push_where(q, &mut first);
+            q.push(
+                "(i.kind != 'Playlist' OR EXISTS (SELECT 1 FROM playlists pl WHERE pl.id = i.id \
+                 AND (pl.is_public = 1 OR pl.owner_user_id = ",
+            )
+            .push_bind(u.to_n())
+            .push(
+                " OR EXISTS (SELECT 1 FROM playlist_shares ps WHERE ps.playlist_id = i.id \
+                 AND ps.user_id = ",
+            )
+            .push_bind(u.to_n())
+            .push("))))");
         }
         if self.exclude_virtual {
             push_where(q, &mut first);

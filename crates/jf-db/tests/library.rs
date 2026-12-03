@@ -222,3 +222,56 @@ async fn folder_changing_kind_keeps_unchanged_children() {
             .is_some()
     );
 }
+
+/// Playlist entries whose item id went away follow their file's path.
+#[tokio::test]
+async fn playlist_entries_relink_by_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path();
+    touch(r, "Band/Record/01 One.flac");
+    let root = r.to_str().unwrap().to_owned();
+    let db = Db::open_in_memory().await.unwrap();
+    let lib = db
+        .create_library(
+            "Music",
+            Some("music"),
+            std::slice::from_ref(&root),
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    let l = Library {
+        id: lib.id,
+        collection_type: CollectionType::Music,
+        paths: vec![root],
+    };
+    db.apply_scan(lib.id, &scan(&l).unwrap()).await.unwrap();
+    let path = r.join("Band/Record/01 One.flac");
+    let track = db
+        .item_by_path(path.to_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let pl = jf_core::id::JfId::new_random();
+    db.create_playlist_with_id(&jf_db::NewPlaylist {
+        id: pl,
+        name: "Old".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let stale = jf_core::id::JfId::new_random();
+    db.add_playlist_entries(
+        pl,
+        &[jf_db::NewPlaylistEntry {
+            entry_id: stale,
+            item_id: stale,
+            item_path: Some(path.to_str().unwrap().to_owned()),
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(db.relink_playlist_entries().await.unwrap(), 1);
+    assert_eq!(db.playlist_entries(pl).await.unwrap(), [(stale, track.id)]);
+    assert_eq!(db.relink_playlist_entries().await.unwrap(), 0);
+}

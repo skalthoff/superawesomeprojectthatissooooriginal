@@ -7,89 +7,10 @@
 #   JF_COMPAT_BLESS=1 cargo test -p jf-compat --test clients
 
 [gaps]
-"_1-setup" = [
-  "wait for tracks",
-]
-"_2-discover" = [
-  "album artists",
-  "albums",
-  "tracks",
-]
-"androidtv-1-home" = [
-  "letter jump index",
-]
-"androidtv-2-play" = [
-  "intro and credit markers",
-]
-"androidtv-3-episode" = [
-  "episode markers",
-]
-"ios-app" = [
-  "mkv movie: playback info",
-]
 "jellify" = [
-  "album art",
-  "album tracks",
-  "artist albums",
-  "artist featured on",
-  "create playlist",
-  "delete playlist",
-  "favourite a track",
-  "favourite tracks",
   "instant mix",
-  "library: albums",
-  "library: artists",
-  "library: genres",
-  "library: tracks",
-  "lyrics",
-  "playback info",
-  "playlist tracks",
-  "recently played now lists the track",
-  "remove from playlist",
-  "rename playlist",
-  "reorder playlist",
-  "report start",
-  "report stopped",
-  "search",
   "similar artists",
-  "stream",
-  "unfavourite",
-  "user playlists",
-]
-"seerr" = [
-  "api key: episodes",
-  "api key: item data",
-  "api key: libraries",
-  "api key: library contents",
-  "api key: recently added",
-  "api key: seasons",
-  "api key: series item data",
-  "api key: users to import",
-  "create API key",
-  "delete API key",
-  "find API key",
-]
-"web-1-login-home" = [
-  "latest music",
-]
-"web-3-play-movie" = [
-  "now playing on the dashboard",
 ]
 "web-5-music" = [
   "GET /Items/${album_id}/InstantMix",
-  "add to playlist",
-  "album artists tab",
-  "album cover",
-  "album details",
-  "album tracks",
-  "albums tab",
-  "artist details",
-  "artist discography",
-  "artists tab",
-  "create playlist",
-  "delete playlist",
-  "genres tab",
-  "lyrics",
-  "playlist items",
-  "stream a track",
 ]

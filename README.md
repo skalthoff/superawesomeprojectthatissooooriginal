@@ -31,6 +31,7 @@ client work. No libraries or playback yet.
 | `jf-library` | Library scanning: folders into movies, series, seasons, episodes and extras, with Jellyfin's item ids; NFO files and local images |
 | `jf-media` | ffprobe now, ffmpeg transcoding later |
 | `jf-providers` | Internet metadata: TMDB, MusicBrainz, Cover Art Archive, Discogs; rate-limited HTTP; artwork downloads |
+| `jf-transcode` | Playback decisions from the client's device profile, the quality ladder, the fixed segment grid, ffmpeg on the Arc A380 (QSV/VA-API, with CPU fallback), seek-started encodes and the segment cache |
 | `jf-subtitles` | Subtitle parsing and conversion (SRT, WebVTT, ASS/SSA, TTML, JSON), one-pass extraction of embedded tracks and fonts, the delivery choice per client |
 | `jf-segments` | Intro, credits, recap and preview detection (chapter names, audio fingerprints shared across a season) for the media segments API |
 | `jf-music` | Audio tags (lofty), artist and genre ids, album roll-ups, lyrics files, embedded cover art |
@@ -54,7 +55,9 @@ Config keys (all optional): `bind` (default `0.0.0.0:8096`), `data_dir`,
 `known_proxies` (reverse proxies trusted to report the client address),
 `ffmpeg` and `ffprobe` (binaries; default from `PATH`), `probe_concurrency`
 (files probed at once during a scan, default 4), `music_scan_concurrency`
-(audio files whose tags are read at once, default 8) and `scan_interval_minutes`
+(audio files whose tags are read at once, default 8), `lrclib_url` (where
+lyrics for tracks without a lyrics file are looked up, default
+`https://lrclib.net`; empty turns it off) and `scan_interval_minutes`
 (automatic rescans of every library, default 720; 0 turns them off).
 
 ### Internet metadata
