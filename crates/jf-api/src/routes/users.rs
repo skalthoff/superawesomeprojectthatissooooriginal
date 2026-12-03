@@ -141,6 +141,10 @@ async fn user_by_id(
 async fn logout(State(state): State<AppState>, auth: Authed) -> ApiResult<StatusCode> {
     if let Some((_, session)) = auth.user {
         state.db.delete_session(&session.token).await?;
+        state
+            .hub
+            .close_session(&crate::hub::session_id(&session.token))
+            .await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

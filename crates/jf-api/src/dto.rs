@@ -148,7 +148,7 @@ pub fn session_dto(session: &Session, user: &User, s: &ServerSettings) -> Value 
         "AdditionalUsers": [],
         "Capabilities": { "PlayableMediaTypes": [], "SupportedCommands": [], "SupportsMediaControl": false, "SupportsPersistentIdentifier": true },
         "PlayableMediaTypes": [],
-        "Id": session.token.get(..32).unwrap_or(&session.token),
+        "Id": crate::hub::session_id(&session.token),
         "UserId": user.id,
         "UserName": user.name,
         "Client": session.client,

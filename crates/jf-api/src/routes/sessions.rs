@@ -4,7 +4,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::auth::Authed;
 use crate::dto::session_dto;
@@ -22,6 +22,17 @@ pub fn router() -> Router<AppState> {
 
 async fn sessions(State(s): State<AppState>, auth: Authed, q: Q) -> ApiResult<Json<Value>> {
     let window = q.int::<i64>("ActiveWithinSeconds").unwrap_or(15 * 60);
+    let list = session_list(&s, &auth, window, q.str("DeviceId")).await?;
+    Ok(Json(Value::Array(list)))
+}
+
+/// The sessions active within `window` seconds that the caller may see.
+pub(crate) async fn session_list(
+    s: &AppState,
+    auth: &Authed,
+    window: i64,
+    device: Option<&str>,
+) -> ApiResult<Vec<Value>> {
     let since = chrono::Utc::now() - chrono::Duration::seconds(window);
     let settings = s.settings().await;
     let mut out = Vec::new();
@@ -30,7 +41,7 @@ async fn sessions(State(s): State<AppState>, auth: Authed, q: Q) -> ApiResult<Js
         if !auth.is_admin() && Some(session.user_id) != auth.user_id() {
             continue;
         }
-        if let Some(d) = q.str("DeviceId")
+        if let Some(d) = device
             && d != session.device_id
         {
             continue;
@@ -39,6 +50,10 @@ async fn sessions(State(s): State<AppState>, auth: Authed, q: Q) -> ApiResult<Js
             continue;
         };
         let mut v = session_dto(&session, &user, &settings);
+        let sid = crate::hub::session_id(&session.token);
+        let remote = s.hub.is_connected(&sid).await;
+        v["Id"] = json!(sid);
+        v["SupportsRemoteControl"] = json!(remote);
         if let Some(live) = s.sessions.get(&session.token).await {
             if !live.capabilities.is_null() {
                 v["Capabilities"] = live.capabilities.clone();
@@ -56,14 +71,14 @@ async fn sessions(State(s): State<AppState>, auth: Authed, q: Q) -> ApiResult<Js
                 && let Some(item) = s.db.item(p.item_id).await?
             {
                 let dto = item_dtos(
-                    &s,
+                    s,
                     Some(user.id),
                     std::slice::from_ref(&item),
                     &DtoOptions::default(),
                 )
                 .await?;
                 v["NowPlayingItem"] = dto.into_iter().next().unwrap_or_default();
-                v["PlayState"] = serde_json::json!({
+                v["PlayState"] = json!({
                     "PositionTicks": p.position_ticks,
                     "CanSeek": true,
                     "IsPaused": p.is_paused,
@@ -80,7 +95,7 @@ async fn sessions(State(s): State<AppState>, auth: Authed, q: Q) -> ApiResult<Js
         }
         out.push(v);
     }
-    Ok(Json(Value::Array(out)))
+    Ok(out)
 }
 
 async fn capabilities(State(s): State<AppState>, auth: Authed, q: Q) -> StatusCode {

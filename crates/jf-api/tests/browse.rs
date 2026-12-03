@@ -554,4 +554,340 @@ async fn playback_info_ranges_and_subtitles() {
         let body = String::from_utf8(bytes).unwrap();
         assert!(body.starts_with("WEBVTT") && body.contains(text), "{body}");
     }
+
+    // Other formats, a window, and the HLS playlist.
+    let embedded = subs[0]["Index"].as_i64().unwrap();
+    let external = subs[1]["Index"].as_i64().unwrap();
+    let base = format!("/Videos/{id}/{id}/Subtitles");
+    let tok = &h.token;
+    let (st, bytes, ct) = h
+        .raw(
+            "GET",
+            &format!("{base}/{embedded}/Stream.srt?api_key={tok}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ct.starts_with("application/x-subrip"));
+    assert!(
+        String::from_utf8(bytes)
+            .unwrap()
+            .contains("00:00:00,000 --> 00:00:01,000\nHello there")
+    );
+    let (_, bytes, _) = h
+        .raw(
+            "GET",
+            &format!("{base}/{external}/0/Stream.js?api_key={tok}"),
+            None,
+        )
+        .await;
+    let j: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(j["TrackEvents"][0]["Text"], "Hallo");
+    let (_, bytes, _) = h
+        .raw(
+            "GET",
+            &format!("{base}/{external}/5000000/Stream.vtt?api_key={tok}"),
+            None,
+        )
+        .await;
+    // Started half a second in: the cue is clipped to the new zero.
+    assert!(
+        String::from_utf8(bytes)
+            .unwrap()
+            .contains("00:00:00.000 --> 00:00:00.500")
+    );
+    let (st, bytes, _) = h
+        .raw(
+            "GET",
+            &format!("{base}/{embedded}/subtitles.m3u8?SegmentLength=1&api_key={tok}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let m3u8 = String::from_utf8(bytes).unwrap();
+    let seg = m3u8.lines().find(|l| l.starts_with("stream.vtt")).unwrap();
+    let (st, bytes, _) = h
+        .raw("GET", &format!("{base}/{embedded}/{seg}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{seg}");
+    let first = String::from_utf8(bytes).unwrap();
+    assert!(
+        first.contains("X-TIMESTAMP-MAP=MPEGTS:900000") && first.contains("Hello there"),
+        "{first}"
+    );
+
+    // A client that only takes SRT, embedded in mkv, gets it embedded.
+    let (_, info) = h
+        .call(
+            "POST",
+            &format!("/Items/{id}/PlaybackInfo?UserId={}", h.user),
+            Some(json!({"DeviceProfile": {"SubtitleProfiles": [
+                {"Format": "subrip", "Method": "Embed"},
+                {"Format": "srt", "Method": "External"}
+            ]}})),
+        )
+        .await;
+    let subs: Vec<Value> = info["MediaSources"][0]["MediaStreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["Type"] == "Subtitle")
+        .cloned()
+        .collect();
+    assert_eq!(subs[0]["DeliveryMethod"], "Embed");
+    assert_eq!(subs[1]["DeliveryMethod"], "External");
+    assert!(
+        subs[1]["DeliveryUrl"]
+            .as_str()
+            .unwrap()
+            .contains("/Stream.srt?")
+    );
+
+    // Upload a subtitle, see it listed, delete it.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Videos/{id}/Subtitles"),
+            Some(json!({
+                "Language": "fre", "Format": "srt", "IsForced": true,
+                "IsHearingImpaired": false,
+                // "1\n00:00:00,000 --> 00:00:01,000\nBonjour\n"
+                "Data": "MQowMDowMDowMCwwMDAgLS0+IDAwOjAwOjAxLDAwMApCb25qb3VyCg=="
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(dir.join("Clip (2020).fre.forced.srt").exists());
+    let (_, info) = h
+        .call(
+            "POST",
+            &format!("/Items/{id}/PlaybackInfo?UserId={}", h.user),
+            None,
+        )
+        .await;
+    let fre = info["MediaSources"][0]["MediaStreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["IsForced"] == true)
+        .cloned()
+        .unwrap();
+    assert!(
+        fre["DisplayTitle"].as_str().unwrap().starts_with("French"),
+        "{fre}"
+    );
+    let (st, _) = h
+        .call(
+            "DELETE",
+            &format!("/Videos/{id}/Subtitles/{}", fre["Index"]),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(!dir.join("Clip (2020).fre.forced.srt").exists());
+    // Embedded tracks can't be deleted.
+    let (st, _) = h
+        .call(
+            "DELETE",
+            &format!("/Videos/{id}/Subtitles/{embedded}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn collections_group_movies_and_show_as_a_view() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    touch(m, "movies/Aliens (1986)/Aliens (1986).mkv");
+    touch(m, "movies/Heat (1995)/Heat (1995).mkv");
+    let h = Harness::new().await;
+    let path = m.join("movies").to_string_lossy().replace('/', "%2F");
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Library/VirtualFolders?collectionType=movies&name=Movies&paths={path}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let lib = h.get("/Library/VirtualFolders").await[0]["ItemId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+    let movies = h
+        .get("/Items?Recursive=true&IncludeItemTypes=Movie&SortBy=SortName")
+        .await;
+    let id = |i: usize| movies["Items"][i]["Id"].as_str().unwrap().to_owned();
+    let (alien, aliens) = (id(0), id(1));
+
+    // No collections yet: no Collections view.
+    assert_eq!(names(&h.get("/UserViews").await), ["Movies"]);
+
+    let (st, created) = h
+        .call(
+            "POST",
+            &format!("/Collections?Name=Alien%20Collection&Ids={aliens},{alien}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{created}");
+    let c = created["Id"].as_str().unwrap().to_owned();
+
+    let views = h.get("/UserViews?Fields=ChildCount").await;
+    assert_eq!(names(&views), ["Movies", "Collections"]);
+    assert_eq!(views["Items"][1]["CollectionType"], "boxsets");
+    // Library management still lists only real libraries.
+    assert_eq!(names(&h.get("/Library/MediaFolders").await), ["Movies"]);
+
+    let folder = views["Items"][1]["Id"].as_str().unwrap().to_owned();
+    let sets = h
+        .get(&format!(
+            "/Items?ParentId={folder}&Recursive=true&IncludeItemTypes=BoxSet&Fields=ChildCount"
+        ))
+        .await;
+    assert_eq!(names(&sets), ["Alien Collection"]);
+    assert_eq!(sets["Items"][0]["Type"], "BoxSet");
+    assert_eq!(sets["Items"][0]["ChildCount"], 2);
+
+    let members = h
+        .get(&format!("/Items?ParentId={c}&SortBy=ProductionYear"))
+        .await;
+    assert_eq!(names(&members), ["Alien", "Aliens"]);
+
+    let (st, _) = h
+        .call(
+            "DELETE",
+            &format!("/Collections/{c}/Items?Ids={alien}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Collections/{c}/Items?Ids={}", id(2)),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let members = h.get(&format!("/Items?ParentId={c}&SortBy=SortName")).await;
+    assert_eq!(names(&members), ["Aliens", "Heat"]);
+
+    // Marking the collection watched marks its members.
+    let (st, _) = h.call("POST", &format!("/UserPlayedItems/{c}"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let members = h.get(&format!("/Items?ParentId={c}&SortBy=SortName")).await;
+    assert_eq!(members["Items"][0]["UserData"]["Played"], true);
+    assert_eq!(members["Items"][1]["UserData"]["Played"], true);
+
+    // A movie isn't a collection.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Collections/{alien}/Items?Ids={aliens}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn people_studios_and_search() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    std::fs::write(
+        m.join("movies/Alien (1979)/movie.nfo"),
+        "<movie><title>Alien</title><year>1979</year><studio>20th Century Fox</studio>\
+         <genre>Horror</genre><actor><name>Sigourney Weaver</name><role>Ripley</role></actor>\
+         <director>Ridley Scott</director></movie>",
+    )
+    .unwrap();
+    touch(m, "movies/Heat (1995)/Heat (1995).mkv");
+    let h = Harness::new().await;
+    let path = m.join("movies").to_string_lossy().replace('/', "%2F");
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Library/VirtualFolders?collectionType=movies&name=Movies&paths={path}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let lib = h.get("/Library/VirtualFolders").await[0]["ItemId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+
+    let people = h.get("/Persons?SearchTerm=weav").await;
+    assert_eq!(names(&people), ["Sigourney Weaver"]);
+    assert_eq!(people["Items"][0]["Type"], "Person");
+    let directors = h.get("/Persons?PersonTypes=Director").await;
+    assert_eq!(names(&directors), ["Ridley Scott"]);
+
+    // A person's page and filmography, by the id in the movie's People.
+    let alien = h
+        .get("/Items?Recursive=true&SearchTerm=alien&Fields=People")
+        .await;
+    let pid = alien["Items"][0]["People"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["Name"] == "Sigourney Weaver")
+        .unwrap()["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p = h.get(&format!("/Users/{}/Items/{pid}", h.user)).await;
+    assert_eq!(
+        (p["Name"].as_str(), p["Type"].as_str()),
+        (Some("Sigourney Weaver"), Some("Person"))
+    );
+    let films = h
+        .get(&format!("/Items?PersonIds={pid}&IncludeItemTypes=Movie"))
+        .await;
+    assert_eq!(names(&films), ["Alien"]);
+
+    // Studios and genres the same way.
+    assert_eq!(names(&h.get("/Studios").await), ["20th Century Fox"]);
+    let sid = crate_name_id("Studio", "20th century fox");
+    let by_studio = h.get(&format!("/Items?StudioIds={sid}")).await;
+    assert_eq!(names(&by_studio), ["Alien"]);
+    let g = h.get("/Genres/Horror").await;
+    assert_eq!(g["Type"], "Genre");
+    // An unknown id matches nothing rather than everything.
+    let none = h
+        .get("/Items?PersonIds=00000000000000000000000000000001&Recursive=true")
+        .await;
+    assert_eq!(none["TotalRecordCount"], 0);
+
+    // Search hints: titles and people.
+    let hints = h.get("/Search/Hints?SearchTerm=ri&Limit=10").await;
+    let found: Vec<&str> = hints["SearchHints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["Name"].as_str().unwrap())
+        .collect();
+    assert!(found.contains(&"Ridley Scott"), "{found:?}");
+    let hints = h.get("/Search/Hints?SearchTerm=heat").await;
+    assert_eq!(hints["SearchHints"][0]["Name"], "Heat");
+    assert_eq!(hints["SearchHints"][0]["Type"], "Movie");
+}
+
+fn crate_name_id(kind: &str, name: &str) -> String {
+    jf_db::name_id(kind.parse().unwrap(), name).to_string()
 }

@@ -137,6 +137,13 @@ pub fn is_text_subtitle(codec: &str) -> bool {
             && c != "sub")
 }
 
+/// Upstream's `IsPgsFormat`.
+#[must_use]
+pub fn is_pgs_subtitle(codec: &str) -> bool {
+    let c = codec.to_ascii_lowercase();
+    c.contains("pgs") || c == "sup"
+}
+
 /// Upstream's `AudioCodec.GetFriendlyName`.
 #[must_use]
 pub fn audio_codec_name(codec: &str) -> String {
@@ -186,7 +193,12 @@ impl MediaStream {
         });
         self.is_text_subtitle_stream =
             self.kind == "Subtitle" && self.codec.as_deref().is_some_and(is_text_subtitle);
-        self.supports_external_stream = self.is_text_subtitle_stream;
+        // Upstream's `StreamSupportsExternalStream`: external files, text,
+        // and PGS (extracted to .sup for clients that draw it themselves).
+        self.supports_external_stream = self.kind == "Subtitle"
+            && (self.is_external
+                || self.is_text_subtitle_stream
+                || self.codec.as_deref().is_some_and(is_pgs_subtitle));
         self.display_title = self.compute_display_title();
     }
 
