@@ -15,17 +15,25 @@ Files in this directory:
 
 | File | Goes to |
 | --- | --- |
-| `compose.yml` | Your compose/Dockge stack dir, e.g. `/opt/stacks/jellyfin-rs/compose.yml` |
+| `compose.yml` | The stack dir, `/mnt/speedy/stacks/jellyfin-rs/compose.yml` |
 | `.env.example` | Same dir, as `.env` |
 | `config.toml` | `/mnt/jellyfin-ssd/jellyfin-rs/config.toml` |
 
-All commands run on kenmore. `$STACK` is the stack dir.
+All commands run on kenmore. `$STACK` is the stack dir
+(`/mnt/speedy/stacks/jellyfin-rs`).
 
-> **Needs the importer.** The trial and changeover use `jellyfin-rs import`,
-> which arrives with the migration importer PR. Use an image built from
-> `main` after that merges (check: `docker run --rm
-> ghcr.io/skalthoff/jellyfin-rs:edge --help` lists `import`). Preparation
-> works with any image.
+**kenmore facts** (checked 2026-12-03; the defaults in `.env.example`,
+`compose.yml` and `config.toml` already use them):
+
+| | Old `jellyfin` (video) | Old `jellyfin-music` |
+| --- | --- | --- |
+| Config dir | `/mnt/jellyfin-ssd/config` | `/mnt/jellyfin-ssd/porcupine/config` |
+| Media in container | `/media3` = plex/movies, `/media4` = plex/tv | `/momusic` = Music, `/sMusic` = plex/music, `/35BMusic` |
+| Network, port | host network, 8096 | bridge, host 8097 |
+| NPM proxy host | #5 jellyfin / home.jellyfin / plex.skalthoff.com → kenmore.skalthoff.com:8096 | #41 music.skalthoff.com → kenmore.skalthoff.com:8097 |
+
+Both run as 1000:1000 in UTC; render gid is 993. NPM (`npm-app-1`) runs on
+the host network; `kenmore.skalthoff.com` is kenmore's tailscale address.
 
 ---
 
@@ -41,14 +49,11 @@ docker inspect jellyfin jellyfin-music \
   {{.Source}} -> {{.Destination}} ro={{not .RW}}{{end}}'
 ```
 
-- Media: `compose.yml` mounts `/mnt/speedy` at `/mnt/speedy`. If either old
-  container mounts media somewhere else (for example `/mnt/speedy/plex/movies`
-  at `/media/movies`), add the same mapping to both services in
-  `compose.yml` before importing. If the two old containers disagree on a
-  path, mount the media once and remap the odd one out with
-  `--map-path OLD=NEW` on the import command (for example
-  `--map-path /music=/mnt/speedy/Music`, repeatable). Remapped items get new
-  ids; their history is matched by path.
+- Media: `compose.yml` mounts each library at the path the old containers
+  used (`/media3`, `/media4`, `/momusic`, `/sMusic`, `/35BMusic`; see the table
+  above), so item ids and library paths match without remapping. If a
+  mount ever changes on the old side, change both services in
+  `compose.yml` to match before importing.
 - Time zone: Playback Reporting stores the old servers' local time. The
   importer reads `TZ` from `.env`; set it to the zone the old containers ran
   in (`docker exec jellyfin date` shows it), or pass `--timezone`.
@@ -88,24 +93,23 @@ sudo cp config.toml /mnt/jellyfin-ssd/jellyfin-rs/config.toml
 docker compose pull
 ```
 
-**P4. Trust nginx-proxy-manager.** Find the address NPM reaches the server from:
+**P4. Trust nginx-proxy-manager.** NPM runs on the host network and
+forwards to `kenmore.skalthoff.com:<port>`, so requests reach the container
+from this stack's network gateway (`10.200.1.1`, pinned in `compose.yml`),
+or from kenmore's tailscale address `100.121.208.91` if Docker's userland
+proxy is off. `config.toml` trusts both. T3 checks which one is right.
 
-```sh
-docker inspect npm-app-1 \
-  -f '{{range $n, $c := .NetworkSettings.Networks}}{{$n}} ip={{$c.IPAddress}} gw={{$c.Gateway}}{{"\n"}}{{end}}'
-```
-
-NPM forwards to the host port, so requests arrive from the **gateway** of
-NPM's network (and from its IP if you later put both on one network). Put
-both in `known_proxies` in `/mnt/jellyfin-ssd/jellyfin-rs/config.toml`, e.g.
-`known_proxies = ["172.20.0.1", "172.20.0.5"]`.
+If `docker compose` complains that the network `jellyfin-rs_default` has a
+different config (it was first created without the pinned subnet), remove
+it once with `docker network rm jellyfin-rs_default`; nothing else uses it.
 
 **P5. GPU check.** On the host, `ls -l /dev/dri/renderD128` should show group
-`render`. Inside the container, once it runs:
+`render`. Then, in one-off containers (the server isn't started):
 
 ```sh
-docker exec jellyfin-rs /usr/lib/jellyfin-ffmpeg/vainfo --display drm --device /dev/dri/renderD128
-docker exec jellyfin-rs jellyfin-rs transcode-selftest   # once the transcoding work has merged
+docker compose run --rm --entrypoint /usr/lib/jellyfin-ffmpeg/vainfo jellyfin-rs \
+  --display drm --device /dev/dri/renderD128
+docker compose run --rm jellyfin-rs transcode-selftest
 ```
 
 `vainfo` should list `iHD` and HEVC/AV1 encode entrypoints. The selftest
@@ -131,8 +135,8 @@ the changeover (and a full library refresh).
 
 ## Trial (side by side, nothing changes for anyone)
 
-The old servers keep running on their ports; jellyfin-rs runs on **8097**
-(`JF_PORT=8097` in `.env`).
+The old servers keep running on their ports (8096 and 8097); jellyfin-rs
+runs on **8098** (`JF_PORT=8098` in `.env`). Nothing in NPM changes.
 
 **T1. Dry-run import against live copies.** The importer copies the DB files
 (and any `-wal`) to a temp dir before reading, so it is safe while the old
@@ -159,7 +163,7 @@ docker compose ps                       # STATUS should become "(healthy)"
 The first scan reads every library but skips probing for imported items.
 Watch it with `docker compose logs -f jellyfin-rs`.
 
-**T3. Try it.** Open `http://kenmore:8097` and sign in with an existing
+**T3. Try it.** Open `http://kenmore:8098` and sign in with an existing
 account and password. Then check:
 
 - [ ] Home screen shows the same Continue Watching / Next Up as the old server.
@@ -170,10 +174,17 @@ account and password. Then check:
       shows the Video engine busy.
 - [ ] An HDR title tone-maps (OpenCL) without green or washed-out frames.
 - [ ] Music: browse artists/albums, play an album, lyrics show; Jellify on a
-      phone pointed at `http://kenmore:8097`.
-- [ ] Android TV, iOS and the LG webOS app can add the server at :8097 and play.
-- [ ] Seerr: in Seerr settings, a *test* connection to `http://kenmore:8097`
+      phone pointed at `http://kenmore:8098`.
+- [ ] Android TV, iOS and the LG webOS app can add the server at :8098 and play.
+- [ ] Seerr: in Seerr settings, a *test* connection to `http://kenmore:8098`
       with an API key from the new dashboard succeeds (don't save it yet).
+- [ ] **Proxy trust.** Add a temporary NPM proxy host (e.g.
+      `rs-test.skalthoff.com` → `http://kenmore.skalthoff.com:8098`, websockets
+      on), sign in through it from a phone on mobile data, and check
+      Dashboard → Activity / Devices: the phone's real IP must show, not
+      `10.200.1.1` or `100.121.208.91`. If one of those shows, tell Claude
+      which one, with `docker compose logs jellyfin-rs | grep -i forwarded`.
+      Delete the temporary proxy host afterwards.
 
 To repeat the trial with fresh data:
 `docker compose down && sudo rm -rf /mnt/jellyfin-ssd/jellyfin-rs/data/* && docker compose run --rm importer`.
@@ -182,10 +193,10 @@ To repeat the trial with fresh data:
 
 ## Changeover (about 30 minutes, everyone offline)
 
-**C1. Note the current ports and proxy hosts.** In NPM, write down each
-proxy host that points at Jellyfin (the video hostname and the music
-hostname) and the port each forwards to. `docker ps --format '{{.Names}} {{.Ports}}' | grep jellyfin`
-shows the old ports.
+**C1. Check the proxy hosts are as expected.** In NPM: #5
+(jellyfin / home.jellyfin / plex.skalthoff.com) → `kenmore.skalthoff.com:8096`
+and #41 (music.skalthoff.com) → `kenmore.skalthoff.com:8097`. If either
+changed since 2026-12-03, note the new values for rollback.
 
 **C2. Stop everything.**
 
@@ -224,7 +235,7 @@ It must end with a summary and exit 0. If it fails, go to **Rollback**; nothing
 has changed yet.
 
 **C5. Take over the port.** Set `JF_PORT=8096` in `.env` (the old `jellyfin`
-port), and pin the tag you tested: `JF_TAG=sha-xxxxxxx` (see
+port, free now that it is stopped), and pin the tag you tested: `JF_TAG=sha-xxxxxxx` (see
 `docker inspect ghcr.io/skalthoff/jellyfin-rs:edge -f '{{index .Config.Labels "org.opencontainers.image.revision"}}'`).
 
 ```sh
@@ -232,10 +243,10 @@ docker compose up -d jellyfin-rs
 docker compose ps        # wait for (healthy)
 ```
 
-**C6. Repoint NPM.** Edit the **music** proxy host so it forwards to the same
-host port as the video one (8096). The video host needs no change if it
-already pointed at 8096. Enable "Websockets Support" on both. Both hostnames
-now reach the one server.
+**C6. Repoint NPM.** Edit proxy host **#41** (music.skalthoff.com) to
+forward to `kenmore.skalthoff.com:8096`. #5 already points at 8096 and needs
+no change. Keep "Websockets Support" on for both. All the hostnames now
+reach the one server.
 
 **C7. Check, then reopen.**
 
@@ -263,7 +274,7 @@ docker update --restart=unless-stopped jellyfin jellyfin-music
 docker start jellyfin jellyfin-music
 ```
 
-Then set the NPM music proxy host back to the port noted in C1. The old
+Then set NPM proxy host #41 (music.skalthoff.com) back to port 8097. The old
 servers' dirs were never mounted writable, so they need no restore. Only if
 something did touch them, restore from the C3 tarball (stop the containers
 first):
@@ -273,7 +284,7 @@ sudo tar -C / -xzf /mnt/speedy/backups/jellyfin-pre-rs-$STAMP.tgz
 ```
 
 The ZFS snapshot is for media. Nothing in this process writes to
-`/mnt/speedy` (it is mounted read-only), so you should never need
+`/mnt/speedy` (media is mounted read-only), so you should never need
 `zfs rollback`. If you do, roll back only the affected dataset, and know that
 it discards *every* change on that dataset since C3, including new downloads
 from Sonarr/Radarr.
