@@ -128,6 +128,11 @@ impl Runner {
             .iter()
             .map(|(k, v)| (k.clone(), fill(v, vars, &mut missing)))
             .collect();
+        if let Some(t) = &step.token_var
+            && !vars.contains_key(t)
+        {
+            missing.push(t.clone());
+        }
         // Expectations may name variables too; a missing one means skip.
         let e = &step.expect;
         for text in e
@@ -213,7 +218,9 @@ impl Runner {
     ) -> anyhow::Result<(u16, String, Vec<u8>)> {
         let method = reqwest::Method::from_bytes(method.as_bytes())?;
         let mut req = self.http.request(method, format!("{}{path}", self.base));
-        let token = vars.get("token").filter(|_| !step.anonymous);
+        let token = vars
+            .get(step.token_var.as_deref().unwrap_or("token"))
+            .filter(|_| !step.anonymous);
         let identity = scenario.identity.clone();
         let with_token = |id: &str| match token {
             Some(t) => format!("{id}, Token=\"{t}\""),

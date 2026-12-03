@@ -27,47 +27,55 @@ req = "POST /Auth/Keys?App=Seerr"
 [[step]]
 name = "find API key"
 req = "GET /Auth/Keys"
-save = { token = "Items[AppName=Seerr].AccessToken" }
+save = { api_key = "Items[AppName=Seerr].AccessToken" }
 
 [[step]]
 name = "api key: libraries"
+token_var = "api_key"
 req = "GET /Library/MediaFolders"
 expect = { min_items = { Items = 3 }, present = ["Items[CollectionType=movies].Id"] }
 
 [[step]]
 name = "api key: users to import"
+token_var = "api_key"
 req = "GET /Users"
 expect = { min_items = { "" = 1 } }
 
 [[step]]
 name = "api key: library contents"
+token_var = "api_key"
 req = "GET /Items?SortBy=SortName&SortOrder=Ascending&IncludeItemTypes=Series,Movie,Others&Recursive=true&StartIndex=0&ParentId=${movies_view}&collapseBoxSetItems=false"
 expect = { min_items = { Items = 2 } }
 
 [[step]]
 name = "api key: recently added"
+token_var = "api_key"
 req = "GET /Items/Latest?Limit=12&ParentId=${movies_view}&userId=${user_id}"
 
 [[step]]
 name = "api key: item data"
+token_var = "api_key"
 req = "GET /Items?ids=${movie_id}&fields=ProviderIds,MediaSources,Width,Height,IsHD,DateCreated"
 expect = { present = ["Items.0.ProviderIds", "Items.0.MediaSources.0.MediaStreams"] }
 
 [[step]]
 name = "api key: series item data"
+token_var = "api_key"
 req = "GET /Items?ids=${series_id}&fields=ProviderIds,DateCreated"
 
 [[step]]
 name = "api key: seasons"
+token_var = "api_key"
 req = "GET /Shows/${series_id}/Seasons"
 expect = { min_items = { Items = 1 } }
 
 [[step]]
 name = "api key: episodes"
+token_var = "api_key"
 req = "GET /Shows/${series_id}/Episodes?seasonId=${season_id}"
 expect = { min_items = { Items = 2 } }
 
 [[step]]
 name = "delete API key"
-req = "DELETE /Auth/Keys/${token}"
+req = "DELETE /Auth/Keys/${api_key}"
 why = "cleanup; Seerr leaves its key in place"

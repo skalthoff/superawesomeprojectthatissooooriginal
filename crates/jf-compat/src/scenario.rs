@@ -77,6 +77,9 @@ pub struct Step {
     /// Send without the token, as clients do before login.
     #[serde(default)]
     pub anonymous: bool,
+    /// Authenticate with this variable instead of `token` (e.g. an API key).
+    /// The step is skipped when the variable is not set.
+    pub token_var: Option<String>,
     /// Why the client makes this request; shown in failure messages.
     pub why: Option<String>,
 }

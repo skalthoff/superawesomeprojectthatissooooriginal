@@ -57,6 +57,14 @@
   "user playlists",
 ]
 "seerr" = [
+  "api key: episodes",
+  "api key: item data",
+  "api key: libraries",
+  "api key: library contents",
+  "api key: recently added",
+  "api key: seasons",
+  "api key: series item data",
+  "api key: users to import",
   "create API key",
   "delete API key",
   "find API key",
