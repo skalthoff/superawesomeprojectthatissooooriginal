@@ -218,6 +218,16 @@ async fn list(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Value>> {
     if query.parent_id.is_none() && !query.recursive && query.ids.is_empty() {
         return views_result(state, v, q).await;
     }
+    // A playlist's children are its entries, in order.
+    if let Some(p) = query.parent_id
+        && state
+            .db
+            .item(p)
+            .await?
+            .is_some_and(|i| i.kind == ItemKind::Playlist)
+    {
+        return crate::routes::playlists::playlist_items(state, v, p, q).await;
+    }
     let (items, total) = state.db.query_items(&query).await?;
     let dtos = item_dtos(
         state,
@@ -914,6 +924,28 @@ async fn filters2(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResul
 }
 
 async fn genres(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult<Json<Value>> {
+    // Asked about music only (Lyrebird), across the libraries or one
+    // library: music genres. Narrower parents keep the facets below.
+    let include = kinds(&q, "IncludeItemTypes");
+    let library_scope = match q.id("ParentId")? {
+        None => true,
+        Some(p) => state
+            .db
+            .item(p)
+            .await?
+            .is_some_and(|i| i.kind == ItemKind::CollectionFolder),
+    };
+    if library_scope
+        && !include.is_empty()
+        && include.iter().all(|k| {
+            matches!(
+                k,
+                ItemKind::Audio | ItemKind::MusicAlbum | ItemKind::MusicArtist
+            )
+        })
+    {
+        return crate::routes::music::music_genre_list(&state, &auth, &q).await;
+    }
     let (genres, _, _) = facets(&state, &auth, &q).await?;
     let server_id = state.settings().await.server_id;
     let items: Vec<Value> = genres
