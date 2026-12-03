@@ -83,6 +83,15 @@ impl Hub {
             .retain(|_, c| c.session_id != session_id);
     }
 
+    /// Close every socket of a user, so their devices reconnect with what
+    /// they may now see (after a permission change).
+    pub async fn close_user(&self, user: JfId) {
+        self.conns
+            .write()
+            .await
+            .retain(|_, c| c.user_id != Some(user));
+    }
+
     /// Whether a session has a socket open, so it can be remote controlled.
     pub async fn is_connected(&self, session_id: &str) -> bool {
         self.conns
@@ -213,6 +222,17 @@ mod tests {
         let m: Value = serde_json::from_str(&all.recv().await.unwrap()).unwrap();
         assert_eq!(m["MessageType"], "LibraryChanged");
         assert!(some.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn closing_a_user_ends_only_their_sockets() {
+        let hub = Hub::default();
+        let (a, b) = (JfId::new_random(), JfId::new_random());
+        let (_, mut ra) = hub.connect("a".into(), Some(a), None).await;
+        let (_, _rb) = hub.connect("b".into(), Some(b), None).await;
+        hub.close_user(a).await;
+        assert!(ra.recv().await.is_none());
+        assert!(hub.is_connected("b").await);
     }
 
     #[tokio::test]

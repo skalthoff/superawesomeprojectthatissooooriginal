@@ -141,6 +141,47 @@ impl Db {
         Ok(())
     }
 
+    /// Replace a user's `UserPolicy`.
+    pub async fn set_user_policy(&self, id: JfId, policy: &serde_json::Value) -> Result<()> {
+        sqlx::query("UPDATE users SET policy = ? WHERE id = ?")
+            .bind(policy.to_string())
+            .bind(id.to_n())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Replace a user's `UserConfiguration`.
+    pub async fn set_user_configuration(&self, id: JfId, config: &serde_json::Value) -> Result<()> {
+        sqlx::query("UPDATE users SET configuration = ? WHERE id = ?")
+            .bind(config.to_string())
+            .bind(id.to_n())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Delete a user, with their sessions. Their watch history goes too.
+    pub async fn delete_user(&self, id: JfId) -> Result<()> {
+        sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(id.to_n())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Sign a user out everywhere except `keep`. Returns the tokens removed.
+    pub async fn end_user_sessions(&self, id: JfId, keep: Option<&str>) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "DELETE FROM sessions WHERE user_id = ? AND token IS NOT ? RETURNING token",
+        )
+        .bind(id.to_n())
+        .bind(keep)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|(t,)| t).collect())
+    }
+
     pub async fn record_login(&self, id: JfId) -> Result<()> {
         let t = now();
         sqlx::query("UPDATE users SET last_login_at = ?, last_activity_at = ? WHERE id = ?")

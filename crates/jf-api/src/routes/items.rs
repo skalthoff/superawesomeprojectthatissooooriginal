@@ -175,6 +175,8 @@ fn item_query(q: &Q, v: &Viewer) -> ApiResult<ItemQuery> {
         parent_index_number: q.int("ParentIndexNumber"),
         search_term: q.str("SearchTerm").map(str::to_owned),
         name_starts_with: q.str("NameStartsWith").map(str::to_owned),
+        name_less_than: q.str("NameLessThan").map(str::to_owned),
+        name_starts_with_or_greater: q.str("NameStartsWithOrGreater").map(str::to_owned),
         years: q
             .list("Years")
             .iter()

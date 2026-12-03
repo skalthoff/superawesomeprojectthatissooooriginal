@@ -63,6 +63,16 @@ impl Db {
         Ok(id)
     }
 
+    /// Delete a collection (its membership goes with it). Never touches
+    /// the members themselves.
+    pub async fn delete_collection(&self, collection: JfId) -> Result<()> {
+        sqlx::query("DELETE FROM items WHERE id = ? AND kind = 'BoxSet'")
+            .bind(collection.to_n())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Whether any collection exists.
     pub async fn has_collections(&self) -> Result<bool> {
         let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM items WHERE kind = 'BoxSet'")

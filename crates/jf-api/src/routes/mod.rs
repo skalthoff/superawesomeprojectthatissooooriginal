@@ -1,3 +1,4 @@
+mod admin;
 mod branding;
 mod collections;
 mod images;
@@ -13,6 +14,7 @@ mod socket;
 mod startup;
 pub(crate) mod subtitles;
 mod system;
+mod user_admin;
 mod users;
 
 use axum::Router;
@@ -28,6 +30,7 @@ pub fn router() -> Router<AppState> {
         .merge(startup::router())
         .merge(localization::router())
         .merge(users::router())
+        .merge(user_admin::router())
         .merge(branding::router())
         .merge(items::router())
         .merge(library::router())
@@ -40,6 +43,7 @@ pub fn router() -> Router<AppState> {
         .merge(socket::router())
         .merge(collections::router())
         .merge(names::router())
+        .merge(admin::router())
         // Not implemented yet, but asked for by clients during setup and
         // login. Answer with "off" / "empty" rather than 404.
         .route("/quickconnect/enabled", get(|| async { axum::Json(false) }))

@@ -1,8 +1,9 @@
 //! People, genres and studios: names stored in each item's metadata that
 //! clients browse as if they were items of their own.
 //!
-//! Their ids are Jellyfin-style hashes of the kind and the lowercase name,
-//! which can't be reversed, so [`Db::sync_names`] keeps a table of the
+//! Their ids are the ones Jellyfin gives them, so favourites and played
+//! state imported from Jellyfin line up. Those are hashes, which can't be
+//! reversed, so [`Db::sync_names`] keeps a table of the
 //! names in use for [`Db::name_by_id`].
 
 use jf_core::id::JfId;
@@ -22,10 +23,67 @@ fn source(kind: ItemKind) -> Option<(&'static str, bool)> {
     }
 }
 
-/// The id clients see for a name of this kind.
+/// The id clients see for a name of this kind: Jellyfin's id for it.
+///
+/// Jellyfin keeps a folder per name under its metadata folder and hashes
+/// that folder's path relative to its data folder, lowercased (its
+/// `EnableNormalizedItemByNameIds` default), behind the type's name. This
+/// assumes the metadata folder was in its default place.
 #[must_use]
 pub fn name_id(kind: ItemKind, name: &str) -> JfId {
-    JfId::for_item(kind.type_full_name(), &name.to_lowercase(), false)
+    JfId::for_item(kind.type_full_name(), &by_name_key(kind, name), true)
+}
+
+/// `metadata\<Folder>\<valid file name>`, as Jellyfin's `GetPath` builds it
+/// for each by-name type.
+fn by_name_key(kind: ItemKind, name: &str) -> String {
+    let file = valid_filename(name);
+    let file = file.trim().trim_end_matches('.');
+    let folder = match kind {
+        ItemKind::Person => {
+            // People are spread over subfolders by their first letter or
+            // digit. .NET looks at UTF-16 units, so only BMP characters
+            // qualify.
+            let first = file
+                .chars()
+                .find(|c| u32::from(*c) <= 0xFFFF && c.is_alphanumeric());
+            return match first {
+                Some(c) => format!("metadata\\People\\{c}\\{file}"),
+                None => join("metadata\\People", file),
+            };
+        }
+        ItemKind::Genre => "Genre",
+        ItemKind::MusicGenre => "MusicGenre",
+        ItemKind::Studio => "Studio",
+        ItemKind::MusicArtist => "artists",
+        _ => "Year",
+    };
+    join(&format!("metadata\\{folder}"), file)
+}
+
+/// .NET's `Path.Combine`: an empty part adds nothing.
+fn join(dir: &str, file: &str) -> String {
+    if file.is_empty() {
+        dir.to_owned()
+    } else {
+        format!("{dir}\\{file}")
+    }
+}
+
+/// Jellyfin's `GetValidFilename`: characters that can't be in a file name
+/// become spaces.
+fn valid_filename(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if u32::from(c) < 32
+                || matches!(c, '"' | '<' | '>' | '|' | ':' | '*' | '?' | '\\' | '/')
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// Which names to list.
@@ -131,5 +189,42 @@ impl Db {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(row.and_then(|(k, n)| Some((k.parse::<ItemKind>().ok()?, n))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_match_jellyfin() {
+        // Hashes of Jellyfin's by-name paths, computed independently.
+        assert_eq!(
+            name_id(ItemKind::Person, "Tom Hanks").to_n(),
+            "f4a8fd97b64456407534a07c6c5bcd14"
+        );
+        assert_eq!(
+            name_id(ItemKind::Genre, "Science Fiction").to_n(),
+            "0430d514c35e1f158fa93f1eeb8361ea"
+        );
+        // A slash can't be in a folder name, so it becomes a space.
+        assert_eq!(
+            name_id(ItemKind::Studio, "AC/DC").to_n(),
+            "1f8e4a85987e9b15121afcc16f3a2901"
+        );
+        // Case, surrounding space and a trailing period don't matter.
+        assert_eq!(
+            name_id(ItemKind::Genre, " science fiction. "),
+            name_id(ItemKind::Genre, "Science Fiction")
+        );
+    }
+
+    #[test]
+    fn people_folders() {
+        assert_eq!(
+            by_name_key(ItemKind::Person, "'Weird Al' Yankovic"),
+            "metadata\\People\\W\\'Weird Al' Yankovic"
+        );
+        assert_eq!(by_name_key(ItemKind::Person, "???"), "metadata\\People");
     }
 }

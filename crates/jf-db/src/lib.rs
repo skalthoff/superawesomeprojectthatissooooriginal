@@ -4,6 +4,7 @@
 //! connection, so the schema can change without touching the API layer.
 
 mod collections;
+mod edit;
 mod import;
 mod items;
 mod libraries;
@@ -24,6 +25,7 @@ use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
 pub use collections::collections_folder_id;
+pub use edit::{EditField, EditValue, ItemEdit};
 pub use import::{ImportedSession, ImportedUser};
 pub use items::{Item, ItemQuery, ItemSort};
 pub use libraries::{LibraryRecord, ScanStats, library_id_for_name};
