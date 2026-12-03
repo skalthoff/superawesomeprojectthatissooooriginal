@@ -32,6 +32,7 @@ client work. No libraries or playback yet.
 | `jf-media` | ffprobe now, ffmpeg transcoding later |
 | `jf-transcode` | Playback decisions from the client's device profile, the quality ladder, the fixed segment grid, ffmpeg on the Arc A380 (QSV/VA-API, with CPU fallback), seek-started encodes and the segment cache |
 | `jf-subtitles` | Subtitle parsing and conversion (SRT, WebVTT, ASS/SSA, TTML, JSON), one-pass extraction of embedded tracks and fonts, the delivery choice per client |
+| `jf-segments` | Intro, credits, recap and preview detection (chapter names, audio fingerprints shared across a season) for the media segments API |
 | `jf-db` | SQLite schema and queries (sqlx): users, libraries, the item tree, the play-event log |
 | `jf-service` | Background work: scan, read local metadata, probe; periodic rescans |
 | `jf-api` | axum routes matching Jellyfin's paths and JSON |

@@ -20,6 +20,7 @@ jf-import = { path = "crates/jf-import" }
 jf-naming = { path = "crates/jf-naming" }
 jf-transcode = { path = "crates/jf-transcode" }
 jf-subtitles = { path = "crates/jf-subtitles" }
+jf-segments = { path = "crates/jf-segments" }
 
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }

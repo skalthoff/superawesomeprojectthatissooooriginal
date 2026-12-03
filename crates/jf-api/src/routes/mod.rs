@@ -5,6 +5,7 @@ mod images;
 pub(crate) mod items;
 mod library;
 mod localization;
+mod media_segments;
 mod names;
 mod playback;
 pub(crate) mod playstate;
@@ -37,6 +38,7 @@ pub fn router() -> Router<AppState> {
         .merge(playback::router())
         .merge(hls::router())
         .merge(subtitles::router())
+        .merge(media_segments::router())
         .merge(socket::router())
         .merge(collections::router())
         .merge(names::router())

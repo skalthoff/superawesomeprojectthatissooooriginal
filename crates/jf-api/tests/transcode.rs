@@ -58,7 +58,12 @@ impl H {
         }
     }
 
-    async fn raw(&self, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Vec<u8>, String) {
+    async fn raw(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Vec<u8>, String) {
         let req = Request::builder()
             .method(method)
             .uri(uri)
@@ -78,7 +83,13 @@ impl H {
             .and_then(|h| h.to_str().ok())
             .unwrap_or_default()
             .to_owned();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
         (st, bytes, ct)
     }
 
@@ -115,31 +126,68 @@ async fn mkv_on_ios_gets_hls_with_levels_and_seekable_segments() {
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("Clip (2020).mkv");
     let ok = Command::new("ffmpeg")
-        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24000/1001",
-               "-f", "lavfi", "-i", "sine=frequency=300:sample_rate=48000", "-t", "20",
-               "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "ac3"])
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=24000/1001",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=300:sample_rate=48000",
+            "-t",
+            "20",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "ac3",
+        ])
         .arg(&file)
         .status()
         .unwrap();
     assert!(ok.success());
 
     let h = H::new().await;
-    let path = media.path().join("movies").to_string_lossy().replace('/', "%2F");
+    let path = media
+        .path()
+        .join("movies")
+        .to_string_lossy()
+        .replace('/', "%2F");
     let (st, _, _) = h
-        .raw("POST", &format!("/Library/VirtualFolders?collectionType=movies&name=Movies&paths={path}"), None)
+        .raw(
+            "POST",
+            &format!("/Library/VirtualFolders?collectionType=movies&name=Movies&paths={path}"),
+            None,
+        )
         .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
     let (_, b, _) = h.raw("GET", "/Library/VirtualFolders", None).await;
     let lib: Value = serde_json::from_slice(&b).unwrap();
     let lib = lib[0]["ItemId"].as_str().unwrap().to_owned();
-    h.state.refresher.refresh_library(lib.parse().unwrap()).await.unwrap();
-    let (_, b, _) = h.raw("GET", "/Items?Recursive=true&IncludeItemTypes=Movie", None).await;
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+    let (_, b, _) = h
+        .raw("GET", "/Items?Recursive=true&IncludeItemTypes=Movie", None)
+        .await;
     let items: Value = serde_json::from_slice(&b).unwrap();
     let id = items["Items"][0]["Id"].as_str().unwrap().to_owned();
 
     // PlaybackInfo with the iOS profile: no direct play for MKV.
     let (st, b, _) = h
-        .raw("POST", &format!("/Items/{id}/PlaybackInfo"), Some(json!({"DeviceProfile": ios_profile()})))
+        .raw(
+            "POST",
+            &format!("/Items/{id}/PlaybackInfo"),
+            Some(json!({"DeviceProfile": ios_profile()})),
+        )
         .await;
     assert_eq!(st, StatusCode::OK);
     let info: Value = serde_json::from_slice(&b).unwrap();
@@ -148,10 +196,18 @@ async fn mkv_on_ios_gets_hls_with_levels_and_seekable_segments() {
     assert_eq!(src["TranscodingSubProtocol"], "hls");
     assert_eq!(src["TranscodingContainer"], "mp4");
     let url = src["TranscodingUrl"].as_str().unwrap().to_owned();
-    assert!(url.starts_with(&format!("/videos/{id}/master.m3u8?")), "{url}");
-    assert!(url.contains("TranscodeReasons=ContainerNotSupported"), "{url}");
+    assert!(
+        url.starts_with(&format!("/videos/{id}/master.m3u8?")),
+        "{url}"
+    );
+    assert!(
+        url.contains("TranscodeReasons=ContainerNotSupported"),
+        "{url}"
+    );
     // Without a profile, nothing changes for clients that decide themselves.
-    let (_, b, _) = h.raw("POST", &format!("/Items/{id}/PlaybackInfo"), None).await;
+    let (_, b, _) = h
+        .raw("POST", &format!("/Items/{id}/PlaybackInfo"), None)
+        .await;
     let plain: Value = serde_json::from_slice(&b).unwrap();
     assert!(plain["MediaSources"][0]["TranscodingUrl"].is_null());
 
@@ -169,15 +225,28 @@ async fn mkv_on_ios_gets_hls_with_levels_and_seekable_segments() {
     let segs: Vec<&str> = level.lines().filter(|l| !l.starts_with('#')).collect();
     assert_eq!(segs.len(), 7);
     let level_base = format!("{base}hls1/0/");
-    let (st, init, ct) = h.raw("GET", &format!("{level_base}init.mp4?{}", segs[0].split_once('?').unwrap().1), None).await;
+    let (st, init, ct) = h
+        .raw(
+            "GET",
+            &format!(
+                "{level_base}init.mp4?{}",
+                segs[0].split_once('?').unwrap().1
+            ),
+            None,
+        )
+        .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ct, "video/mp4");
     assert!(!init.is_empty());
-    let (st, seg0, _) = h.raw("GET", &format!("{level_base}{}", segs[0]), None).await;
+    let (st, seg0, _) = h
+        .raw("GET", &format!("{level_base}{}", segs[0]), None)
+        .await;
     assert_eq!(st, StatusCode::OK);
     assert!(!seg0.is_empty());
     // Seek to the end: a new encode starts there.
-    let (st, _, _) = h.raw("GET", &format!("{level_base}{}", segs[6]), None).await;
+    let (st, _, _) = h
+        .raw("GET", &format!("{level_base}{}", segs[6]), None)
+        .await;
     assert_eq!(st, StatusCode::OK);
     // A lower level, same grid.
     let (st, _, _) = h
@@ -190,6 +259,12 @@ async fn mkv_on_ios_gets_hls_with_levels_and_seekable_segments() {
     assert_eq!(st, StatusCode::NOT_FOUND);
 
     // The player stops: encodes end.
-    let (st, _, _) = h.raw("DELETE", "/Videos/ActiveEncodings?DeviceId=dev-ios&PlaySessionId=x", None).await;
+    let (st, _, _) = h
+        .raw(
+            "DELETE",
+            "/Videos/ActiveEncodings?DeviceId=dev-ios&PlaySessionId=x",
+            None,
+        )
+        .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
 }

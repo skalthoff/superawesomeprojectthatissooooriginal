@@ -1146,6 +1146,7 @@ dependencies = [
  "jf-core",
  "jf-db",
  "jf-media",
+ "jf-segments",
  "jf-service",
  "jf-subtitles",
  "jf-transcode",
@@ -1251,6 +1252,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "jf-segments"
+version = "0.1.0"
+dependencies = [
+ "jf-core",
+ "jf-db",
+ "md-5",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "jf-server"
 version = "0.1.0"
 dependencies = [
@@ -1260,6 +1275,7 @@ dependencies = [
  "jf-api",
  "jf-core",
  "jf-db",
+ "jf-segments",
  "jf-transcode",
  "tokio",
  "tracing",
