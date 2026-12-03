@@ -226,6 +226,9 @@ pub struct ScannedItem {
     pub container: Option<String>,
     pub size: Option<u64>,
     pub file_modified_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// A video sharing its folder with other items, so folder-wide files
+    /// (`poster.jpg`, `movie.nfo`) are not its own.
+    pub in_mixed_folder: bool,
 }
 
 impl ScannedItem {
@@ -260,6 +263,7 @@ impl ScannedItem {
             container: None,
             size: None,
             file_modified_at: None,
+            in_mixed_folder: false,
         }
     }
 }

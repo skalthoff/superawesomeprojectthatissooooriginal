@@ -50,6 +50,14 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("no web_dir configured; serving the API only");
     }
 
+    let periodic = (state.config.scan_interval_minutes > 0).then(|| {
+        state
+            .refresher
+            .spawn_periodic(std::time::Duration::from_secs(
+                state.config.scan_interval_minutes * 60,
+            ))
+    });
+
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding {bind}"))?;
@@ -60,6 +68,9 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    if let Some(p) = periodic {
+        p.abort();
+    }
     db.close().await;
     tracing::info!("stopped");
     Ok(())

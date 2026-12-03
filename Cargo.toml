@@ -14,6 +14,8 @@ jf-core = { path = "crates/jf-core" }
 jf-db = { path = "crates/jf-db" }
 jf-api = { path = "crates/jf-api" }
 jf-library = { path = "crates/jf-library" }
+jf-media = { path = "crates/jf-media" }
+jf-service = { path = "crates/jf-service" }
 jf-naming = { path = "crates/jf-naming" }
 
 anyhow = "1"

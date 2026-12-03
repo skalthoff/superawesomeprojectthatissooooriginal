@@ -238,8 +238,8 @@ impl Db {
                     primary_version_id, extra_type, name, sort_name, path, is_folder,
                     is_virtual, video_type, additional_parts, production_year,
                     premiere_date, index_number, index_number_end, parent_index_number,
-                    container, size, file_modified_at, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    container, size, file_modified_at, in_mixed_folder, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(id) DO UPDATE SET
                     kind = excluded.kind,
                     parent_id = excluded.parent_id,
@@ -266,6 +266,7 @@ impl Db {
                     container = excluded.container,
                     size = excluded.size,
                     file_modified_at = excluded.file_modified_at,
+                    in_mixed_folder = excluded.in_mixed_folder,
                     updated_at = CASE WHEN items.file_modified_at IS excluded.file_modified_at
                                       AND items.size IS excluded.size
                                       AND items.parent_id IS excluded.parent_id
@@ -301,6 +302,7 @@ impl Db {
             .bind(item.file_modified_at.map(|t| {
                 t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
             }))
+            .bind(item.in_mixed_folder)
             .bind(&ts)
             .bind(&ts)
             .execute(&mut *tx)

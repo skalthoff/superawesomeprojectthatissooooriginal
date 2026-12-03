@@ -3,6 +3,8 @@ use std::time::Instant;
 
 use jf_core::config::Config;
 use jf_db::{Db, ServerSettings};
+use jf_media::Prober;
+use jf_service::Refresher;
 use tokio::sync::RwLock;
 
 /// Shared state for request handlers. Cheap to clone.
@@ -13,6 +15,8 @@ pub struct AppState {
     /// Cached copy of the runtime settings; written through to the database.
     pub settings: Arc<RwLock<ServerSettings>>,
     pub started: Instant,
+    /// Library scans and metadata refreshes.
+    pub refresher: Refresher,
 }
 
 impl AppState {
@@ -20,7 +24,9 @@ impl AppState {
     pub async fn new(db: Db, config: Config) -> Result<Self, jf_db::DbError> {
         let default_name = hostname();
         let settings = db.server_settings(&default_name).await?;
+        let prober = Prober::new(&config.ffprobe, config.probe_concurrency);
         Ok(Self {
+            refresher: Refresher::new(db.clone(), prober),
             db,
             config: Arc::new(config),
             settings: Arc::new(RwLock::new(settings)),

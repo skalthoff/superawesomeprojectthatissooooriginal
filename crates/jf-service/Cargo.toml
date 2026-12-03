@@ -1,0 +1,24 @@
+[package]
+name = "jf-service"
+description = "Background work for jellyfin-rs: library scans and metadata refreshes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jf-core.workspace = true
+jf-db.workspace = true
+jf-library.workspace = true
+jf-media.workspace = true
+chrono.workspace = true
+md-5.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

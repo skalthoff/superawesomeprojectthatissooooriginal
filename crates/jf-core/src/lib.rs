@@ -7,6 +7,7 @@ pub mod config;
 pub mod id;
 pub mod item;
 pub mod localization;
+pub mod media;
 
 /// Product name reported to clients.
 pub const PRODUCT_NAME: &str = "Jellyfin Server";

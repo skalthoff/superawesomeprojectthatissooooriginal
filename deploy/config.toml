@@ -4,3 +4,9 @@ bind = "0.0.0.0:8096"
 data_dir = "/data"
 cache_dir = "/cache"
 web_dir = "/usr/share/jellyfin/web"
+# jellyfin-ffmpeg, installed in the image, has the Intel Arc (QSV/VAAPI) bits.
+ffmpeg = "/usr/lib/jellyfin-ffmpeg/ffmpeg"
+ffprobe = "/usr/lib/jellyfin-ffmpeg/ffprobe"
+probe_concurrency = 4
+# Rescan every library twice a day (0 turns automatic scans off).
+scan_interval_minutes = 720

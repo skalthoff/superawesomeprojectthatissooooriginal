@@ -14,10 +14,18 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked && cp target/release/jellyfin-rs /jellyfin-rs
 
 FROM debian:trixie-slim
-# Intel media driver for the Arc A380 (QSV/VAAPI). FFmpeg arrives with the
-# transcoding phase; the driver is installed now so the image layout is final.
+# jellyfin-ffmpeg from Jellyfin's own repository: the build upstream Jellyfin
+# uses, with the Intel media driver for the Arc A380 (QSV/VAAPI).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates intel-media-va-driver \
+ && apt-get install -y --no-install-recommends ca-certificates curl gnupg \
+ && mkdir -p /etc/apt/keyrings \
+ && curl -fsSL https://repo.jellyfin.org/jellyfin_team.gpg.key \
+      | gpg --dearmor -o /etc/apt/keyrings/jellyfin.gpg \
+ && printf 'Types: deb\nURIs: https://repo.jellyfin.org/debian\nSuites: trixie\nComponents: main\nSigned-By: /etc/apt/keyrings/jellyfin.gpg\n' \
+      > /etc/apt/sources.list.d/jellyfin.sources \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends jellyfin-ffmpeg7 intel-media-va-driver \
+ && apt-get purge -y curl gnupg && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=web /jellyfin/jellyfin-web /usr/share/jellyfin/web
 COPY --from=build /jellyfin-rs /usr/local/bin/jellyfin-rs
