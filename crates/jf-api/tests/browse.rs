@@ -751,3 +751,112 @@ async fn people_studios_and_search() {
 fn crate_name_id(kind: &str, name: &str) -> String {
     jf_db::name_id(kind.parse().unwrap(), name).to_string()
 }
+
+#[tokio::test]
+async fn admin_manages_users() {
+    let h = Harness::new().await;
+    // Create a user with a password, as the dashboard does.
+    let (st, u) = h
+        .call(
+            "POST",
+            "/Users/New",
+            Some(json!({"Name": "kid", "Password": "pw1"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{u}");
+    let kid = u["Id"].as_str().unwrap().to_owned();
+    assert_eq!(u["Policy"]["IsAdministrator"], false);
+    assert_eq!(u["HasPassword"], true);
+
+    // The kid signs in.
+    let login = |pw: &'static str| {
+        h.call(
+            "POST",
+            "/Users/AuthenticateByName",
+            Some(json!({"Username": "kid", "Pw": pw})),
+        )
+    };
+    let (st, _) = login("pw1").await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Policy: limit to no libraries, keep other fields.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users/{kid}/Policy"),
+            Some(json!({"EnableAllFolders": false, "EnabledFolders": []})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let u = h.get(&format!("/Users/{kid}")).await;
+    assert_eq!(u["Policy"]["EnableAllFolders"], false);
+    assert_eq!(u["Policy"]["IsAdministrator"], false);
+
+    // Settings, rename.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users/{kid}/Configuration"),
+            Some(json!({"SubtitleLanguagePreference": "eng", "HidePlayedInLatest": false})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users/{kid}"),
+            Some(json!({"Name": "Kiddo"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let u = h.get(&format!("/Users/{kid}")).await;
+    assert_eq!(u["Name"], "Kiddo");
+    assert_eq!(u["Configuration"]["SubtitleLanguagePreference"], "eng");
+    assert_eq!(u["Configuration"]["HidePlayedInLatest"], false);
+
+    // An admin resets a password; then sets a new one.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users/{kid}/Password"),
+            Some(json!({"NewPw": "pw2"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let login = |pw: &'static str| {
+        h.call(
+            "POST",
+            "/Users/AuthenticateByName",
+            Some(json!({"Username": "Kiddo", "Pw": pw})),
+        )
+    };
+    assert_eq!(login("pw1").await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(login("pw2").await.0, StatusCode::OK);
+
+    // The only admin can't remove their own admin rights or be deleted.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users/{}/Policy", h.user),
+            Some(json!({"IsAdministrator": false})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = h.call("DELETE", &format!("/Users/{}", h.user), None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Disabling signs the user out and blocks sign-in; deleting removes them.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users/{kid}/Policy"),
+            Some(json!({"IsDisabled": true})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_ne!(login("pw2").await.0, StatusCode::OK);
+    let (st, _) = h.call("DELETE", &format!("/Users/{kid}"), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = h.call("GET", &format!("/Users/{kid}"), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}

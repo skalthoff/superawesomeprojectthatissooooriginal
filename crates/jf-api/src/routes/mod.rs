@@ -11,6 +11,7 @@ pub(crate) mod sessions;
 mod socket;
 mod startup;
 mod system;
+mod user_admin;
 mod users;
 
 use axum::Router;
@@ -26,6 +27,7 @@ pub fn router() -> Router<AppState> {
         .merge(startup::router())
         .merge(localization::router())
         .merge(users::router())
+        .merge(user_admin::router())
         .merge(branding::router())
         .merge(items::router())
         .merge(library::router())
