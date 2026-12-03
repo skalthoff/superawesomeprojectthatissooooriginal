@@ -1227,6 +1227,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "jf-transcode"
+version = "0.1.0"
+dependencies = [
+ "jf-core",
+ "md-5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
