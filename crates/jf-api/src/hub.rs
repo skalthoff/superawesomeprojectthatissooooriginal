@@ -74,6 +74,15 @@ impl Hub {
         self.conns.write().await.remove(&id);
     }
 
+    /// Close every socket of a session (after logout). Its socket task sees
+    /// the channel end and hangs up.
+    pub async fn close_session(&self, session_id: &str) {
+        self.conns
+            .write()
+            .await
+            .retain(|_, c| c.session_id != session_id);
+    }
+
     /// Whether a session has a socket open, so it can be remote controlled.
     pub async fn is_connected(&self, session_id: &str) -> bool {
         self.conns

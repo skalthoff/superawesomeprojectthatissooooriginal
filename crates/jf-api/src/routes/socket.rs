@@ -66,6 +66,9 @@ async fn run(
     let mut sessions_every: Option<tokio::time::Interval> = None;
     let mut idle = tokio::time::interval(Duration::from_secs(KEEP_ALIVE_SECS * 2));
     idle.tick().await;
+    // A logged-out session loses its socket within this long.
+    let mut recheck = tokio::time::interval(Duration::from_secs(30));
+    recheck.tick().await;
     loop {
         let sessions_tick = async {
             match sessions_every.as_mut() {
@@ -92,6 +95,11 @@ async fn run(
                 let Ok(m) = serde_json::from_str::<Value>(&text) else { continue };
                 match m["MessageType"].as_str().unwrap_or_default() {
                     "KeepAlive" => {
+                        // Counts as activity, so a connected device stays
+                        // in the session list.
+                        if !still_valid(&s, &auth).await {
+                            break;
+                        }
                         let reply = message("KeepAlive", Value::Null);
                         if socket.send(Message::Text(reply.into())).await.is_err() {
                             break;
@@ -119,9 +127,26 @@ async fn run(
                 }
             }
             _ = idle.tick() => break,
+            _ = recheck.tick() => {
+                if !still_valid(&s, &auth).await {
+                    break;
+                }
+            }
         }
     }
     s.hub.disconnect(conn).await;
+}
+
+/// Whether the socket's session or API key still exists; also marks the
+/// session as active.
+async fn still_valid(s: &AppState, auth: &Authed) -> bool {
+    match &auth.user {
+        Some((_, sess)) => matches!(s.db.touch_session(&sess.token).await, Ok(Some(_))),
+        None => match auth.client.token.as_deref() {
+            Some(t) => s.db.is_api_key(t).await.unwrap_or(false),
+            None => false,
+        },
+    }
 }
 
 /// The caller may control a session of their own, or any as an admin.

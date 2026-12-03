@@ -32,6 +32,21 @@ async fn next_of(
     .unwrap_or_else(|_| panic!("no {kind} message"))
 }
 
+/// A bare HTTP/1.1 request; returns the raw response.
+async fn request(addr: SocketAddr, token: &str, path: String, method: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: x\r\nAuthorization: MediaBrowser Client=\"Test\", \
+         Device=\"d\", DeviceId=\"d\", Version=\"1\", Token=\"{token}\"\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    out
+}
+
 #[tokio::test]
 async fn socket_keep_alive_sessions_and_remote_control() {
     let db = Db::open_in_memory().await.unwrap();
@@ -89,18 +104,10 @@ async fn socket_keep_alive_sessions_and_remote_control() {
     next_of(&mut tv, "KeepAlive").await;
 
     // The session list says the TV can be remote controlled, by a hashed id.
-    let http = |path: String, method: &'static str| async move {
-        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: x\r\nAuthorization: MediaBrowser Client=\"Test\", Device=\"phone\", DeviceId=\"phone\", Version=\"1\", Token=\"tok-phone\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            path = path
-        );
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        s.write_all(req.as_bytes()).await.unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).await.unwrap();
-        out
+    let http_as = |token: &'static str, path: String, method: &'static str| {
+        request(addr, token, path, method)
     };
+    let http = |path: String, method: &'static str| request(addr, "tok-phone", path, method);
     let list = http("/Sessions".into(), "GET").await;
     let body = &list[list.find("\r\n\r\n").unwrap() + 4..];
     let body = if body.starts_with('[') {
@@ -149,4 +156,18 @@ async fn socket_keep_alive_sessions_and_remote_control() {
     .unwrap();
     let m = next_of(&mut tv, "Sessions").await;
     assert!(m["Data"].as_array().unwrap().len() >= 2);
+
+    // Logging the TV out closes its socket.
+    let r = http_as("tok-tv", "/Sessions/Logout".into(), "POST").await;
+    assert!(r.starts_with("HTTP/1.1 204"), "{r}");
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match tv.next().await {
+                None | Some(Err(_) | Ok(Message::Close(_))) => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "socket still open after logout");
 }
