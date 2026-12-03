@@ -1051,6 +1051,12 @@ impl OldServer {
                     .or_else(|| n(c).map(|v| v as f64))
             };
             let b = |c: &str| n(c).map(|v| v != 0);
+            // Sidecar subtitles and lyrics are found next to the file at
+            // playback time; stored here they'd be offered twice and read
+            // as if embedded.
+            if b("IsExternal") == Some(true) {
+                continue;
+            }
             let kind = match n("StreamType") {
                 Some(0) => "Audio",
                 Some(1) => "Video",
@@ -1099,8 +1105,6 @@ impl OldServer {
                 is_default: b("IsDefault").unwrap_or(false),
                 is_forced: b("IsForced").unwrap_or(false),
                 is_hearing_impaired: b("IsHearingImpaired").unwrap_or(false),
-                is_external: b("IsExternal").unwrap_or(false),
-                path: s("Path").map(|p| self.expand(p)),
                 ..MediaStream::default()
             };
             st.finish();

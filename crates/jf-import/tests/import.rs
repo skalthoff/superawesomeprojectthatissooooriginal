@@ -58,7 +58,8 @@ CREATE TABLE BaseItems (Id TEXT PRIMARY KEY, Type TEXT, Path TEXT, Name TEXT, Or
   IsLocked INTEGER, DateCreated TEXT, Size INTEGER, RunTimeTicks INTEGER, TotalBitrate INTEGER);
 CREATE TABLE MediaStreamInfos (ItemId TEXT, StreamIndex INTEGER, StreamType INTEGER, Codec TEXT,
   Language TEXT, ChannelLayout TEXT, Width INTEGER, Height INTEGER, BitDepth INTEGER,
-  AverageFrameRate REAL, ColorTransfer TEXT, IsDefault INTEGER, Channels INTEGER);
+  AverageFrameRate REAL, ColorTransfer TEXT, IsDefault INTEGER, Channels INTEGER,
+  IsExternal INTEGER);
 CREATE TABLE Chapters (ItemId TEXT, ChapterIndex INTEGER, StartPositionTicks INTEGER, Name TEXT);
 CREATE TABLE BaseItemProviders (ItemId TEXT, ProviderId TEXT, ProviderValue TEXT);
 CREATE TABLE Peoples (Id TEXT PRIMARY KEY, Name TEXT, PersonType TEXT);
@@ -357,9 +358,10 @@ async fn imports_users_libraries_metadata_and_history() {
                WHERE Id = '{m}';
              UPDATE BaseItems SET Size = 999 WHERE Id = '{e}';
              INSERT INTO MediaStreamInfos VALUES
-               ('{m}', 0, 1, 'hevc', NULL, NULL, 1920, 1080, 10, 23.976, 'smpte2084', 1, NULL),
-               ('{m}', 1, 0, 'eac3', 'eng', '5.1', NULL, NULL, NULL, NULL, NULL, 1, 6),
-               ('{e}', 0, 1, 'h264', NULL, NULL, 1280, 720, 8, 25.0, NULL, 1, NULL);
+               ('{m}', 0, 1, 'hevc', NULL, NULL, 1920, 1080, 10, 23.976, 'smpte2084', 1, NULL, 0),
+               ('{m}', 1, 0, 'eac3', 'eng', '5.1', NULL, NULL, NULL, NULL, NULL, 1, 6, 0),
+               ('{m}', 2, 2, 'srt', 'eng', NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, 1),
+               ('{e}', 0, 1, 'h264', NULL, NULL, 1280, 720, 8, 25.0, NULL, 1, NULL, 0);
              INSERT INTO Chapters VALUES ('{m}', 0, 0, 'Opening'), ('{m}', 1, 6000000000, 'Nostromo');",
             m = g(movie),
             e = g(episode)
@@ -626,7 +628,7 @@ async fn imports_users_libraries_metadata_and_history() {
     let m = db.item(movie).await.unwrap().unwrap();
     let info: jf_core::media::MediaInfo =
         serde_json::from_value(m.media_info.clone().unwrap()).unwrap();
-    assert_eq!(info.streams.len(), 2);
+    assert_eq!(info.streams.len(), 2, "the sidecar subtitle isn't stored");
     assert_eq!(info.streams[0].video_range_type.as_deref(), Some("HDR10"));
     assert_eq!(info.streams[1].channels, Some(6));
     assert_eq!(info.chapters[1].name.as_deref(), Some("Nostromo"));
