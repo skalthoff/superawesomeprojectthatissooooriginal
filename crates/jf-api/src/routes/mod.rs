@@ -9,6 +9,7 @@ mod recommend;
 pub(crate) mod sessions;
 mod socket;
 mod startup;
+pub(crate) mod subtitles;
 mod system;
 mod users;
 
@@ -33,6 +34,7 @@ pub fn router() -> Router<AppState> {
         .merge(sessions::router())
         .merge(images::router())
         .merge(playback::router())
+        .merge(subtitles::router())
         .merge(socket::router())
         // Not implemented yet, but asked for by clients during setup and
         // login. Answer with "off" / "empty" rather than 404.

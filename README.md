@@ -30,6 +30,7 @@ client work. No libraries or playback yet.
 | `jf-naming` | File and folder name parsing, ported from Jellyfin with its test cases |
 | `jf-library` | Library scanning: folders into movies, series, seasons, episodes and extras, with Jellyfin's item ids; NFO files and local images |
 | `jf-media` | ffprobe now, ffmpeg transcoding later |
+| `jf-subtitles` | Subtitle parsing and conversion (SRT, WebVTT, ASS/SSA, TTML, JSON), one-pass extraction of embedded tracks and fonts, the delivery choice per client |
 | `jf-db` | SQLite schema and queries (sqlx): users, libraries, the item tree, the play-event log |
 | `jf-recommend` | Recommendations: taste from plays and skips, co-listening, metadata similarity; similar items, suggestions, movie rows, instant mixes |
 | `jf-service` | Background work: scan, read local metadata, probe; periodic rescans |
