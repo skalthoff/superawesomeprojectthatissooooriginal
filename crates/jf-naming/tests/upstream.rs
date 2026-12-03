@@ -269,3 +269,24 @@ fn daily_episodes() {
         );
     }
 }
+
+/// Cases from code review, beyond upstream's own suite.
+#[test]
+fn review_regressions() {
+    let r = episode::parse("/Show/Show S01E25-10.mkv", false).unwrap();
+    assert_eq!(r.episode_number, Some(25));
+    assert_eq!(
+        r.ending_episode_number, None,
+        "a range can't end before it starts"
+    );
+
+    assert_eq!(
+        season::parse("/movies/2001 A Space Odyssey", None, false, false),
+        None
+    );
+    assert_eq!(season::parse("/movies/2", None, false, false), None);
+    assert_eq!(
+        season::parse("/tv/Show/Season 2", Some("/tv/Show"), false, false).map(|s| s.number),
+        Some(2)
+    );
+}

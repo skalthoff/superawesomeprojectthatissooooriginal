@@ -36,5 +36,13 @@
    "/something/The Show/S01",
    "The Show"
   ]
+ ],
+ "SeriesPathParser_ResolutionPatternIsNotASeries": [
+  [
+   "/media/Jujutsu Kaisen (BD_1280x720)"
+  ],
+  [
+   "/media/Show.1920x1080.BluRay"
+  ]
  ]
 }

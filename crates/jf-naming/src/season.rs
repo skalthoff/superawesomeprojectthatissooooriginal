@@ -6,20 +6,25 @@ use fancy_regex::Regex;
 
 static CLEAN_NAME: LazyLock<Regex> = LazyLock::new(|| crate::re(r"[ ._\-\[\]]"));
 
-// The alternation of "season" words in many languages, shared by both rules.
-const SEASON_WORDS: &str = r"(?:[\[시즌]*|[シーズン]*|[sS](?:eason|æson|aison|taffel|eries|tagione|äsong|eizoen|easong|ezon|ezona|ezóna|ezonul)*|[tT](?:emporada)*|[kK](?:ausi)*|[Сс](?:езон)*)";
+// "Season" in many languages, shared by the rules below.
+const SEASON_WORDS: &str = "시즌|シーズン|сезон\
+    |season|sæson|saison|staffel|series|stagione|säsong|seizoen|seasong\
+    |sezon|sezona|sezóna|sezonul|série|séria|serie|seria|temporada|kausi";
 
 static PROCESS_PRE: LazyLock<Regex> = LazyLock::new(|| {
     crate::re(&format!(
-        r"(?i)^\s*((?<seasonnumber>(?>\d+))(?:st|nd|rd|th|\.)*(?!\s*[Ee]\d+))\s*{SEASON_WORDS}\s*(?<rightpart>.*)$"
+        r"(?i)^\s*((?<seasonnumber>(?>\d+))(?:st|nd|rd|th|\.)*(?!\s*[Ee]\d+))\s*(?:{SEASON_WORDS})\s*(?<rightpart>.*)$"
     ))
 });
 
 static PROCESS_POST: LazyLock<Regex> = LazyLock::new(|| {
     crate::re(&format!(
-        r"(?i)^\s*{SEASON_WORDS}\s*(?<seasonnumber>\d+?)(?=\d{{3,4}}p|[^\d]|$)(?!\s*[Ee]\d)(?<rightpart>.*)$"
+        r"(?i)^\s*(?:{SEASON_WORDS})\s*(?<seasonnumber>\d+?)(?=\d{{3,4}}p|[^\d]|$)(?!\s*[Ee]\d)(?<rightpart>.*)$"
     ))
 });
+
+static SEASON_KEYWORD: LazyLock<Regex> =
+    LazyLock::new(|| crate::re(&format!("(?i){SEASON_WORDS}")));
 
 // Case-sensitive, as upstream.
 static SEASON_PREFIX: LazyLock<Regex> =
@@ -75,10 +80,17 @@ pub fn parse(
         });
     }
 
+    // With both options off the library mixes movies and shows, so a bare
+    // leading number ("2001 A Space Odyssey") must not count as a season.
+    let is_mixed_library = !support_numeric_season_folders && !support_special_aliases;
+    let has_keyword = || SEASON_KEYWORD.is_match(file_name).unwrap_or(false);
     let caps = match PROCESS_PRE.captures(&name) {
         Ok(Some(c)) => Some(c),
         _ => PROCESS_POST.captures(&name).ok().flatten(),
     };
+    if caps.is_some() && is_mixed_library && !has_keyword() {
+        return None;
+    }
     caps.and_then(|c| c.name("seasonnumber")?.as_str().parse().ok())
         .map(|number| Season {
             number,

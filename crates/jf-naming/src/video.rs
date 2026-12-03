@@ -47,6 +47,7 @@ const RULES: &[(ExtraType, RuleKind, &str, Media)] = &[
     (E::Interview, Dir, "interviews", Video),
     (E::Scene, Dir, "scenes", Video),
     (E::Sample, Dir, "samples", Video),
+    (E::Sample, Dir, "sample", Video),
     (E::Short, Dir, "shorts", Video),
     (E::Featurette, Dir, "featurettes", Video),
     (E::Unknown, Dir, "extras", Video),
@@ -121,7 +122,7 @@ pub fn extra_type(path: &str, library_root: Option<&str>) -> Option<ExtraType> {
             return None;
         }
         let matched = match kind {
-            File => stem.eq_ignore_ascii_case(token),
+            File => trimmed.eq_ignore_ascii_case(token),
             Suffix => ends_with_ignore_case(trimmed, token),
             Dir => {
                 dir_name.eq_ignore_ascii_case(token)

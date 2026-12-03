@@ -81,8 +81,10 @@ pub(crate) static EPISODE_EXPRESSIONS: LazyLock<Vec<Expression>> = LazyLock::new
             r".*[\\\/]((?<seriesname>[^\\/]+?)\s)?[Ss](?:eason)?\s*(?<seasonnumber>[0-9]+)\s+[Ee](?:pisode)?\s*(?<epnumber>[0-9]+).*$",
             NAMED,
         ),
+        // Names with an SxxEyy marker are skipped: the Kodi rule covers them,
+        // and this one would read digits out of the title instead.
         expr(
-            r".*[\\\/](?![Ee]pisode)(?<seriesname>[\w\s]+?)\s(?<epnumber>[0-9]{1,4})(-(?<endingepnumber>[0-9]{2,4}))*[^\\\/x]*$",
+            r".*[\\\/](?![Ee]pisode)(?![^\\\/]*[Ss][0-9]+[\]\[ ._-]*[Ee][0-9]+)(?<seriesname>[\w\s]+?)\s(?<epnumber>[0-9]{1,4})(-(?<endingepnumber>[0-9]{2,4}))*[^\\\/x]*$",
             NAMED,
         ),
         expr(
@@ -91,6 +93,11 @@ pub(crate) static EPISODE_EXPRESSIONS: LazyLock<Vec<Expression>> = LazyLock::new
         ),
         expr(
             r".*[\\\/]?.*?(\[.*?\])+.*?(?<seriesname>[-\w\s]+?)[\s_]*-[\s_]*(?<epnumber>[0-9]+).*$",
+            NAMED,
+        ),
+        // "Name - 101.mkv", "Name - 101 [720p].mkv": absolute numbers, common in anime.
+        expr(
+            r".*[\\\/](?<seriesname>[^\\\/]+?)[\s_]+-[\s_]+(?<epnumber>[0-9]+)[\s_]*(?:\[.*?\]|\(.*?\))*[\s_]*(?:\.\w+)?$",
             NAMED,
         ),
         expr(
@@ -284,8 +291,13 @@ fn parse_one(name: &str, e: &Expression) -> Option<EpisodePath> {
         r.episode_number = group_int(&c, "epnumber");
         if let Some(end) = c.name("endingepnumber") {
             let next = name[end.end()..].chars().next();
-            if next.is_none_or(|ch| !"0123456789iIpP".contains(ch)) {
-                r.ending_episode_number = end.as_str().parse().ok();
+            // A range can't end before it starts; a lower number belongs to
+            // the episode title.
+            if next.is_none_or(|ch| !"0123456789iIpP".contains(ch))
+                && let Ok(n) = end.as_str().parse::<i32>()
+                && r.episode_number.is_some_and(|start| n >= start)
+            {
+                r.ending_episode_number = Some(n);
             }
         }
         r.series_name = c.name("seriesname").map(|m| m.as_str().to_owned());
@@ -329,8 +341,11 @@ fn fill_additional(path: &str, info: &mut EpisodePath) {
         if info.series_name.as_deref().is_none_or(str::is_empty) {
             info.series_name = r.series_name;
         }
-        if info.ending_episode_number.is_none() && info.episode_number.is_some() {
-            info.ending_episode_number = r.ending_episode_number;
+        if info.ending_episode_number.is_none()
+            && let (Some(end), Some(start)) = (r.ending_episode_number, info.episode_number)
+            && end >= start
+        {
+            info.ending_episode_number = Some(end);
         }
         if info.series_name.as_deref().is_some_and(|n| !n.is_empty())
             && (info.episode_number.is_none() || info.ending_episode_number.is_some())
