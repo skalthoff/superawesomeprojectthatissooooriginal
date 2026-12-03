@@ -90,13 +90,15 @@ impl Db {
             .collect())
     }
 
-    /// Replace `provider`'s segments of an item, and record that the
-    /// detector has seen its current file.
+    /// Replace `provider`'s segments of an item and, when `complete`,
+    /// record that the detector has seen its current file (an incomplete
+    /// analysis is tried again on the next pass).
     pub async fn store_detected_segments(
         &self,
         item: JfId,
         provider: &str,
         segments: &[(String, i64, i64)],
+        complete: bool,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM media_segments WHERE item_id = ? AND provider = ?")
@@ -117,6 +119,10 @@ impl Db {
             .bind(provider)
             .execute(&mut *tx)
             .await?;
+        }
+        if !complete {
+            tx.commit().await?;
+            return Ok(());
         }
         sqlx::query(
             "INSERT INTO segment_analysis (item_id, file_stamp, analyzed_at)

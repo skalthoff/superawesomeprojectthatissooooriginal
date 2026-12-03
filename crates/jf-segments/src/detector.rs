@@ -72,17 +72,24 @@ impl Detector {
             .collect();
         let found = analyze_season(&self.fp, &episodes, &self.settings).await;
         let mut stored = 0;
-        for (c, segs) in candidates.iter().zip(found) {
-            if c.analyzed || !c.other_kinds.is_empty() {
+        // Every episode of ours in the season is rewritten, not only the new
+        // ones: a new episode can be the first match for an older one.
+        for (c, r) in candidates.iter().zip(found) {
+            if !c.other_kinds.is_empty() {
                 continue;
             }
-            let rows: Vec<(String, i64, i64)> = segs
+            if c.analyzed && r.segments.is_empty() {
+                // Keep what an earlier pass found if this one found nothing.
+                continue;
+            }
+            let rows: Vec<(String, i64, i64)> = r
+                .segments
                 .iter()
                 .map(|s| (s.kind.as_str().to_owned(), s.start, s.end))
                 .collect();
             stored += rows.len();
             self.db
-                .store_detected_segments(c.id, PROVIDER, &rows)
+                .store_detected_segments(c.id, PROVIDER, &rows, r.complete)
                 .await?;
         }
         tracing::info!(%season, episodes = candidates.len(), segments = stored, "season analysed for intros and credits");

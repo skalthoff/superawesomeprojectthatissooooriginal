@@ -705,7 +705,7 @@ async fn intros_and_credits_are_detected_and_served() {
     let media = tempfile::tempdir().unwrap();
     let season = media.path().join("tv/Show/Season 01");
     std::fs::create_dir_all(&season).unwrap();
-    for (n, pre) in [(1u64, 0u32), (2, 40), (3, 60)] {
+    let make = |n: u64, pre: u32| {
         let wav = jf_segments::test_audio::episode(media.path(), &format!("{n}.wav"), n, pre, 600);
         let ok = std::process::Command::new("ffmpeg")
             .args([
@@ -724,7 +724,9 @@ async fn intros_and_credits_are_detected_and_served() {
             .unwrap()
             .success();
         assert!(ok);
-    }
+    };
+    // One episode first: nothing to compare it with yet.
+    make(1, 0);
 
     let h = Harness::new().await;
     let lib = h
@@ -746,8 +748,22 @@ async fn intros_and_credits_are_detected_and_served() {
         cache.path(),
     );
     assert_eq!(detector.run_pass().await.unwrap(), 1);
+    let eps = h
+        .get("/Items?Recursive=true&IncludeItemTypes=Episode")
+        .await;
+    let e1 = eps["Items"][0]["Id"].as_str().unwrap().to_owned();
+    let segs = h.get(&format!("/MediaSegments/{e1}")).await;
+    assert_eq!(segs["TotalRecordCount"], 0);
+
+    // Two more arrive; the first episode gets its intro from them.
+    make(2, 40);
+    make(3, 60);
+    h.state.refresher.refresh_library(lib.id).await.unwrap();
+    assert_eq!(detector.run_pass().await.unwrap(), 1);
     // Nothing left to do the second time.
     assert_eq!(detector.run_pass().await.unwrap(), 0);
+    let segs = h.get(&format!("/MediaSegments/{e1}")).await;
+    assert_eq!(segs["Items"][0]["Type"], "Intro", "{segs}");
 
     let eps = h
         .get("/Items?Recursive=true&IncludeItemTypes=Episode&SortBy=IndexNumber")
