@@ -49,6 +49,7 @@ name = "wait for album cover"
 req = "GET /Items/${album_id}/Images/Primary"
 why = "cover.jpg is attached a moment after the album appears"
 retry_secs = 60
+retry_status = [404]
 expect = { content_type = "image/" }
 
 [[step]]
@@ -75,4 +76,5 @@ name = "wait for movie poster"
 req = "GET /Items/${movie_id}/Images/Primary"
 why = "poster.jpg is attached a moment after the movie appears"
 retry_secs = 60
+retry_status = [404]
 expect = { content_type = "image/" }

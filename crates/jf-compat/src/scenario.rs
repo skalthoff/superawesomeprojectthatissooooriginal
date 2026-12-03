@@ -74,6 +74,10 @@ pub struct Step {
     pub save: BTreeMap<String, String>,
     /// Repeat the request for up to this many seconds until it passes.
     pub retry_secs: Option<u64>,
+    /// Non-2xx statuses that are also retried, e.g. 404 from an image route
+    /// before the image is attached. Other non-2xx statuses fail at once.
+    #[serde(default)]
+    pub retry_status: Vec<u16>,
     /// Send without the token, as clients do before login.
     #[serde(default)]
     pub anonymous: bool,
