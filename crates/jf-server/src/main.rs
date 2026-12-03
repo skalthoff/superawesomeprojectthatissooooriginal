@@ -1,9 +1,11 @@
 //! jellyfin-rs: a Jellyfin-compatible media server.
 
+mod healthcheck;
+
 use std::path::PathBuf;
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use jf_api::AppState;
 use jf_core::config::Config;
 use jf_db::Db;
@@ -13,12 +15,46 @@ use tracing_subscriber::EnvFilter;
 #[command(version, about)]
 struct Args {
     /// Path to the TOML config file. Defaults apply when omitted.
-    #[arg(short, long, env = "JELLYFIN_RS_CONFIG")]
+    #[arg(short, long, env = "JELLYFIN_RS_CONFIG", global = true)]
     config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+/// What to do. With no subcommand the server runs.
+#[derive(Subcommand)]
+enum Command {
+    /// Run the server (the default).
+    Serve,
+    /// Ask the running server's `/health` endpoint whether it is up.
+    /// Exits 0 when healthy, 1 otherwise. Used by the Docker HEALTHCHECK.
+    Healthcheck {
+        /// Seconds to wait for an answer.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
+    },
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    let config = Config::load(args.config.as_deref())?;
+    match args.command.unwrap_or(Command::Serve) {
+        Command::Serve => serve(config).await,
+        Command::Healthcheck { timeout } => {
+            match healthcheck::check(&config, std::time::Duration::from_secs(timeout)).await {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    eprintln!("unhealthy: {e:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+}
+
+async fn serve(config: Config) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -26,8 +62,6 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let args = Args::parse();
-    let config = Config::load(args.config.as_deref())?;
     std::fs::create_dir_all(&config.cache_dir)
         .with_context(|| format!("creating cache dir {}", config.cache_dir.display()))?;
 

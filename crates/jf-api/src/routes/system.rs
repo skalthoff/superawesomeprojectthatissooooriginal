@@ -1,5 +1,5 @@
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{Value, json};
@@ -13,6 +13,20 @@ pub fn router() -> Router<AppState> {
         .route("/system/info/public", get(public_info))
         .route("/system/info", get(info))
         .route("/system/ping", get(ping).post(ping))
+        .route("/health", get(health))
+}
+
+/// Liveness check, as upstream Jellyfin's `/health`: plain-text `Healthy`
+/// when the database answers, 503 `Unhealthy` otherwise. No auth, so
+/// Docker, reverse proxies and uptime monitors can poll it.
+async fn health(State(state): State<AppState>) -> (StatusCode, &'static str) {
+    match state.db.ping().await {
+        Ok(()) => (StatusCode::OK, "Healthy"),
+        Err(e) => {
+            tracing::warn!(error = %e, "health check: database unavailable");
+            (StatusCode::SERVICE_UNAVAILABLE, "Unhealthy")
+        }
+    }
 }
 
 /// Best guess at the address clients reached us on.
