@@ -30,6 +30,7 @@ client work. No libraries or playback yet.
 | `jf-naming` | File and folder name parsing, ported from Jellyfin with its test cases |
 | `jf-library` | Library scanning: folders into movies, series, seasons, episodes and extras, with Jellyfin's item ids; NFO files and local images |
 | `jf-media` | ffprobe now, ffmpeg transcoding later |
+| `jf-transcode` | Playback decisions from the client's device profile, the quality ladder, the fixed segment grid, ffmpeg on the Arc A380 (QSV/VA-API, with CPU fallback), seek-started encodes and the segment cache |
 | `jf-subtitles` | Subtitle parsing and conversion (SRT, WebVTT, ASS/SSA, TTML, JSON), one-pass extraction of embedded tracks and fonts, the delivery choice per client |
 | `jf-segments` | Intro, credits, recap and preview detection (chapter names, audio fingerprints shared across a season) for the media segments API |
 | `jf-music` | Audio tags (lofty), artist and genre ids, album roll-ups, lyrics files, embedded cover art |
