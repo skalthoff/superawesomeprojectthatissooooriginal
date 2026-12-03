@@ -196,8 +196,8 @@ fn print_report(label: &str, r: &Report) {
     );
     println!("libraries: {}", r.libraries);
     println!(
-        "collections: {} with {} entries",
-        r.collections, r.collection_items
+        "collections: {} with {} entries; playlists: {} with {} entries",
+        r.collections, r.collection_items, r.playlists, r.playlist_items
     );
     println!(
         "items: {} matched, {} not found on disk; images: {}",

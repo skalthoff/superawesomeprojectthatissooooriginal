@@ -42,4 +42,11 @@ name = "mkv movie: playback info"
 req = "POST /Items/${movie_id}/PlaybackInfo?UserId=${user_id}&StartTimeTicks=0&IsPlayback=true&AutoOpenLiveStream=true&MaxStreamingBitrate=60000000"
 why = "MKV is not in the profile: the server must offer a transcode (TranscodingUrl) instead of direct play"
 expect = { equals = { "MediaSources.0.SupportsDirectPlay" = false }, present = ["MediaSources.0.TranscodingUrl"] }
+save = { transcode_url = "MediaSources.0.TranscodingUrl" }
 json = { DeviceProfile = { MaxStreamingBitrate = 60000000, DirectPlayProfiles = [{ Container = "mp4,m4v,mov", Type = "Video", VideoCodec = "h264,hevc", AudioCodec = "aac,mp3,ac3,eac3,flac,alac" }], TranscodingProfiles = [{ Container = "mp4", Type = "Video", VideoCodec = "hevc,h264", AudioCodec = "aac,ac3,eac3", Context = "Streaming", Protocol = "hls", MinSegments = 2, BreakOnNonKeyFrames = true }], SubtitleProfiles = [{ Format = "vtt", Method = "Hls" }] } }
+
+[[step]]
+name = "mkv movie: HLS master playlist"
+req = "GET ${transcode_url}"
+why = "AVPlayer opens the TranscodingUrl as given"
+expect = { content_type = "application/", min_bytes = 20 }

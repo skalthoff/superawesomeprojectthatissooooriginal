@@ -107,6 +107,8 @@ pub struct Report {
     pub play_events: usize,
     pub collections: usize,
     pub collection_items: usize,
+    pub playlists: usize,
+    pub playlist_items: usize,
 }
 
 /// Import every source, in order. The first source's users keep their ids;
@@ -234,6 +236,31 @@ async fn import_one(
         r.collections += 1;
     }
 
+    // Playlists keep their old ids too (Jellify and the web client have
+    // them saved), with their owner and shares moved to the merged users.
+    let playlists = old
+        .linked_lists(PLAYLIST_TYPE, &src.config_dir, &src.config_prefix)
+        .await?;
+    for p in &playlists {
+        db.create_playlist_with_id(&jf_db::NewPlaylist {
+            id: p.id,
+            name: p.name.clone(),
+            owner_user_id: p.owner.and_then(|o| user_map.get(&o).copied()),
+            media_type: p.media_type.clone(),
+            is_public: p.is_public,
+            shares: p
+                .shares
+                .iter()
+                .filter_map(|(u, edit)| Some((*user_map.get(u)?, *edit)))
+                .collect(),
+            created_at: p
+                .created
+                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
+        })
+        .await?;
+        r.playlists += 1;
+    }
+
     // Item metadata and images, for items the scan found.
     let ours = db.all_item_ids().await?;
     let by_path = db.item_ids_by_path().await?;
@@ -321,7 +348,15 @@ async fn import_one(
 
     // Collection members, in order: by old id, then by path. Members not
     // found keep their old id and attach when they appear.
-    let resolve = |item: Option<JfId>, path: Option<&str>| -> Option<JfId> {
+    // An entry not found among the scanned items gets the id the scanner
+    // will give it at its (mapped) path, using the old item's type, or
+    // Audio for an audio playlist; failing that it keeps its old id.
+    let old_by_id: HashMap<JfId, &OldItem> = old_items.iter().map(|i| (i.id, i)).collect();
+    let old_by_path: HashMap<&str, &OldItem> = old_items
+        .iter()
+        .filter_map(|i| Some((i.path.as_deref()?, i)))
+        .collect();
+    let resolve = |item: Option<JfId>, path: Option<&str>, audio: bool| -> Option<JfId> {
         if let Some(i) = item {
             if let Some(&n) = id_map.get(&i) {
                 return Some(n);
@@ -330,27 +365,59 @@ async fn import_one(
                 return Some(i);
             }
         }
-        if let Some(p) = path
-            && let Some(&n) = by_path.get(&src.map_media(p))
+        let mapped = path.map(|p| src.map_media(p));
+        if let Some(p) = &mapped
+            && let Some(&n) = by_path.get(p)
         {
             return Some(n);
         }
-        item.or_else(|| {
-            let p = src.map_media(path?);
-            old_items
-                .iter()
-                .find(|i| i.path.as_deref() == Some(p.as_str()))
-                .map(|i| i.id)
-        })
+        let old = item
+            .and_then(|i| old_by_id.get(&i))
+            .or_else(|| old_by_path.get(mapped.as_deref()?))
+            .copied();
+        let path = mapped.or_else(|| old?.path.clone());
+        let kind = old
+            .and_then(|o| o.kind)
+            .or(audio.then_some(ItemKind::Audio));
+        match (kind, path) {
+            (Some(k), Some(p)) => Some(JfId::for_item(k.type_full_name(), &p, false)),
+            _ => item.or_else(|| old.map(|o| o.id)),
+        }
     };
     for b in &boxsets {
         let members: Vec<JfId> = b
             .entries
             .iter()
-            .filter_map(|(i, p)| resolve(*i, p.as_deref()))
+            .filter_map(|(i, p)| resolve(*i, p.as_deref(), false))
             .collect();
         r.collection_items += members.len();
         db.add_to_collection(b.id, &members).await?;
+    }
+
+    // Playlist entries. Upstream uses the item id as the entry id; a track
+    // that appears twice gets a fresh id for the repeat.
+    for p in &playlists {
+        let mut seen = HashSet::new();
+        let entries: Vec<jf_db::NewPlaylistEntry> = p
+            .entries
+            .iter()
+            .filter_map(|(i, path)| {
+                let audio = p.media_type.as_deref() == Some("Audio");
+                let item = resolve(*i, path.as_deref(), audio)?;
+                let entry_id = if seen.insert(item) {
+                    item
+                } else {
+                    JfId::new_random()
+                };
+                Some(jf_db::NewPlaylistEntry {
+                    entry_id,
+                    item_id: item,
+                    item_path: path.as_deref().map(|p| src.map_media(p)),
+                })
+            })
+            .collect();
+        r.playlist_items += entries.len();
+        db.add_playlist_entries(p.id, &entries).await?;
     }
 
     // Watch history and favourites. Several rows per item and user (one per
@@ -535,6 +602,7 @@ fn xml_value(xml: &str, tag: &str) -> Option<String> {
     (!v.is_empty()).then_some(v)
 }
 
+const PLAYLIST_TYPE: &str = "MediaBrowser.Controller.Playlists.Playlist";
 const BOXSET_TYPE: &str = "MediaBrowser.Controller.Entities.Movies.BoxSet";
 
 /// The placeholder item Jellyfin 10.11 moves unmatched user data to.

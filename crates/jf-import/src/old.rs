@@ -69,7 +69,6 @@ pub(crate) struct OldPlayback {
 /// A playlist as Jellyfin stores it: a `Playlist` item whose `Data` JSON
 /// holds the entries and sharing.
 #[derive(Debug, Clone)]
-#[expect(dead_code, reason = "sharing fields are used by the playlist import")]
 pub(crate) struct OldPlaylist {
     pub id: JfId,
     pub name: String,
