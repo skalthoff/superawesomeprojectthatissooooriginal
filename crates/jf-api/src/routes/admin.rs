@@ -185,7 +185,7 @@ fn default_config() -> Value {
         "EnableMetrics": false,
         "EnableNormalizedItemByNameIds": true,
         "IsPortAuthorized": true,
-        "QuickConnectAvailable": false,
+        "QuickConnectAvailable": true,
         "EnableCaseSensitiveItemIds": true,
         "DisableLiveTvChannelUserDataName": true,
         "MetadataPath": "",

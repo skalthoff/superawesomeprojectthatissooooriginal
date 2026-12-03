@@ -14,6 +14,7 @@ mod names;
 mod playback;
 mod playlists;
 pub(crate) mod playstate;
+pub(crate) mod quickconnect;
 mod recommend;
 pub(crate) mod sessions;
 mod socket;
@@ -21,11 +22,10 @@ mod startup;
 pub(crate) mod subtitles;
 mod system;
 mod user_admin;
-mod users;
+pub(crate) mod users;
 
 use axum::Router;
 use axum::http::StatusCode;
-use axum::routing::get;
 
 use crate::state::AppState;
 
@@ -56,8 +56,6 @@ pub fn router() -> Router<AppState> {
         .merge(lyrics::router())
         .merge(playlists::router())
         .merge(admin::router())
-        // Not implemented yet, but asked for by clients during setup and
-        // login. Answer with "off" / "empty" rather than 404.
-        .route("/quickconnect/enabled", get(|| async { axum::Json(false) }))
+        .merge(quickconnect::router())
         .fallback(|| async { StatusCode::NOT_FOUND })
 }

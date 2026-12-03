@@ -139,6 +139,11 @@ async fn add_virtual_folder(
         .str("CollectionType")
         .map(str::to_ascii_lowercase)
         .filter(|c| c != "mixed");
+    // Collections live in the database and show as their own view once
+    // there are any; a library of them would be an empty folder.
+    if collection_type.as_deref() == Some("boxsets") {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let mut options = body.library_options.unwrap_or_else(|| json!({}));
     if let Some(o) = options.as_object_mut() {
         o.remove("PathInfos");
@@ -252,18 +257,59 @@ async fn refresh_all(State(s): State<AppState>, _: Admin) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+/// "Refresh metadata" on one item. A library rescans; anything else is
+/// looked up again online, with what is inside it (a series' seasons and
+/// episodes). `ReplaceAllMetadata` overwrites every unlocked field;
+/// otherwise only missing fields are filled. Runs in the background.
 async fn refresh_item(
     State(s): State<AppState>,
     _: Admin,
     Path(id): Path<JfId>,
+    q: Q,
 ) -> ApiResult<StatusCode> {
     let item = s.db.item(id).await?.ok_or(ApiError::NotFound)?;
-    let lib = if item.kind == jf_core::item::ItemKind::CollectionFolder {
-        item.id
+    if item.kind == jf_core::item::ItemKind::CollectionFolder {
+        spawn_refresh(&s, item.id);
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    // "None" and "ValidationOnly" don't ask for new metadata.
+    if matches!(
+        q.str("MetadataRefreshMode")
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("none" | "validationonly")
+    ) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let mode = if q.bool("ReplaceAllMetadata").unwrap_or(false) {
+        jf_db::RemoteMode::ReplaceAll
     } else {
-        item.library_id.ok_or(ApiError::NotFound)?
+        jf_db::RemoteMode::FillMissing
     };
-    spawn_refresh(&s, lib);
+    let mut ids = vec![item.id];
+    if item.is_folder {
+        let (inside, _) =
+            s.db.query_items(&jf_db::ItemQuery {
+                parent_id: Some(item.id),
+                recursive: true,
+                ..jf_db::ItemQuery::default()
+            })
+            .await?;
+        ids.extend(inside.into_iter().map(|i| i.id));
+    }
+    let (r, hub, lib) = (s.refresher.clone(), s.hub.clone(), item.library_id);
+    tokio::spawn(async move {
+        match r.refresh_items_remote(&ids, mode).await {
+            Ok(Some(counts)) => {
+                if let Some(lib) = lib {
+                    hub.library_changed(lib, &[], &counts.updated_ids, &[])
+                        .await;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "metadata refresh failed"),
+        }
+    });
     Ok(StatusCode::NO_CONTENT)
 }
 

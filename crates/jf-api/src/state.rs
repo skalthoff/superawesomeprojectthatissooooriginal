@@ -33,6 +33,8 @@ pub struct AppState {
     pub transcoder: jf_transcode::Transcoder,
     /// Internet lyrics, unless turned off.
     pub lrclib: Option<jf_music::lrclib::LrcLib>,
+    /// Quick Connect codes waiting to be approved.
+    pub quick_connect: crate::routes::quickconnect::Requests,
 }
 
 impl AppState {
@@ -96,6 +98,7 @@ impl AppState {
             });
         Ok(Self {
             lrclib,
+            quick_connect: crate::routes::quickconnect::Requests::default(),
             transcoder,
             refresher,
             recommender: Recommender::new(db.clone()),

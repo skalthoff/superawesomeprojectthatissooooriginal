@@ -878,8 +878,35 @@ async fn collections_group_movies_and_show_as_a_view() {
     assert_eq!(st, StatusCode::OK, "{created}");
     let c = created["Id"].as_str().unwrap().to_owned();
 
+    // Jellyfin's own Collections library adds no second, empty view, and
+    // scanning it is a no-op; asking for a new one adds nothing either.
+    h.state
+        .db
+        .create_library("Collections", Some("boxsets"), &[], &json!({}))
+        .await
+        .unwrap();
+    let (st, _) = h
+        .call(
+            "POST",
+            "/Library/VirtualFolders?Name=Sets&CollectionType=boxsets",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(
+        h.state
+            .db
+            .libraries()
+            .await
+            .unwrap()
+            .iter()
+            .all(|l| l.name != "Sets")
+    );
     let views = h.get("/UserViews?Fields=ChildCount").await;
     assert_eq!(names(&views), ["Movies", "Collections"]);
+    let boxsets = h.state.db.libraries().await.unwrap();
+    let boxsets = boxsets.iter().find(|l| l.name == "Collections").unwrap();
+    h.state.refresher.refresh_library(boxsets.id).await.unwrap();
     assert_eq!(views["Items"][1]["CollectionType"], "boxsets");
     // Library management still lists only real libraries.
     assert_eq!(names(&h.get("/Library/MediaFolders").await), ["Movies"]);
@@ -1318,6 +1345,18 @@ async fn dashboard_keys_devices_settings_tasks_and_editing() {
     assert!(item["ProviderIds"].get("Tmdb").is_none(), "{item}");
     assert_eq!(item["Overview"], "In space...");
     assert_eq!(item["LockData"], false);
+
+    // "Refresh metadata" answers at once and runs in the background.
+    for q in [
+        "MetadataRefreshMode=FullRefresh&ReplaceAllMetadata=true",
+        "MetadataRefreshMode=Default",
+        "MetadataRefreshMode=None",
+    ] {
+        let (st, _) = h
+            .call("POST", &format!("/Items/{id}/Refresh?{q}"), None)
+            .await;
+        assert_eq!(st, StatusCode::NO_CONTENT, "{q}");
+    }
 
     // Media can't be deleted; collections can.
     let (st, _) = h.call("DELETE", &format!("/Items/{id}"), None).await;
