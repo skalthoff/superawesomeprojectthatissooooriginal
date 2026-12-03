@@ -485,6 +485,15 @@ impl Transcoder {
             Tier::Gpu(_) => {
                 tracing::warn!(input = %input.display(), error = err, "GPU decode failed, decoding on the CPU");
                 st.no_gpu_decode.insert(input);
+                // The CPU-decode tier can use another encoder family (a
+                // full VA-API chain falls back to CPU decode with QSV):
+                // switch the session to it, in its own cache directory,
+                // rather than mixing encoders in one.
+                let next = self.preferred_tier(&stream.spec, &st).encoder_family();
+                if next != job.tier.encoder_family() {
+                    st.families
+                        .insert((stream.key.clone(), owner.to_owned()), next);
+                }
             }
             Tier::CpuDecode(_) => {
                 tracing::warn!(input = %input.display(), error = err, "GPU encode failed, using the CPU");
