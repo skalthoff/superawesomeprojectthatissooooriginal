@@ -65,4 +65,14 @@ expect = { equals = { "Items.0.Name" = "First Song" } }
 [[step]]
 name = "movie media source"
 req = "GET /Items/${movie_id}?userId=${user_id}"
+why = "probing (streams, runtime) finishes after the item appears; wait for it"
+retry_secs = 60
+expect = { present = ["RunTimeTicks", "MediaStreams[Type=Subtitle].Index"] }
 save = { movie_source_id = "MediaSources.0.Id", movie_sub_index = "MediaStreams[Type=Subtitle].Index" }
+
+[[step]]
+name = "wait for movie poster"
+req = "GET /Items/${movie_id}/Images/Primary"
+why = "poster.jpg is attached a moment after the movie appears"
+retry_secs = 60
+expect = { content_type = "image/" }
