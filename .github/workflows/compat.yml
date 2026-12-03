@@ -40,14 +40,21 @@ jobs:
       JF_NAME: jf-reference-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.environment == 'github-hosted'
+        uses: dtolnay/rust-toolchain@stable
       - if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@v2
       - if: runner.environment == 'github-hosted'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          echo "JF_COMPAT_BIN=target/debug/jf-compat" >> "$GITHUB_ENV"
+      # Self-hosted: the hosts only have Docker, so cargo and jf-compat run
+      # in the CI image (ci/Dockerfile) with host networking.
       - if: runner.environment == 'self-hosted'
-        run: ci/self-hosted-setup.sh
-      - run: cargo build --locked -p jf-compat --bin jf-compat
+        run: |
+          echo "RUN=ci/in-ci-image.sh" >> "$GITHUB_ENV"
+          echo "JF_COMPAT_BIN=/ci/target/debug/jf-compat" >> "$GITHUB_ENV"
+      - run: $RUN cargo build --locked -p jf-compat --bin jf-compat
       - name: Start Jellyfin
         run: |
           media="$RUNNER_TEMP/jf-media"
@@ -64,7 +71,7 @@ jobs:
           exit 1
       - name: Replay client scenarios
         run: |
-          "${CARGO_TARGET_DIR:-target}/debug/jf-compat" --url "$JF_URL" \
+          $RUN "$JF_COMPAT_BIN" --url "$JF_URL" \
             --media "$JF_MEDIA" --server-media /media \
             --report reference-report.md --strict
       - if: always()

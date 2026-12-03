@@ -10,7 +10,7 @@ max_target_gb=${JF_CI_MAX_TARGET_GB:-40}
 min_free_gb=${JF_CI_MIN_FREE_GB:-15}
 
 # Only this runner's own target dir: no other job uses it while this one
-# runs (see self-hosted-setup.sh).
+# runs (see in-ci-image.sh).
 target=$cache/target-${RUNNER_NAME:?}
 if [ -d "$target" ]; then
     gb=$(( $(du -sk "$target" | cut -f1) / 1024 / 1024 ))
