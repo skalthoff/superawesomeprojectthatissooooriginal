@@ -531,6 +531,11 @@ async fn user_share(
 ) -> ApiResult<Json<Value>> {
     let v = viewer(&auth, None)?;
     let (_, info) = visible(&s, &v, id).await?;
+    // The owner can always edit. Jellyfin Web asks for the owner's entry
+    // before it shows "Remove from playlist" and logs an error on a 404.
+    if Some(uid) == info.owner_user_id {
+        return Ok(Json(json!({"UserId": uid, "CanEdit": true})));
+    }
     let (u, e) = info
         .shares
         .iter()

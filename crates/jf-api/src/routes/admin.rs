@@ -318,11 +318,48 @@ async fn get_named_config(
     Path(key): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let key = config_key(&key)?;
-    Ok(Json(
-        s.db.config_document(&key)
-            .await?
-            .unwrap_or_else(|| json!({})),
-    ))
+    let stored = s.db.config_document(&key).await?;
+    if key == "network" {
+        // The networking page reads every field; with `{}` it showed
+        // "undefined" in its inputs and saved them back.
+        let mut doc = network_defaults(&s).await;
+        if let (Some(d), Some(Value::Object(st))) = (doc.as_object_mut(), stored) {
+            d.extend(st);
+        }
+        return Ok(Json(doc));
+    }
+    Ok(Json(stored.unwrap_or_else(|| json!({}))))
+}
+
+/// The network settings jellyfin-rs actually runs with, in Jellyfin's
+/// `NetworkConfiguration` shape.
+async fn network_defaults(s: &AppState) -> Value {
+    let port = s.config.bind.port();
+    json!({
+        "BaseUrl": s.config.base_url,
+        "EnableHttps": false,
+        "RequireHttps": false,
+        "CertificatePath": "",
+        "CertificatePassword": "",
+        "InternalHttpPort": port,
+        "InternalHttpsPort": 8920,
+        "PublicHttpPort": port,
+        "PublicHttpsPort": 8920,
+        "AutoDiscovery": false,
+        "EnableUPnP": false,
+        "EnableIPv4": true,
+        "EnableIPv6": false,
+        "EnableRemoteAccess": s.settings().await.enable_remote_access,
+        "LocalNetworkSubnets": [],
+        "LocalNetworkAddresses": [],
+        "KnownProxies": s.config.known_proxies.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "IgnoreVirtualInterfaces": true,
+        "VirtualInterfaceNames": ["veth"],
+        "EnablePublishedServerUriByRequest": false,
+        "PublishedServerUriBySubnet": [],
+        "RemoteIPFilter": [],
+        "IsRemoteIPFilterBlacklist": false,
+    })
 }
 
 async fn set_named_config(

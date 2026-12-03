@@ -2,6 +2,7 @@ mod admin;
 mod audio;
 mod branding;
 mod collections;
+mod dashboard;
 mod hls;
 mod images;
 pub(crate) mod items;
@@ -48,6 +49,7 @@ pub fn router() -> Router<AppState> {
         .merge(recommend::router())
         .merge(library::router())
         .merge(livetv::router())
+        .merge(dashboard::router())
         .merge(playstate::router())
         .merge(sessions::router())
         .merge(images::router())

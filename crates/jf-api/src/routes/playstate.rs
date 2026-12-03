@@ -646,6 +646,13 @@ async fn progress(
     if let Some((user, item)) = report_target(&s, &auth, &r).await? {
         if let Some(p) = r.position_ticks {
             s.db.set_progress(user, item, p).await?;
+            // Other devices (and the web client's own cards) update their
+            // resume bars from this, as with Jellyfin.
+            if let Ok(v) = viewer(&auth, None)
+                && let Ok(dto) = data_dto(&s, &v, item).await
+            {
+                s.hub.user_data_changed(user, dto.0).await;
+            }
         }
         let kind = match r
             .event_name
