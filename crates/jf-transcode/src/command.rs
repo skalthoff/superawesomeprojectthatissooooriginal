@@ -521,12 +521,16 @@ fn video_chain(
                 f.push("deinterlace_vaapi=rate=frame:auto=1".to_owned());
             }
             let tonemap = hdr == HdrHandling::Tonemap && tb.gpu_tonemap.is_some();
+            // `out_range` also keeps scale_vaapi from passing frames
+            // through untouched when the size and format already match:
+            // the decoder's own surfaces, mapped to QSV, make the encoder
+            // fail to open (-22) on the Arc.
             let fmt = if tonemap {
                 String::new()
             } else if ten_bit_out {
-                ":format=p010".to_owned()
+                ":format=p010:out_range=tv".to_owned()
             } else {
-                ":format=nv12".to_owned()
+                ":format=nv12:out_range=tv".to_owned()
             };
             f.push(format!("scale_vaapi=w={w}:h={h}{fmt}:extra_hw_frames=24"));
             if tonemap && ocl {
@@ -828,7 +832,7 @@ mod tests {
             0,
             Path::new("/c"),
         ));
-        assert!(a.contains("-vf scale_vaapi=w=1280:h=720:format=nv12:extra_hw_frames=24,hwmap=derive_device=qsv,format=qsv"));
+        assert!(a.contains("-vf scale_vaapi=w=1280:h=720:format=nv12:out_range=tv:extra_hw_frames=24,hwmap=derive_device=qsv,format=qsv"));
     }
 
     #[test]
@@ -893,7 +897,7 @@ mod tests {
             3,
             Path::new("/c"),
         ));
-        assert!(a.contains("scale_vaapi=w=3840:h=2160:format=p010:extra_hw_frames=24,hwmap=derive_device=qsv,format=qsv"));
+        assert!(a.contains("scale_vaapi=w=3840:h=2160:format=p010:out_range=tv:extra_hw_frames=24,hwmap=derive_device=qsv,format=qsv"));
         assert!(a.contains("-c:v:0 hevc_qsv"));
         assert!(a.contains("-tag:v:0 hvc1"));
         assert!(a.contains("-color_trc smpte2084"));
