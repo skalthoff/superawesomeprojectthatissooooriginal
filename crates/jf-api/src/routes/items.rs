@@ -924,9 +924,19 @@ async fn filters2(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResul
 }
 
 async fn genres(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult<Json<Value>> {
-    // Asked about music only (Lyrebird): music genres.
+    // Asked about music only (Lyrebird), across the libraries or one
+    // library: music genres. Narrower parents keep the facets below.
     let include = kinds(&q, "IncludeItemTypes");
-    if !include.is_empty()
+    let library_scope = match q.id("ParentId")? {
+        None => true,
+        Some(p) => state
+            .db
+            .item(p)
+            .await?
+            .is_some_and(|i| i.kind == ItemKind::CollectionFolder),
+    };
+    if library_scope
+        && !include.is_empty()
         && include.iter().all(|k| {
             matches!(
                 k,
