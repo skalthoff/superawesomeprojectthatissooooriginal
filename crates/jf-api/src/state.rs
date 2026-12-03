@@ -25,6 +25,8 @@ pub struct AppState {
     pub hub: crate::hub::Hub,
     /// When people/genre/studio names were last re-read (epoch seconds).
     pub names_synced: Arc<std::sync::atomic::AtomicI64>,
+    /// Video transcoding: encodes, the segment cache, the GPU.
+    pub transcoder: jf_transcode::Transcoder,
 }
 
 impl AppState {
@@ -53,7 +55,18 @@ impl AppState {
                 }
             }
         });
+        let hw = jf_transcode::detect(&config.ffmpeg, &config.transcoding).await;
+        for note in &hw.notes {
+            tracing::info!(target: "transcode", "{note}");
+        }
+        let transcoder = jf_transcode::Transcoder::new(
+            config.ffmpeg.clone(),
+            config.cache_dir.join("transcode"),
+            hw,
+            config.transcoding.clone(),
+        );
         Ok(Self {
+            transcoder,
             refresher,
             hub,
             names_synced: Arc::default(),

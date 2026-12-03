@@ -1,5 +1,6 @@
 mod branding;
 mod collections;
+mod hls;
 mod images;
 pub(crate) mod items;
 mod library;
@@ -34,6 +35,7 @@ pub fn router() -> Router<AppState> {
         .merge(sessions::router())
         .merge(images::router())
         .merge(playback::router())
+        .merge(hls::router())
         .merge(subtitles::router())
         .merge(socket::router())
         .merge(collections::router())

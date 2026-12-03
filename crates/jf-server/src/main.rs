@@ -34,6 +34,10 @@ enum Command {
         #[arg(long, default_value_t = 5)]
         timeout: u64,
     },
+    /// Check transcoding on this machine: which GPU encoders and tone
+    /// mappers work, and whether segments line up across seeks and
+    /// quality levels on every pipeline. Exits 1 if anything fails.
+    TranscodeSelftest,
 }
 
 #[tokio::main]
@@ -51,7 +55,33 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        Command::TranscodeSelftest => transcode_selftest(&config).await,
     }
+}
+
+async fn transcode_selftest(config: &Config) -> anyhow::Result<()> {
+    println!("Probing the GPU...");
+    let hw = jf_transcode::detect(&config.ffmpeg, &config.transcoding).await;
+    let work = config.cache_dir.join("transcode-selftest");
+    if work.exists() {
+        std::fs::remove_dir_all(&work)?;
+    }
+    std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
+    println!(
+        "Encoding test clips in {} (takes a minute or two)...",
+        work.display()
+    );
+    let report = jf_transcode::selftest::run(&config.ffmpeg, &config.ffprobe, &hw, &work).await;
+    for line in &report.lines {
+        println!("{line}");
+    }
+    let _ = std::fs::remove_dir_all(&work);
+    if report.failures > 0 {
+        eprintln!("{} check(s) failed", report.failures);
+        std::process::exit(1);
+    }
+    println!("all checks passed");
+    Ok(())
 }
 
 async fn serve(config: Config) -> anyhow::Result<()> {
@@ -83,6 +113,8 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     if state.config.web_dir.is_none() {
         tracing::warn!("no web_dir configured; serving the API only");
     }
+
+    state.transcoder.spawn_eviction();
 
     let periodic = (state.config.scan_interval_minutes > 0).then(|| {
         state
