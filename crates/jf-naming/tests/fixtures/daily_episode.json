@@ -1,0 +1,39 @@
+{
+ "Test": [
+  [
+   "/server/anything_1996.11.14.mp4",
+   "anything",
+   1996,
+   11,
+   14
+  ],
+  [
+   "/server/anything_1996-11-14.mp4",
+   "anything",
+   1996,
+   11,
+   14
+  ],
+  [
+   "/server/james.corden.2017.04.20.anne.hathaway.720p.hdtv.x264-crooks.mkv",
+   "james.corden",
+   2017,
+   4,
+   20
+  ],
+  [
+   "/server/ABC News 2018_03_24_19_00_00.mkv",
+   "ABC News",
+   2018,
+   3,
+   24
+  ],
+  [
+   "/server/Jeopardy 2023 07 14 HDTV x264 AC3.mkv",
+   "Jeopardy",
+   2023,
+   7,
+   14
+  ]
+ ]
+}

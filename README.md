@@ -27,6 +27,7 @@ client work. No libraries or playback yet.
 | Crate | Job |
 | --- | --- |
 | `jf-core` | Config, Jellyfin-format ids, localisation tables |
+| `jf-naming` | File and folder name parsing, ported from Jellyfin with its test cases |
 | `jf-db` | SQLite schema and queries (sqlx), including the play-event log |
 | `jf-api` | axum routes matching Jellyfin's paths and JSON |
 | `jf-server` | The `jellyfin-rs` binary |
