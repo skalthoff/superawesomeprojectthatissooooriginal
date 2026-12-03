@@ -113,6 +113,33 @@ pub struct Toolbox {
     /// How decoded frames reach a QSV encoder; `None` when no way works
     /// on this machine, and frames are decoded on the CPU instead.
     pub qsv_map: Option<QsvMap>,
+    /// Codecs a full VA-API chain (decode, scale, encode) handles for SDR
+    /// video. Used when the QSV hand-off doesn't work (`qsv_map: None`).
+    pub vaapi_sdr: VaapiSdr,
+}
+
+/// Which codecs the full VA-API chain encodes (see `Toolbox::vaapi_sdr`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VaapiSdr {
+    pub h264: bool,
+    pub hevc: bool,
+    pub av1: bool,
+}
+
+impl VaapiSdr {
+    #[must_use]
+    pub fn any(self) -> bool {
+        self.h264 || self.hevc || self.av1
+    }
+
+    #[must_use]
+    pub fn has(self, codec: VideoCodec) -> bool {
+        match codec {
+            VideoCodec::H264 => self.h264,
+            VideoCodec::Hevc => self.hevc,
+            VideoCodec::Av1 => self.av1,
+        }
+    }
 }
 
 /// The video stream being read.
@@ -795,6 +822,7 @@ mod tests {
             gpu_tonemap: t,
             cpu_tonemap: CpuTonemap::Tonemapx,
             qsv_map: Some(QsvMap::Derive),
+            vaapi_sdr: VaapiSdr::default(),
         }
     }
 

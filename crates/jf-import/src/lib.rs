@@ -83,6 +83,9 @@ pub struct Options {
     /// The time zone the old servers ran in. Playback Reporting stores
     /// local times; UTC when not given (the official image's default).
     pub timezone: Option<chrono_tz::Tz>,
+    /// Signed-in devices not used for this many days aren't carried over
+    /// (test and dev clients pile up). `None` keeps them all.
+    pub session_max_age_days: Option<u32>,
 }
 
 /// What an import did, per source.
@@ -118,6 +121,19 @@ pub struct Report {
     pub user_data_rows: usize,
     pub user_data_played: usize,
     pub user_data_favorites: usize,
+    /// Entries in the old playlists and collections, entries a merged
+    /// playlist already had, and entries naming neither an item id nor a
+    /// path (dropped).
+    pub playlist_entries_read: usize,
+    pub playlist_entries_already: usize,
+    pub collection_entries_read: usize,
+    pub entries_unresolved: usize,
+    /// Signed-in devices left behind as unused for too long.
+    pub sessions_stale: usize,
+    /// Items whose stream info and chapters came from the old server, and
+    /// items whose file changed since it probed them (probed again).
+    pub media_info: usize,
+    pub media_info_stale: usize,
 }
 
 /// Import every source, in order. The first source's users keep their ids;
@@ -137,6 +153,80 @@ pub async fn import(
     }
     // Open every source before writing anything, so a wrong path or an
     // unreadable database fails while the target is still empty.
+    let opened = open_sources(sources).await?;
+    if let Some(first) = sources.first() {
+        adopt_identity(db, &first.config_dir).await?;
+    }
+    let mut out = Vec::new();
+    let mut libs_done = HashSet::new();
+    for (src, old) in sources.iter().zip(opened) {
+        let report = import_one(db, refresher, &old, src, opts, &mut libs_done).await?;
+        tracing::info!(source = %src.label, ?report, "imported");
+        out.push((src.label.clone(), report));
+        old.close().await;
+    }
+    Ok(out)
+}
+
+/// Create and scan the sources' libraries only, ahead of the changeover.
+/// An import into a copy of this database then only scans what changed
+/// since, which turns a long first music scan into a quick walk. Run again,
+/// it brings the libraries up to date.
+///
+/// # Errors
+/// If an old database can't be read or a write fails.
+pub async fn prescan(
+    db: &Db,
+    refresher: &Refresher,
+    sources: &[Source],
+) -> Result<Vec<(String, usize)>, ImportError> {
+    let opened = open_sources(sources).await?;
+    let opts = Options {
+        scan: true,
+        ..Options::default()
+    };
+    let mut out = Vec::new();
+    let mut libs_done = HashSet::new();
+    for (src, old) in sources.iter().zip(opened) {
+        let n = import_libraries(db, refresher, &old, src, &opts, &mut libs_done).await?;
+        out.push((src.label.clone(), n));
+        old.close().await;
+    }
+    Ok(out)
+}
+
+const POLICY_FOLDER_LISTS: &[&str] = &[
+    "EnabledFolders",
+    "EnableContentDeletionFromFolders",
+    "BlockedMediaFolders",
+];
+const CONFIG_FOLDER_LISTS: &[&str] = &["OrderedViews", "MyMediaExcludes", "LatestItemsExcludes"];
+
+/// Replace the ids in `from` with the collections folder's id in the
+/// listed folder-id arrays of a policy or configuration.
+fn swap_folder_ids(v: &mut Value, keys: &[&str], from: &HashSet<JfId>) {
+    if from.is_empty() {
+        return;
+    }
+    let to = jf_db::collections_folder_id().to_n();
+    for k in keys {
+        let Some(list) = v.get_mut(*k).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for e in list.iter_mut() {
+            if e.as_str()
+                .and_then(|s| s.parse::<JfId>().ok())
+                .is_some_and(|i| from.contains(&i))
+            {
+                *e = Value::String(to.clone());
+            }
+        }
+        let mut seen = HashSet::new();
+        list.retain(|e| seen.insert(e.to_string()));
+    }
+}
+
+async fn open_sources(sources: &[Source]) -> Result<Vec<OldServer>, ImportError> {
     let mut opened = Vec::new();
     for src in sources {
         let mut old = OldServer::open(&src.config_dir).await?;
@@ -145,17 +235,77 @@ pub async fn import(
         old.set_config_prefix(&src.config_prefix, xml_value(&system, "MetadataPath"));
         opened.push(old);
     }
-    if let Some(first) = sources.first() {
-        adopt_identity(db, &first.config_dir).await?;
+    Ok(opened)
+}
+
+/// Create the source's libraries with their original ids (so views, user
+/// access lists and display preferences keep pointing at them) and scan
+/// them. A library already in the target from a prescan is scanned again,
+/// which only picks up changes; one created by an earlier source in this
+/// run (the same id on both servers) is left as it is. Returns how many
+/// libraries were created.
+async fn import_libraries(
+    db: &Db,
+    refresher: &Refresher,
+    old: &OldServer,
+    src: &Source,
+    opts: &Options,
+    done: &mut HashSet<JfId>,
+) -> Result<usize, ImportError> {
+    let mut created = 0;
+    let mut libs = old.libraries(&src.config_dir, &src.config_prefix).await?;
+    for lib in &mut libs {
+        for p in &mut lib.paths {
+            *p = src.map_media(p);
+        }
     }
-    let mut out = Vec::new();
-    for (src, old) in sources.iter().zip(opened) {
-        let report = import_one(db, refresher, &old, src, opts).await?;
-        tracing::info!(source = %src.label, ?report, "imported");
-        out.push((src.label.clone(), report));
-        old.close().await;
+    for lib in &libs {
+        // Collections are imported on their own; the boxsets "library" is
+        // just their folder.
+        if lib.collection_type.as_deref() == Some("boxsets") || !done.insert(lib.id) {
+            continue;
+        }
+        let existing = db.libraries().await?;
+        let name = if let Some(l) = existing.iter().find(|l| l.id == lib.id) {
+            // From a prescan: follow folder or --map-path changes since.
+            if l.paths != lib.paths {
+                db.update_library_paths(lib.id, &lib.paths).await?;
+            }
+            l.name.clone()
+        } else {
+            let name = if existing
+                .iter()
+                .any(|l| l.name.eq_ignore_ascii_case(&lib.name))
+            {
+                format!("{} ({})", lib.name, src.label)
+            } else {
+                lib.name.clone()
+            };
+            db.create_library_with_id(
+                lib.id,
+                &name,
+                lib.collection_type.as_deref(),
+                &lib.paths,
+                &json!({}),
+            )
+            .await?;
+            created += 1;
+            name
+        };
+        if opts.scan {
+            match refresher.scan_library(lib.id).await {
+                Ok(rep) => tracing::info!(
+                    library = %name,
+                    added = rep.scan.added,
+                    updated = rep.scan.updated,
+                    removed = rep.scan.removed,
+                    "scanned"
+                ),
+                Err(e) => tracing::warn!(library = %name, error = %e, "scan skipped"),
+            }
+        }
     }
-    Ok(out)
+    Ok(created)
 }
 
 async fn import_one(
@@ -164,13 +314,25 @@ async fn import_one(
     old: &OldServer,
     src: &Source,
     opts: &Options,
+    libs_done: &mut HashSet<JfId>,
 ) -> Result<Report, ImportError> {
     let mut r = Report::default();
 
     // Users. A name already present (from an earlier source) is the same
     // person: their history from this server joins that account.
     let mut user_map: HashMap<JfId, JfId> = HashMap::new();
-    for u in old.users().await? {
+    // The old boxsets library is skipped; folder lists naming it name our
+    // collections folder instead, so restricted users keep Collections.
+    let boxsets_libs: HashSet<JfId> = old
+        .libraries(&src.config_dir, &src.config_prefix)
+        .await?
+        .into_iter()
+        .filter(|l| l.collection_type.as_deref() == Some("boxsets"))
+        .map(|l| l.id)
+        .collect();
+    for mut u in old.users().await? {
+        swap_folder_ids(&mut u.policy, POLICY_FOLDER_LISTS, &boxsets_libs);
+        swap_folder_ids(&mut u.configuration, CONFIG_FOLDER_LISTS, &boxsets_libs);
         if let Some(existing) = db.user_by_name(&u.name).await? {
             user_map.insert(u.id, existing.id);
             r.users_merged += 1;
@@ -182,10 +344,17 @@ async fn import_one(
         }
     }
 
+    let cutoff = opts
+        .session_max_age_days
+        .map(|d| Utc::now() - chrono::Duration::days(i64::from(d)));
     for s in old.sessions().await? {
         let Some(&user) = user_map.get(&s.user_id) else {
             continue;
         };
+        if cutoff.is_some_and(|c| s.last_used_at < c) {
+            r.sessions_stale += 1;
+            continue;
+        }
         if db
             .import_session(&ImportedSession { user_id: user, ..s })
             .await?
@@ -199,50 +368,7 @@ async fn import_one(
         }
     }
 
-    // Libraries, with their original ids so views, user access lists and
-    // display preferences keep pointing at them.
-    let mut libs = old.libraries(&src.config_dir, &src.config_prefix).await?;
-    for lib in &mut libs {
-        for p in &mut lib.paths {
-            *p = src.map_media(p);
-        }
-    }
-    let existing: HashSet<JfId> = db.libraries().await?.iter().map(|l| l.id).collect();
-    for lib in &libs {
-        if existing.contains(&lib.id) {
-            continue;
-        }
-        // Collections are imported on their own below; the boxsets
-        // "library" is just their folder.
-        if lib.collection_type.as_deref() == Some("boxsets") {
-            continue;
-        }
-        let name = if db
-            .libraries()
-            .await?
-            .iter()
-            .any(|l| l.name.eq_ignore_ascii_case(&lib.name))
-        {
-            format!("{} ({})", lib.name, src.label)
-        } else {
-            lib.name.clone()
-        };
-        db.create_library_with_id(
-            lib.id,
-            &name,
-            lib.collection_type.as_deref(),
-            &lib.paths,
-            &json!({}),
-        )
-        .await?;
-        r.libraries += 1;
-        if opts.scan {
-            match refresher.scan_library(lib.id).await {
-                Ok(rep) => tracing::info!(library = %name, added = rep.scan.added, "scanned"),
-                Err(e) => tracing::warn!(library = %name, error = %e, "scan skipped"),
-            }
-        }
-    }
+    r.libraries = import_libraries(db, refresher, old, src, opts, libs_done).await?;
 
     // Collections keep their old ids. Created before metadata is matched,
     // so their overview and artwork come across like any item's.
@@ -250,8 +376,11 @@ async fn import_one(
         .linked_lists(BOXSET_TYPE, &src.config_dir, &src.config_prefix)
         .await?;
     for b in &boxsets {
-        db.create_collection(Some(b.id), &b.name).await?;
-        r.collections += 1;
+        // Same name on both servers, same id: the second adds its members.
+        if db.item(b.id).await?.is_none() {
+            db.create_collection(Some(b.id), &b.name).await?;
+            r.collections += 1;
+        }
     }
 
     // Playlists keep their old ids too (Jellify and the web client have
@@ -396,6 +525,31 @@ async fn import_one(
         }
     }
 
+    // Stream info and chapters from the old server's probes, for files
+    // unchanged since (same size), so they needn't be probed again.
+    let facts = db.media_file_facts().await?;
+    let mut batch = Vec::new();
+    for (old_id, m) in old.media_info().await? {
+        let Some(id) = id_map.get(&old_id) else {
+            continue;
+        };
+        let Some((size, modified)) = facts.get(id) else {
+            continue;
+        };
+        if m.size.is_none() || *size != m.size {
+            r.media_info_stale += 1;
+            continue;
+        }
+        batch.push((*id, m.info, modified.clone()));
+        if batch.len() >= 1000 {
+            r.media_info += batch.len();
+            db.set_media_info_batch(&batch).await?;
+            batch.clear();
+        }
+    }
+    r.media_info += batch.len();
+    db.set_media_info_batch(&batch).await?;
+
     // Collection members, in order: by old id, then by path. Members not
     // found keep their old id and attach when they appear.
     // An entry not found among the scanned items gets the id the scanner
@@ -435,11 +589,17 @@ async fn import_one(
         }
     };
     for b in &boxsets {
-        let members: Vec<JfId> = b
-            .entries
-            .iter()
-            .filter_map(|(i, p)| resolve(*i, p.as_deref(), false))
-            .collect();
+        r.collection_entries_read += b.entries.len();
+        let mut members = Vec::new();
+        for (i, p) in &b.entries {
+            match resolve(*i, p.as_deref(), false) {
+                Some(m) => members.push(m),
+                None => {
+                    r.entries_unresolved += 1;
+                    tracing::warn!(collection = %b.name, ?p, "collection entry names no item; skipped");
+                }
+            }
+        }
         r.collection_items += members.len();
         db.add_to_collection(b.id, &members).await?;
     }
@@ -447,31 +607,39 @@ async fn import_one(
     // Playlist entries. Upstream uses the item id as the entry id; a track
     // that appears twice gets a fresh id for the repeat.
     for p in &playlists {
-        // Entries already there (a merged playlist) aren't added twice.
+        // A merged playlist: entries the first server's copy already has
+        // aren't added again (a track there twice covers two repeats here).
         let existing = db.playlist_entries(p.id).await?;
-        let present: HashSet<JfId> = existing.iter().map(|(_, i)| *i).collect();
+        let mut present: HashMap<JfId, usize> = HashMap::new();
+        for (_, i) in &existing {
+            *present.entry(*i).or_default() += 1;
+        }
         let mut seen: HashSet<JfId> = existing.iter().map(|(e, _)| *e).collect();
-        let entries: Vec<jf_db::NewPlaylistEntry> = p
-            .entries
-            .iter()
-            .filter_map(|(i, path)| {
-                let audio = p.media_type.as_deref() == Some("Audio");
-                let item = resolve(*i, path.as_deref(), audio)?;
-                if present.contains(&item) {
-                    return None;
-                }
-                let entry_id = if seen.insert(item) {
-                    item
-                } else {
-                    JfId::new_random()
-                };
-                Some(jf_db::NewPlaylistEntry {
-                    entry_id,
-                    item_id: item,
-                    item_path: path.as_deref().map(|p| src.map_media(p)),
-                })
-            })
-            .collect();
+        let audio = p.media_type.as_deref() == Some("Audio");
+        let mut entries = Vec::new();
+        r.playlist_entries_read += p.entries.len();
+        for (i, path) in &p.entries {
+            let Some(item) = resolve(*i, path.as_deref(), audio) else {
+                r.entries_unresolved += 1;
+                tracing::warn!(playlist = %p.name, ?path, "playlist entry names no item; skipped");
+                continue;
+            };
+            if let Some(n) = present.get_mut(&item).filter(|n| **n > 0) {
+                *n -= 1;
+                r.playlist_entries_already += 1;
+                continue;
+            }
+            let entry_id = if seen.insert(item) {
+                item
+            } else {
+                JfId::new_random()
+            };
+            entries.push(jf_db::NewPlaylistEntry {
+                entry_id,
+                item_id: item,
+                item_path: path.as_deref().map(|p| src.map_media(p)),
+            });
+        }
         r.playlist_items += entries.len();
         db.add_playlist_entries(p.id, &entries).await?;
     }

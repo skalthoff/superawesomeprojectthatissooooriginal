@@ -55,7 +55,12 @@ CREATE TABLE BaseItems (Id TEXT PRIMARY KEY, Type TEXT, Path TEXT, Name TEXT, Or
   ForcedSortName TEXT, Overview TEXT, Tagline TEXT, OfficialRating TEXT, CommunityRating REAL,
   CriticRating REAL, ProductionYear INTEGER, PremiereDate TEXT, EndDate TEXT, IndexNumber INTEGER,
   ParentIndexNumber INTEGER, Genres TEXT, Studios TEXT, Tags TEXT, ProductionLocations TEXT,
-  IsLocked INTEGER, DateCreated TEXT);
+  IsLocked INTEGER, DateCreated TEXT, Size INTEGER, RunTimeTicks INTEGER, TotalBitrate INTEGER);
+CREATE TABLE MediaStreamInfos (ItemId TEXT, StreamIndex INTEGER, StreamType INTEGER, Codec TEXT,
+  Language TEXT, ChannelLayout TEXT, Width INTEGER, Height INTEGER, BitDepth INTEGER,
+  AverageFrameRate REAL, ColorTransfer TEXT, IsDefault INTEGER, Channels INTEGER,
+  IsExternal INTEGER);
+CREATE TABLE Chapters (ItemId TEXT, ChapterIndex INTEGER, StartPositionTicks INTEGER, Name TEXT);
 CREATE TABLE BaseItemProviders (ItemId TEXT, ProviderId TEXT, ProviderValue TEXT);
 CREATE TABLE Peoples (Id TEXT PRIMARY KEY, Name TEXT, PersonType TEXT);
 CREATE TABLE PeopleBaseItemMap (ItemId TEXT, PeopleId TEXT, Role TEXT, SortOrder INTEGER,
@@ -143,6 +148,7 @@ async fn imports_users_libraries_metadata_and_history() {
     let song = JfId::new_random();
     let movies_lib = JfId::new_random();
     let shows_lib = JfId::new_random();
+    let boxsets_lib = JfId::new_random();
     let alice = JfId::new_random();
     let bob = JfId::new_random();
     let person = JfId::new_random();
@@ -173,9 +179,10 @@ async fn imports_users_libraries_metadata_and_history() {
             g(bob)
         )),
         q(format!(
-            "INSERT INTO Preferences (Kind, Value, UserId) VALUES (5, '{}', '{}'),
+            "INSERT INTO Preferences (Kind, Value, UserId) VALUES (5, '{}|{}', '{}'),
                 (11, '{}|{}', '{}')",
             g(movies_lib),
+            g(boxsets_lib),
             g(bob),
             g(shows_lib),
             g(movies_lib),
@@ -185,7 +192,8 @@ async fn imports_users_libraries_metadata_and_history() {
             "INSERT INTO Devices (AccessToken, AppName, AppVersion, DateCreated, DateLastActivity,
                 DeviceId, DeviceName, UserId)
              VALUES ('oldtoken', 'Jellyfin Android TV', '0.18', '2025-01-01 00:00:00',
-                     '2026-12-01 10:00:00', 'tv-1', 'Living room', '{}')",
+                     '{}', 'tv-1', 'Living room', '{}')",
+            (chrono::Utc::now() - chrono::Duration::days(2)).format("%Y-%m-%d %H:%M:%S"),
             g(alice)
         )),
         q("INSERT INTO ApiKeys (AccessToken, Name, DateCreated)
@@ -198,7 +206,7 @@ async fn imports_users_libraries_metadata_and_history() {
                ('{}', 'MediaBrowser.Controller.Entities.CollectionFolder', '/config/root/default/Collections', 'Collections')",
             g(movies_lib),
             g(shows_lib),
-            g(JfId::new_random())
+            g(boxsets_lib)
         )),
         q(format!(
             "INSERT INTO BaseItems (Id, Type, Path, Name, Overview, OfficialRating, Genres,
@@ -342,6 +350,38 @@ async fn imports_users_libraries_metadata_and_history() {
         )
         .as_bytes(),
     );
+    // What the old server's probes found: the movie's file is unchanged
+    // (same size), the episode's has changed since.
+    conn.execute(
+        format!(
+            "UPDATE BaseItems SET Size = 1, RunTimeTicks = 70260000000, TotalBitrate = 8000000
+               WHERE Id = '{m}';
+             UPDATE BaseItems SET Size = 999 WHERE Id = '{e}';
+             INSERT INTO MediaStreamInfos VALUES
+               ('{m}', 0, 1, 'hevc', NULL, NULL, 1920, 1080, 10, 23.976, 'smpte2084', 1, NULL, 0),
+               ('{m}', 1, 0, 'eac3', 'eng', '5.1', NULL, NULL, NULL, NULL, NULL, 1, 6, 0),
+               ('{m}', 2, 2, 'srt', 'eng', NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, 1),
+               ('{e}', 0, 1, 'h264', NULL, NULL, 1280, 720, 8, 25.0, NULL, 1, NULL, 0);
+             INSERT INTO Chapters VALUES ('{m}', 0, 0, 'Opening'), ('{m}', 1, 6000000000, 'Nostromo');",
+            m = g(movie),
+            e = g(episode)
+        )
+        .as_str(),
+    )
+    .await
+    .unwrap();
+    // A test client nobody has used for a year.
+    conn.execute(
+        format!(
+            "INSERT INTO Devices (AccessToken, AppName, DateCreated, DateLastActivity, DeviceId, UserId)
+             VALUES ('staletoken', 'Lyrebird dev', '2025-01-01 00:00:00', '2025-06-01 00:00:00',
+                     'dev-1', '{}')",
+            g(alice)
+        )
+        .as_str(),
+    )
+    .await
+    .unwrap();
     conn.close().await.unwrap();
     let server_id = JfId::new_random();
     // Jellyfin writes device.txt with a byte-order mark.
@@ -487,11 +527,50 @@ async fn imports_users_libraries_metadata_and_history() {
             scan: true,
             image_dir: image_dir.clone(),
             timezone: None,
+            session_max_age_days: Some(90),
         },
     )
     .await;
     assert!(bad.is_err());
     assert_eq!(db.user_count().await.unwrap(), 0);
+
+    // A prescan creates and scans the libraries ahead of time; the import
+    // then rescans them (picking up what changed) instead of creating them.
+    let sources_for_prescan = [
+        Source {
+            config_dir: cfg.clone(),
+            config_prefix: "/config".into(),
+            label: "video".into(),
+            path_map: Vec::new(),
+        },
+        Source {
+            config_dir: mcfg.clone(),
+            config_prefix: "/config".into(),
+            label: "music".into(),
+            path_map: Vec::new(),
+        },
+    ];
+    let pre = jf_import::prescan(&db, &refresher, &sources_for_prescan)
+        .await
+        .unwrap();
+    assert_eq!(pre[0], ("video".to_owned(), 2));
+    assert!(db.item(movie).await.unwrap().is_some(), "scanned ahead");
+    assert_eq!(db.user_count().await.unwrap(), 0);
+    // Folders changed since the prescan: the import uses the current ones.
+    let lib = db.library(movies_lib).await.unwrap().unwrap();
+    db.update_library_paths(movies_lib, &["/nowhere".to_owned()])
+        .await
+        .unwrap();
+    // Added after the prescan: the import's rescan finds it.
+    touch(&media, "movies/Late (2026)/Late (2026).mkv", b"x");
+    let late = JfId::for_item(
+        ItemKind::Movie.type_full_name(),
+        media
+            .join("movies/Late (2026)/Late (2026).mkv")
+            .to_str()
+            .unwrap(),
+        false,
+    );
     let reports = import(
         &db,
         &refresher,
@@ -513,14 +592,54 @@ async fn imports_users_libraries_metadata_and_history() {
             scan: true,
             image_dir: image_dir.clone(),
             timezone: Some(chrono_tz::America::Los_Angeles),
+            session_max_age_days: Some(90),
         },
     )
     .await
     .unwrap();
     let video = &reports[0].1;
     assert_eq!(video.users, 2);
-    assert_eq!((video.sessions, video.api_keys, video.libraries), (1, 1, 2));
+    assert_eq!(
+        (video.sessions, video.api_keys, video.libraries),
+        (1, 1, 0),
+        "libraries came from the prescan"
+    );
+    assert_eq!(db.libraries().await.unwrap().len(), 2);
+    assert!(
+        db.item(late).await.unwrap().is_some(),
+        "rescanned at import"
+    );
+    assert_eq!(
+        db.library(movies_lib).await.unwrap().unwrap().paths,
+        lib.paths,
+        "library folders follow the source"
+    );
     assert_eq!(video.images, 1);
+    assert_eq!(
+        video.sessions_stale, 1,
+        "the unused dev client stays behind"
+    );
+    assert!(db.touch_session("staletoken").await.unwrap().is_none());
+    assert_eq!(
+        (video.media_info, video.media_info_stale),
+        (1, 1),
+        "the changed episode is left for the prober"
+    );
+    let m = db.item(movie).await.unwrap().unwrap();
+    let info: jf_core::media::MediaInfo =
+        serde_json::from_value(m.media_info.clone().unwrap()).unwrap();
+    assert_eq!(info.streams.len(), 2, "the sidecar subtitle isn't stored");
+    assert_eq!(info.streams[0].video_range_type.as_deref(), Some("HDR10"));
+    assert_eq!(info.streams[1].channels, Some(6));
+    assert_eq!(info.chapters[1].name.as_deref(), Some("Nostromo"));
+    assert_eq!(m.container.as_deref(), Some("mkv"));
+    let movies_needing_probe = db.items_needing_probe(movies_lib).await.unwrap();
+    assert!(
+        movies_needing_probe.iter().all(|t| t.id != movie.to_n()),
+        "imported stream info isn't probed again"
+    );
+    let shows_needing_probe = db.items_needing_probe(shows_lib).await.unwrap();
+    assert!(shows_needing_probe.iter().any(|t| t.id == episode.to_n()));
     assert_eq!(video.segments, 1);
     assert_eq!(video.play_events, 1);
     assert_eq!(
@@ -529,6 +648,7 @@ async fn imports_users_libraries_metadata_and_history() {
     );
     assert_eq!((video.user_data_recovered, video.user_data_dropped), (2, 1));
     assert_eq!((video.playlists, video.playlist_items), (1, 1));
+    assert_eq!(video.playlist_entries_read, 1);
     let d = db.user_data(bob, &[episode]).await.unwrap();
     assert!(
         d[&episode].played && d[&episode].play_count == 3,
@@ -557,6 +677,14 @@ async fn imports_users_libraries_metadata_and_history() {
         ),
         (0, 1, 3),
         "same-named playlist merged into the video server's"
+    );
+    assert_eq!(
+        (
+            music.playlist_entries_read,
+            music.playlist_entries_already,
+            music.entries_unresolved
+        ),
+        (3, 0, 0)
     );
     let entries = db.playlist_entries(playlist).await.unwrap();
     assert_eq!(entries[0], (movie, movie), "from playlist.xml, by path");
@@ -592,7 +720,8 @@ async fn imports_users_libraries_metadata_and_history() {
     assert_eq!(b.policy["EnableAllFolders"], false);
     assert_eq!(
         b.policy["EnabledFolders"],
-        serde_json::json!([movies_lib.to_n()])
+        serde_json::json!([movies_lib.to_n(), jf_db::collections_folder_id().to_n()]),
+        "the old boxsets library becomes our collections folder"
     );
     assert!(db.user_by_id(carol).await.unwrap().is_some());
 

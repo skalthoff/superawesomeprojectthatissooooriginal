@@ -259,6 +259,20 @@ impl Transcoder {
         let opencl_moves =
             *hdr == HdrHandling::Tonemap && tb.gpu_tonemap == Some(command::GpuTonemap::Opencl);
         let no_qsv_path = accel == command::Accel::Qsv && tb.qsv_map.is_none() && !opencl_moves;
+        let decodable = gpu_decodes(&spec.video_in)
+            && !gpu_tonemap_missing
+            && !text_burn
+            && !st.no_gpu_decode.contains(&spec.input);
+        // Without a QSV hand-off, SDR can still stay on the GPU end to end
+        // through VA-API.
+        if decodable
+            && no_qsv_path
+            && *hdr == HdrHandling::Sdr
+            && spec.burn_in.is_none()
+            && tb.vaapi_sdr.has(*codec)
+        {
+            return Tier::Gpu(command::Accel::Vaapi);
+        }
         if !gpu_decodes(&spec.video_in)
             || no_qsv_path
             || gpu_tonemap_missing
@@ -471,6 +485,15 @@ impl Transcoder {
             Tier::Gpu(_) => {
                 tracing::warn!(input = %input.display(), error = err, "GPU decode failed, decoding on the CPU");
                 st.no_gpu_decode.insert(input);
+                // The CPU-decode tier can use another encoder family (a
+                // full VA-API chain falls back to CPU decode with QSV):
+                // switch the session to it, in its own cache directory,
+                // rather than mixing encoders in one.
+                let next = self.preferred_tier(&stream.spec, &st).encoder_family();
+                if next != job.tier.encoder_family() {
+                    st.families
+                        .insert((stream.key.clone(), owner.to_owned()), next);
+                }
             }
             Tier::CpuDecode(_) => {
                 tracing::warn!(input = %input.display(), error = err, "GPU encode failed, using the CPU");

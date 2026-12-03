@@ -127,6 +127,11 @@ async fn album_artists(State(s): State<AppState>, auth: Authed, q: Q) -> ApiResu
     .await
 }
 
+/// Music genres, for `/Genres` asked about music only.
+pub(crate) async fn music_genre_list(s: &AppState, auth: &Authed, q: &Q) -> ApiResult<Json<Value>> {
+    list(s, auth, q, ItemKind::MusicGenre, vec![LinkType::Genre]).await
+}
+
 async fn music_genres(State(s): State<AppState>, auth: Authed, q: Q) -> ApiResult<Json<Value>> {
     list(&s, &auth, &q, ItemKind::MusicGenre, vec![LinkType::Genre]).await
 }

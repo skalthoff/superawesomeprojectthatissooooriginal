@@ -52,6 +52,22 @@ pub struct ImportArgs {
     /// metadata and images are only attached to items already present.
     #[arg(long)]
     no_scan: bool,
+
+    /// Signed-in devices unused for longer than this many days aren't
+    /// carried over (old test and dev clients). 0 keeps them all.
+    #[arg(long, default_value_t = 90, value_name = "DAYS")]
+    keep_sessions_days: u32,
+
+    /// Only create and scan the libraries, into `import-prescan.db` in the
+    /// data folder, while the old servers keep running. A later import
+    /// starts from it and only scans what changed, so the changeover takes
+    /// minutes instead of a full first scan. Run it again to catch up.
+    #[arg(long, conflicts_with_all = ["dry_run", "no_scan"])]
+    prescan: bool,
+
+    /// Ignore an existing `import-prescan.db` and scan from scratch.
+    #[arg(long, conflicts_with = "prescan")]
+    no_prescan: bool,
 }
 
 fn parse_map(s: &str) -> Result<(String, String), String> {
@@ -112,6 +128,10 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
         ),
     };
 
+    if args.prescan {
+        return prescan(&config, &sources).await;
+    }
+
     // Refuse before doing any work if the real database already has users.
     let target = config.database_path();
     if target.is_file() {
@@ -130,6 +150,15 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
 
     let staging = config.data_dir.join("import-staging.db");
     remove_db(&staging).context("removing an old staging database")?;
+    let prescanned = config.data_dir.join(PRESCAN_DB);
+    let use_prescan = !args.no_prescan && !args.no_scan && prescanned.is_file();
+    if use_prescan {
+        // Closed with a checkpoint after the prescan: the main file is the
+        // whole database.
+        std::fs::copy(&prescanned, &staging)
+            .with_context(|| format!("copying {}", prescanned.display()))?;
+        tracing::info!(prescan = %prescanned.display(), "starting from the prescanned libraries");
+    }
     let db = Db::open(&staging)
         .await
         .with_context(|| format!("creating {}", staging.display()))?;
@@ -147,6 +176,7 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
         scan: !args.no_scan,
         image_dir: config.data_dir.join("metadata").join("imported"),
         timezone,
+        session_max_age_days: (args.keep_sessions_days > 0).then_some(args.keep_sessions_days),
     };
     tracing::info!(
         sources = sources.len(),
@@ -186,7 +216,42 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
                 .with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
         }
     }
+    if use_prescan {
+        // Its libraries now live in the real database.
+        remove_db(&prescanned)?;
+    }
     println!("imported into {}", target.display());
+    Ok(())
+}
+
+/// Where `--prescan` keeps its libraries, in the data folder.
+const PRESCAN_DB: &str = "import-prescan.db";
+
+async fn prescan(config: &Config, sources: &[Source]) -> anyhow::Result<()> {
+    let path = config.data_dir.join(PRESCAN_DB);
+    let db = Db::open(&path)
+        .await
+        .with_context(|| format!("opening {}", path.display()))?;
+    let refresher = Refresher::new(
+        db.clone(),
+        Prober::new(&config.ffprobe, config.probe_concurrency),
+    );
+    let started = std::time::Instant::now();
+    let result = jf_import::prescan(&db, &refresher, sources).await;
+    let libraries = db.libraries().await;
+    db.close().await;
+    let created = result.context("prescan failed")?;
+    for (label, n) in created {
+        println!("{label}: {n} new libraries");
+    }
+    for l in libraries.unwrap_or_default() {
+        println!("library {:?}: {}", l.name, l.paths.join(", "));
+    }
+    println!(
+        "prescan done in {}s into {}; the import will start from it",
+        started.elapsed().as_secs(),
+        path.display()
+    );
     Ok(())
 }
 
@@ -197,17 +262,25 @@ fn print_report(label: &str, r: &Report) {
         r.users, r.users_merged
     );
     println!(
-        "signed-in devices: {}, API keys: {}",
-        r.sessions, r.api_keys
+        "signed-in devices: {} ({} unused for too long, left behind), API keys: {}",
+        r.sessions, r.sessions_stale, r.api_keys
     );
     println!("libraries: {}", r.libraries);
     println!(
-        "collections: {} with {} entries; playlists: {} new, {} merged by name, {} entries",
-        r.collections, r.collection_items, r.playlists, r.playlists_merged, r.playlist_items
+        "collections: {} with {} of {} entries; playlists: {} new, {} merged by name, {} of {} entries ({} already in the merged playlist); {} entries naming no item (dropped)",
+        r.collections,
+        r.collection_items,
+        r.collection_entries_read,
+        r.playlists,
+        r.playlists_merged,
+        r.playlist_items,
+        r.playlist_entries_read,
+        r.playlist_entries_already,
+        r.entries_unresolved
     );
     println!(
-        "items: {} matched, {} not found on disk; images: {}",
-        r.items_matched, r.items_unmatched, r.images
+        "items: {} matched, {} not found on disk; images: {}; stream info carried over for {} ({} changed since, probed again)",
+        r.items_matched, r.items_unmatched, r.images, r.media_info, r.media_info_stale
     );
     println!(
         "watch state: {} rows read, merged into {} ({} played, {} favourites); {} for items not found yet (kept); {} detached rows recovered, {} unmatched and dropped",

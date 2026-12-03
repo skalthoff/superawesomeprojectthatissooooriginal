@@ -164,7 +164,7 @@ cargo test
 
 `crates/jf-compat` replays, request by request, what the apps used on
 kenmore send: Jellyfin Web (also the shell of the iOS, Android and webOS
-apps), Android TV, Jellify and Seerr. Each file in
+apps), Android TV, Jellify, Lyrebird Desktop and Seerr. Each file in
 `crates/jf-compat/scenarios/` is one task in one app (log in and load home,
 play a movie, browse an album…). Every JSON response is also checked against
 Jellyfin 12.4's OpenAPI schema with the decoding rules of the official Kotlin

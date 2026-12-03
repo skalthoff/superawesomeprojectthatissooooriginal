@@ -6,6 +6,7 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use jf_core::id::JfId;
 use jf_core::item::ItemKind;
+use jf_core::media::{Chapter, MediaInfo, MediaStream};
 use jf_db::{ImportedSession, ImportedUser, MetadataUpdate, UserData};
 use serde_json::{Map, Value, json};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
@@ -945,6 +946,198 @@ impl OldServer {
         Ok(out)
     }
 
+    /// What the old server's probes found, per item: streams, chapters,
+    /// runtime and bitrate, with the file size they were taken at.
+    pub(crate) async fn media_info(&self) -> Result<HashMap<JfId, OldMedia>, sqlx::Error> {
+        let mut out: HashMap<JfId, OldMedia> = HashMap::new();
+        for row in self
+            .select(
+                "BaseItems",
+                &["Id", "Path", "Size", "RunTimeTicks", "TotalBitrate"],
+                "WHERE Size IS NOT NULL AND Path IS NOT NULL",
+            )
+            .await?
+        {
+            let Some(iid) = id(row.try_get("Id")?) else {
+                continue;
+            };
+            let n = |c: &str| row.try_get::<Option<i64>, _>(c).ok().flatten();
+            let path = row
+                .try_get::<Option<String>, _>("Path")
+                .ok()
+                .flatten()
+                .map(|p| self.expand(p));
+            out.insert(
+                iid,
+                OldMedia {
+                    size: n("Size"),
+                    info: MediaInfo {
+                        container: path.as_deref().and_then(container_for),
+                        bitrate: n("TotalBitrate").filter(|b| *b > 0),
+                        run_time_ticks: n("RunTimeTicks").filter(|t| *t > 0),
+                        ..MediaInfo::default()
+                    },
+                },
+            );
+        }
+        if out.is_empty() {
+            return Ok(out);
+        }
+        for row in self
+            .select(
+                "MediaStreamInfos",
+                &[
+                    "ItemId",
+                    "StreamIndex",
+                    "StreamType",
+                    "Codec",
+                    "Language",
+                    "ChannelLayout",
+                    "Profile",
+                    "AspectRatio",
+                    "Path",
+                    "IsInterlaced",
+                    "BitRate",
+                    "Channels",
+                    "SampleRate",
+                    "IsDefault",
+                    "IsForced",
+                    "IsExternal",
+                    "Height",
+                    "Width",
+                    "AverageFrameRate",
+                    "RealFrameRate",
+                    "Level",
+                    "PixelFormat",
+                    "BitDepth",
+                    "IsAnamorphic",
+                    "RefFrames",
+                    "CodecTag",
+                    "IsAvc",
+                    "Title",
+                    "TimeBase",
+                    "ColorPrimaries",
+                    "ColorSpace",
+                    "ColorTransfer",
+                    "DvVersionMajor",
+                    "DvVersionMinor",
+                    "DvProfile",
+                    "DvLevel",
+                    "RpuPresentFlag",
+                    "ElPresentFlag",
+                    "BlPresentFlag",
+                    "DvBlSignalCompatibilityId",
+                    "IsHearingImpaired",
+                ],
+                "ORDER BY ItemId, StreamIndex",
+            )
+            .await?
+        {
+            let Some(m) = id(row.try_get("ItemId")?).and_then(|i| out.get_mut(&i)) else {
+                continue;
+            };
+            let s = |c: &str| {
+                row.try_get::<Option<String>, _>(c)
+                    .ok()
+                    .flatten()
+                    .filter(|v| !v.is_empty())
+            };
+            let n = |c: &str| row.try_get::<Option<i64>, _>(c).ok().flatten();
+            let i = |c: &str| n(c).and_then(|v| i32::try_from(v).ok());
+            let f = |c: &str| {
+                row.try_get::<Option<f64>, _>(c)
+                    .ok()
+                    .flatten()
+                    .or_else(|| n(c).map(|v| v as f64))
+            };
+            let b = |c: &str| n(c).map(|v| v != 0);
+            // Sidecar subtitles and lyrics are found next to the file at
+            // playback time; stored here they'd be offered twice and read
+            // as if embedded.
+            if b("IsExternal") == Some(true) {
+                continue;
+            }
+            let kind = match n("StreamType") {
+                Some(0) => "Audio",
+                Some(1) => "Video",
+                Some(2) => "Subtitle",
+                Some(3) => "EmbeddedImage",
+                Some(4) => "Data",
+                Some(5) => "Lyric",
+                _ => continue,
+            };
+            let mut st = MediaStream {
+                kind: kind.to_owned(),
+                index: i("StreamIndex").unwrap_or_default(),
+                codec: s("Codec"),
+                codec_tag: s("CodecTag"),
+                profile: s("Profile"),
+                level: f("Level"),
+                language: s("Language"),
+                title: s("Title"),
+                time_base: s("TimeBase"),
+                bit_rate: n("BitRate").filter(|v| *v > 0),
+                bit_depth: i("BitDepth"),
+                width: i("Width"),
+                height: i("Height"),
+                aspect_ratio: s("AspectRatio"),
+                average_frame_rate: f("AverageFrameRate"),
+                real_frame_rate: f("RealFrameRate"),
+                pixel_format: s("PixelFormat"),
+                ref_frames: i("RefFrames"),
+                is_interlaced: b("IsInterlaced").unwrap_or(false),
+                is_avc: b("IsAvc"),
+                is_anamorphic: b("IsAnamorphic"),
+                color_space: s("ColorSpace"),
+                color_transfer: s("ColorTransfer"),
+                color_primaries: s("ColorPrimaries"),
+                dv_version_major: i("DvVersionMajor"),
+                dv_version_minor: i("DvVersionMinor"),
+                dv_profile: i("DvProfile"),
+                dv_level: i("DvLevel"),
+                rpu_present_flag: i("RpuPresentFlag"),
+                el_present_flag: i("ElPresentFlag"),
+                bl_present_flag: i("BlPresentFlag"),
+                dv_bl_signal_compatibility_id: i("DvBlSignalCompatibilityId"),
+                channels: i("Channels"),
+                channel_layout: s("ChannelLayout"),
+                sample_rate: i("SampleRate"),
+                is_default: b("IsDefault").unwrap_or(false),
+                is_forced: b("IsForced").unwrap_or(false),
+                is_hearing_impaired: b("IsHearingImpaired").unwrap_or(false),
+                ..MediaStream::default()
+            };
+            st.finish();
+            m.info.streams.push(st);
+        }
+        for row in self
+            .select(
+                "Chapters",
+                &["ItemId", "ChapterIndex", "StartPositionTicks", "Name"],
+                "ORDER BY ItemId, ChapterIndex",
+            )
+            .await?
+        {
+            let Some(m) = id(row.try_get("ItemId")?).and_then(|i| out.get_mut(&i)) else {
+                continue;
+            };
+            let Some(start) = row
+                .try_get::<Option<i64>, _>("StartPositionTicks")
+                .ok()
+                .flatten()
+            else {
+                continue;
+            };
+            m.info.chapters.push(Chapter {
+                start_position_ticks: start,
+                name: row.try_get::<Option<String>, _>("Name").ok().flatten(),
+            });
+        }
+        // Only items the old server actually probed.
+        out.retain(|_, m| !m.info.streams.is_empty());
+        Ok(out)
+    }
+
     /// Items of `type_full_name` that hold a `LinkedChildren` list:
     /// playlists and collections (BoxSets).
     ///
@@ -1504,6 +1697,31 @@ fn expand_virtual(virtual_paths: &[(&str, String)], path: String) -> String {
         }
     }
     path
+}
+
+/// Probe facts from the old server for one item.
+pub(crate) struct OldMedia {
+    /// The file size they were taken at.
+    pub size: Option<i64>,
+    pub info: MediaInfo,
+}
+
+/// The container name our prober would report for a file, from its
+/// extension (the old database doesn't store it).
+fn container_for(path: &str) -> Option<String> {
+    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    Some(
+        match ext.as_str() {
+            "m4v" | "mov" | "3gp" => "mov",
+            "m2ts" | "mts" | "ts" => "ts",
+            "mpg" | "vob" => "mpeg",
+            "wmv" | "wma" | "asf" => "asf",
+            "opus" | "oga" => "ogg",
+            "iso" => return None,
+            e => e,
+        }
+        .to_owned(),
+    )
 }
 
 #[cfg(test)]
