@@ -35,6 +35,7 @@ client work. No libraries or playback yet.
 | `jf-segments` | Intro, credits, recap and preview detection (chapter names, audio fingerprints shared across a season) for the media segments API |
 | `jf-music` | Audio tags (lofty), artist and genre ids, album roll-ups, lyrics files, embedded cover art |
 | `jf-db` | SQLite schema and queries (sqlx): users, libraries, the item tree, the play-event log |
+| `jf-recommend` | Recommendations: taste from plays and skips, co-listening, metadata similarity; similar items, suggestions, movie rows, instant mixes |
 | `jf-service` | Background work: scan, read local metadata, probe; periodic rescans |
 | `jf-api` | axum routes matching Jellyfin's paths and JSON |
 | `jf-server` | The `jellyfin-rs` binary |
@@ -78,14 +79,39 @@ deploy/smoke-test.sh jellyfin-rs      # what CI checks, no GPU needed
 The kenmore deployment (compose file, config, and the trial, changeover and
 rollback runbook) is in [`deploy/kenmore/`](deploy/kenmore/RUNBOOK.md).
 
-## Recommendations-ready data
+## Recommendations
+
+`jf-recommend` answers `/Items/{id}/Similar` (and the Movies, Shows,
+Albums, Artists and Trailers variants), `/Items/Suggestions`,
+`/Movies/Recommendations` and every `InstantMix` route, so existing clients
+pick it up without changes. It runs locally and in memory, rebuilt in the
+background (checked every 5 minutes, only when plays or the library
+changed). On a library the size of kenmore's (157k tracks, 9k episodes, 220k
+play events) a build takes under a second and a 200-track mix about a
+millisecond.
+
+It blends three kinds of evidence:
+
+- **Taste** from the `play_events` log and imported play counts: finished
+  plays count for an item, skips and quick abandons against it, favourites
+  and ratings on top, older plays counting for less. Episodes roll up into
+  series, tracks into albums and artists.
+- **Collaborative** links: titles liked by the same people, and tracks,
+  albums and artists played near each other in a listening session.
+- **Content**: TF-IDF over genres, people, studios, tags, collections,
+  artists and decade; artists line up by MusicBrainz id; computed
+  embeddings in `item_features` (feature `embedding`) are blended in when
+  present.
+
+Instant mixes start from the seed, draw on the seed's artists and the
+artists heard alongside them, leave out songs the listener skips and ones
+played in the last few hours, and space artists so no one artist or album
+takes over.
 
 Upstream Jellyfin stores only a play count and last-played date. jellyfin-rs
-also records an append-only `play_events` log (start, progress, skip, finish,
-favourite, rating, with device and time), stable external ids (MusicBrainz,
-TMDB, IMDb) per item, and an `item_features` table for computed audio and
-metadata features, so a recommendation engine can be added without schema
-changes.
+also records the append-only `play_events` log (start, progress, skip,
+finish, favourite, rating, with device and time) and stable external ids
+(MusicBrainz, TMDB, IMDb) per item.
 
 ## Development
 

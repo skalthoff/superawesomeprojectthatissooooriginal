@@ -7,10 +7,3 @@
 #   JF_COMPAT_BLESS=1 cargo test -p jf-compat --test clients
 
 [gaps]
-"jellify" = [
-  "instant mix",
-  "similar artists",
-]
-"web-5-music" = [
-  "GET /Items/${album_id}/InstantMix",
-]

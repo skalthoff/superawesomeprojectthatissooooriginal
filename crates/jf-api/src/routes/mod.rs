@@ -14,6 +14,7 @@ mod names;
 mod playback;
 mod playlists;
 pub(crate) mod playstate;
+mod recommend;
 pub(crate) mod sessions;
 mod socket;
 mod startup;
@@ -38,6 +39,7 @@ pub fn router() -> Router<AppState> {
         .merge(user_admin::router())
         .merge(branding::router())
         .merge(items::router())
+        .merge(recommend::router())
         .merge(library::router())
         .merge(playstate::router())
         .merge(sessions::router())

@@ -137,6 +137,10 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             ))
     });
 
+    // Rebuilds only when plays or the library changed since the last build.
+    let recommend = state
+        .recommender
+        .spawn_periodic(std::time::Duration::from_secs(5 * 60));
     // Intro and credits detection, after each library refresh.
     let detector = state.config.detect_segments.then(|| {
         jf_segments::detector::Detector::new(
@@ -160,6 +164,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     if let Some(p) = periodic {
         p.abort();
     }
+    recommend.abort();
     if let Some(d) = detector {
         d.abort();
     }

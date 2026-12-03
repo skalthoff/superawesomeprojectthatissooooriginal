@@ -12,6 +12,9 @@
 //!    chapters and runtime. Tracks whose tags were read are skipped.
 
 mod local;
+mod recommend;
+
+pub use recommend::{RecommendError, Recommender};
 pub mod music;
 
 use std::collections::HashSet;

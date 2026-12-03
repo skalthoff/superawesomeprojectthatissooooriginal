@@ -41,9 +41,6 @@ pub fn router() -> Router<AppState> {
             get(user_local_trailers),
         )
         .route("/items/{id}/ancestors", get(ancestors))
-        .route("/items/{id}/similar", get(empty_result))
-        .route("/movies/{id}/similar", get(empty_result))
-        .route("/shows/{id}/similar", get(empty_result))
         .route("/items/{id}/intros", get(empty_result))
         .route("/users/{uid}/items/{id}/intros", get(empty_result))
         .route("/items/{id}/thememedia", get(theme_media))
@@ -51,7 +48,6 @@ pub fn router() -> Router<AppState> {
         .route("/items/filters2", get(filters2))
         .route("/genres", get(genres))
         .route("/items/counts", get(counts))
-        .route("/movies/recommendations", get(|| async { Json(json!([])) }))
 }
 
 /// Who a request is for and which libraries they may see.

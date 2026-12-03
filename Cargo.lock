@@ -1253,6 +1253,7 @@ dependencies = [
  "jf-db",
  "jf-media",
  "jf-music",
+ "jf-recommend",
  "jf-segments",
  "jf-service",
  "jf-subtitles",
@@ -1398,6 +1399,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "jf-recommend"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "jf-core",
+ "serde_json",
+]
+
+[[package]]
 name = "jf-segments"
 version = "0.1.0"
 dependencies = [
@@ -1442,6 +1452,7 @@ dependencies = [
  "jf-library",
  "jf-media",
  "jf-music",
+ "jf-recommend",
  "md-5",
  "serde_json",
  "tempfile",
