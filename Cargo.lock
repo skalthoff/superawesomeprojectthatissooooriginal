@@ -1212,6 +1212,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "imagesize"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edcd27d72f2f071c64249075f42e205ff93c9a4c5f6c6da53e79ed9f9832c285"
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1253,6 +1259,7 @@ dependencies = [
  "jf-db",
  "jf-media",
  "jf-music",
+ "jf-providers",
  "jf-recommend",
  "jf-segments",
  "jf-service",
@@ -1399,6 +1406,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "jf-providers"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "imagesize",
+ "jf-core",
+ "md-5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "jf-recommend"
 version = "0.1.0"
 dependencies = [
@@ -1446,12 +1471,14 @@ dependencies = [
 name = "jf-service"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "chrono",
  "jf-core",
  "jf-db",
  "jf-library",
  "jf-media",
  "jf-music",
+ "jf-providers",
  "jf-recommend",
  "md-5",
  "serde_json",

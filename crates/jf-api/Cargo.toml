@@ -16,6 +16,7 @@ jf-subtitles.workspace = true
 jf-segments.workspace = true
 jf-transcode.workspace = true
 image.workspace = true
+jf-providers.workspace = true
 md-5.workspace = true
 pbkdf2.workspace = true
 sha1.workspace = true

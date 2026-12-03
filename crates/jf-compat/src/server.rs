@@ -28,6 +28,11 @@ pub async fn start(dir: &Path) -> anyhow::Result<Local> {
         data_dir: dir.join("data"),
         cache_dir: dir.join("cache"),
         scan_interval_minutes: 0,
+        // Replays must not reach TMDB or MusicBrainz.
+        metadata: jf_core::config::MetadataConfig {
+            enabled: false,
+            ..Default::default()
+        },
         ffmpeg: std::env::var_os("JF_COMPAT_FFMPEG").map_or_else(|| "ffmpeg".into(), Into::into),
         ffprobe: std::env::var_os("JF_COMPAT_FFPROBE").map_or_else(|| "ffprobe".into(), Into::into),
         ..Config::default()

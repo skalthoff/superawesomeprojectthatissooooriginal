@@ -347,6 +347,8 @@ async fn import_one(
             u.metadata.insert("People".into(), Value::Array(p.clone()));
         }
         db.apply_local_metadata(id, &u, None).await?;
+        // Jellyfin's metadata stands: no automatic internet lookups.
+        db.mark_remote_imported(&[id]).await?;
         if let Some(t) = it.date_created {
             db.set_item_created(id, t).await?;
         }

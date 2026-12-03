@@ -39,10 +39,24 @@ impl AppState {
         let default_name = hostname();
         let settings = db.server_settings(&default_name).await?;
         let prober = Prober::new(&config.ffprobe, config.probe_concurrency);
-        let refresher = Refresher::new(db.clone(), prober).with_music(MusicOptions {
-            art_dir: config.data_dir.join("metadata").join("music-art"),
-            concurrency: config.music_scan_concurrency,
+        let providers = jf_providers::Providers::from_config(&config).unwrap_or_else(|e| {
+            tracing::error!(error = %e, "internet metadata disabled");
+            None
         });
+        if let Some(p) = &providers
+            && p.tmdb.is_none()
+        {
+            tracing::warn!(
+                "no TMDB API key set ([metadata] tmdb_api_key or JELLYFIN_RS_TMDB_API_KEY); \
+                     new movies and series get no internet metadata"
+            );
+        }
+        let refresher = Refresher::new(db.clone(), prober)
+            .with_providers(providers)
+            .with_music(MusicOptions {
+                art_dir: config.data_dir.join("metadata").join("music-art"),
+                concurrency: config.music_scan_concurrency,
+            });
         let hub = crate::hub::Hub::default();
         hub.follow_refreshes(&refresher);
         // Keep the name table current so new people resolve at once.

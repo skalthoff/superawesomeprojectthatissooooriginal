@@ -613,6 +613,11 @@ async fn imports_users_libraries_metadata_and_history() {
         Some("In space, no one can hear you scream.")
     );
     assert_eq!(m.official_rating.as_deref(), Some("R"));
+    // Imported metadata is never replaced by automatic internet lookups.
+    assert_eq!(
+        db.remote_status(movie).await.unwrap().as_deref(),
+        Some("imported")
+    );
     assert_eq!(
         m.metadata["Genres"],
         serde_json::json!(["Horror", "Science Fiction"])

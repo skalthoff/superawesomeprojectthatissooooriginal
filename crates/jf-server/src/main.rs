@@ -48,7 +48,8 @@ enum Command {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let config = Config::load(args.config.as_deref())?;
+    let mut config = Config::load(args.config.as_deref())?;
+    config.apply_env(|k| std::env::var(k).ok());
     match args.command.unwrap_or(Command::Serve) {
         Command::Serve => serve(config).await,
         Command::Import(a) => {
