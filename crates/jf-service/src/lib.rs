@@ -118,6 +118,19 @@ impl Refresher {
     /// If the library doesn't exist, is already being refreshed, can't be
     /// scanned safely, or the database fails.
     pub async fn refresh_library(&self, id: JfId) -> Result<RefreshReport, RefreshError> {
+        self.refresh(id, true).await
+    }
+
+    /// Scan and read local metadata, leaving probing for later (used by
+    /// the importer, where probing thousands of files would hold it up).
+    ///
+    /// # Errors
+    /// As [`Self::refresh_library`].
+    pub async fn scan_library(&self, id: JfId) -> Result<RefreshReport, RefreshError> {
+        self.refresh(id, false).await
+    }
+
+    async fn refresh(&self, id: JfId, probe: bool) -> Result<RefreshReport, RefreshError> {
         let _guard = {
             let mut r = self
                 .running
@@ -136,7 +149,7 @@ impl Refresher {
             .library(id)
             .await?
             .ok_or(RefreshError::NotFound(id))?;
-        let result = self.run(&record).await;
+        let result = self.run(&record, probe).await;
         match &result {
             Ok(r) => tracing::info!(
                 library = %record.name,
@@ -153,7 +166,11 @@ impl Refresher {
         result
     }
 
-    async fn run(&self, record: &LibraryRecord) -> Result<RefreshReport, RefreshError> {
+    async fn run(
+        &self,
+        record: &LibraryRecord,
+        probe: bool,
+    ) -> Result<RefreshReport, RefreshError> {
         let ct = record.collection_type.as_deref().unwrap_or("");
         let collection_type = CollectionType::parse(ct)
             .filter(|c| *c != CollectionType::Music)
@@ -172,7 +189,11 @@ impl Refresher {
         drop(items);
 
         let local_updated = self.local_pass(record.id).await?;
-        let (probed, probe_failed) = self.probe_pass(record.id).await?;
+        let (probed, probe_failed) = if probe {
+            self.probe_pass(record.id).await?
+        } else {
+            (0, 0)
+        };
         Ok(RefreshReport {
             scan,
             local_updated,
@@ -190,7 +211,7 @@ impl Refresher {
             match &r.metadata {
                 Some(m) => {
                     self.db
-                        .apply_local_metadata(r.id, m, &r.fingerprint)
+                        .apply_local_metadata(r.id, m, Some(&r.fingerprint))
                         .await?
                 }
                 None => self.db.set_local_fingerprint(r.id, &r.fingerprint).await?,
