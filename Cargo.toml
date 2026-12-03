@@ -16,6 +16,7 @@ jf-api = { path = "crates/jf-api" }
 jf-library = { path = "crates/jf-library" }
 jf-media = { path = "crates/jf-media" }
 jf-service = { path = "crates/jf-service" }
+jf-import = { path = "crates/jf-import" }
 jf-naming = { path = "crates/jf-naming" }
 
 anyhow = "1"
@@ -34,6 +35,9 @@ tower-http = { version = "0.6", features = ["fs", "trace", "cors", "compression-
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 md-5 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = "0.10"
+sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
