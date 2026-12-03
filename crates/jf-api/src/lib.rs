@@ -10,6 +10,7 @@
 mod auth;
 mod dto;
 mod error;
+mod events;
 mod hub;
 mod item_dto;
 mod live;

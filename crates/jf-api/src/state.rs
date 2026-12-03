@@ -35,6 +35,8 @@ pub struct AppState {
     pub lrclib: Option<jf_music::lrclib::LrcLib>,
     /// Quick Connect codes waiting to be approved.
     pub quick_connect: crate::routes::quickconnect::Requests,
+    /// Notifications to Discord, Slack and other webhooks.
+    pub webhooks: jf_webhook::Webhooks,
 }
 
 impl AppState {
@@ -96,7 +98,9 @@ impl AppState {
                 r.map_err(|e| tracing::warn!(error = %e, "LRCLIB client"))
                     .ok()
             });
-        Ok(Self {
+        let webhooks = jf_webhook::Webhooks::new(load_webhooks(&db).await);
+        let state = Self {
+            webhooks,
             lrclib,
             quick_connect: crate::routes::quickconnect::Requests::default(),
             transcoder,
@@ -123,7 +127,28 @@ impl AppState {
             config: Arc::new(config),
             settings: Arc::new(RwLock::new(settings)),
             started: Instant::now(),
-        })
+        };
+        state.announce_added_items();
+        Ok(state)
+    }
+
+    /// Send "item added" webhooks when a refresh finishes, so the items
+    /// have their metadata.
+    fn announce_added_items(&self) {
+        let mut events = self.refresher.subscribe();
+        let state = self.clone();
+        tokio::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                match events.recv().await {
+                    Ok(jf_service::RefreshEvent::Finished { added, .. }) => {
+                        crate::events::items_added(&state, &added).await;
+                    }
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        });
     }
 
     pub async fn settings(&self) -> ServerSettings {
@@ -150,4 +175,19 @@ fn hostname() -> String {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Jellyfin".to_owned())
+}
+
+/// The stored webhook settings (`/System/Configuration/webhook`).
+pub(crate) async fn load_webhooks(db: &Db) -> jf_webhook::WebhookConfig {
+    match db.config_document(crate::routes::WEBHOOK_CONFIG).await {
+        Ok(Some(v)) => serde_json::from_value(v).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "webhook settings unreadable; none sent");
+            jf_webhook::WebhookConfig::default()
+        }),
+        Ok(None) => jf_webhook::WebhookConfig::default(),
+        Err(e) => {
+            tracing::warn!(error = %e, "webhook settings");
+            jf_webhook::WebhookConfig::default()
+        }
+    }
 }

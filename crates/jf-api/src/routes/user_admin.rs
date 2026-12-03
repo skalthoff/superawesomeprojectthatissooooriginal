@@ -47,6 +47,18 @@ async fn sign_out(s: &AppState, auth: &Authed, id: JfId) -> ApiResult<()> {
     Ok(())
 }
 
+/// A user webhook (created, deleted, updated, password changed), with the
+/// user as they are now (or were, when deleted).
+async fn user_event(s: &AppState, kind: jf_webhook::NotificationType, u: &User) {
+    let u = match s.db.user_by_id(u.id).await {
+        Ok(Some(now)) => now,
+        _ => u.clone(),
+    };
+    let mut d = jf_webhook::Data::new(kind);
+    crate::events::add_user(&mut d, &u);
+    crate::events::emit(s, d).await;
+}
+
 /// How many other enabled admins there are.
 async fn other_admins(s: &AppState, id: JfId) -> ApiResult<usize> {
     Ok(s.db
@@ -82,6 +94,7 @@ async fn create(
     let u =
         s.db.create_user(name, hash.as_deref(), &default_policy(false), &json!({}))
             .await?;
+    user_event(&s, jf_webhook::NotificationType::UserCreated, &u).await;
     Ok(Json(user_dto(&u, &s.settings().await)))
 }
 
@@ -99,6 +112,7 @@ pub(crate) async fn delete_user(
     }
     sign_out(&s, &auth, id).await?;
     s.db.delete_user(id).await?;
+    user_event(&s, jf_webhook::NotificationType::UserDeleted, &u).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -120,6 +134,7 @@ pub(crate) async fn update_user(
     if let Some(c) = b.get("Configuration").filter(|c| c.is_object()) {
         s.db.set_user_configuration(id, c).await?;
     }
+    user_event(&s, jf_webhook::NotificationType::UserUpdated, &u).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -156,6 +171,7 @@ async fn set_policy(
     }
     // Open sockets carry the old permissions; their devices reconnect.
     s.hub.close_user(id).await;
+    user_event(&s, jf_webhook::NotificationType::UserUpdated, &u).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -219,6 +235,7 @@ async fn change_password(
         }
         s.db.set_password_hash(id, None).await?;
         sign_out(s, auth, id).await?;
+        user_event(s, jf_webhook::NotificationType::UserPasswordChanged, &u).await;
         return Ok(StatusCode::NO_CONTENT);
     }
     // Changing your own password needs the current one, even as an admin.
@@ -234,6 +251,7 @@ async fn change_password(
     s.db.set_password_hash(id, hash.as_deref()).await?;
     // Other devices must sign in with the new password.
     sign_out(s, auth, id).await?;
+    user_event(s, jf_webhook::NotificationType::UserPasswordChanged, &u).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

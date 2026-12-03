@@ -335,6 +335,13 @@ async fn set_named_config(
     if key == "server" {
         return Err(ApiError::BadRequest("use /System/Configuration".into()));
     }
+    if key == crate::routes::WEBHOOK_CONFIG {
+        let config: jf_webhook::WebhookConfig = serde_json::from_value(body.clone())
+            .map_err(|e| ApiError::BadRequest(format!("webhook settings: {e}")))?;
+        s.db.save_config_document(&key, &body).await?;
+        s.webhooks.set_config(config).await;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     s.db.save_config_document(&key, &body).await?;
     Ok(StatusCode::NO_CONTENT)
 }

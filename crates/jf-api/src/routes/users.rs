@@ -33,12 +33,12 @@ async fn authenticate_by_name(
 ) -> ApiResult<Json<Value>> {
     let name = body.username.unwrap_or_default();
     let pw = body.pw.unwrap_or_default();
-    let user = state
-        .db
-        .user_by_name(name.trim())
-        .await?
-        .ok_or(ApiError::Unauthorized)?;
+    let Some(user) = state.db.user_by_name(name.trim()).await? else {
+        auth_failed(&state, &client, name.trim(), None).await;
+        return Err(ApiError::Unauthorized);
+    };
     if !verify_password(&user, pw.clone()).await? {
+        auth_failed(&state, &client, name.trim(), Some(user.id)).await;
         return Err(ApiError::Unauthorized);
     }
     // An imported Jellyfin hash is replaced with Argon2 on first login.
@@ -55,6 +55,23 @@ async fn authenticate_by_name(
     }
 
     Ok(Json(sign_in(&state, &user, &client).await?))
+}
+
+/// The "authentication failure" webhook.
+async fn auth_failed(state: &AppState, client: &ClientInfo, name: &str, user: Option<JfId>) {
+    use jf_webhook::{Data, NotificationType, escape};
+    let mut d = Data::new(NotificationType::AuthenticationFailure);
+    let app = client.client.clone().unwrap_or_default();
+    d.set("App", app.clone());
+    d.set("ClientName", app);
+    d.set("Username", escape(name));
+    d.set("NotificationUsername", escape(name));
+    d.set("UserId", user.unwrap_or_else(JfId::nil));
+    d.set("AppVersion", client.version.clone().unwrap_or_default());
+    d.set("DeviceId", client.device_id.clone().unwrap_or_default());
+    d.set("DeviceName", client.device.clone().unwrap_or_default());
+    d.set("RemoteEndPoint", "");
+    crate::events::emit(state, d).await;
 }
 
 /// Start a session for a user who proved who they are; the
@@ -84,6 +101,16 @@ pub(crate) async fn sign_in(
         .user_by_id(user.id)
         .await?
         .ok_or(ApiError::Unauthorized)?;
+
+    for kind in [
+        jf_webhook::NotificationType::AuthenticationSuccess,
+        jf_webhook::NotificationType::SessionStart,
+    ] {
+        let mut d = jf_webhook::Data::new(kind);
+        crate::events::add_user(&mut d, &user);
+        crate::events::add_session(&mut d, &user, &session);
+        crate::events::emit(state, d).await;
+    }
 
     let s = state.settings().await;
     tracing::info!(user = %user.name, client = %session.client, device = %session.device_name, "login");

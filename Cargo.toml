@@ -24,6 +24,7 @@ jf-transcode = { path = "crates/jf-transcode" }
 jf-subtitles = { path = "crates/jf-subtitles" }
 jf-segments = { path = "crates/jf-segments" }
 jf-music = { path = "crates/jf-music" }
+jf-webhook = { path = "crates/jf-webhook" }
 
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }
