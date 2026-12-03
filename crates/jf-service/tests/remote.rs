@@ -37,6 +37,8 @@ struct Fake {
     image_calls: Arc<AtomicUsize>,
     /// Answer every API call with 401.
     refuse: Arc<std::sync::atomic::AtomicBool>,
+    /// Image downloads fail with 500.
+    images_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 type Q = Query<std::collections::HashMap<String, String>>;
@@ -150,6 +152,9 @@ async fn season(State(f): State<Fake>, UrlPath((id, n)): UrlPath<(u64, i32)>, q:
 
 async fn image(State(f): State<Fake>, UrlPath(name): UrlPath<String>) -> Response {
     f.image_calls.fetch_add(1, Ordering::SeqCst);
+    if f.images_down.load(Ordering::SeqCst) {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     if name == "missing.png" {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -427,4 +432,54 @@ async fn replace_all_overwrites_unlocked_fields() {
     let m = &items(&s.db, ItemKind::Movie).await[0];
     assert_eq!(m.overview.as_deref(), Some("A hacker learns the truth."));
     assert_eq!(m.tagline.as_deref(), Some("Welcome to the Real World."));
+}
+
+#[tokio::test]
+async fn items_wait_for_a_provider_to_be_configured() {
+    let s = setup().await;
+    write(&s.root, "The Matrix (1999)/The Matrix (1999).mkv", b"x");
+    let lib = s.library("movies").await;
+    let mut no_tmdb = providers(s.addr, &s.images);
+    no_tmdb.tmdb = None;
+    Refresher::new(s.db.clone(), Prober::new("/nonexistent/ffprobe", 1))
+        .with_providers(Some(no_tmdb))
+        .refresh_library(lib)
+        .await
+        .unwrap();
+    let m = &items(&s.db, ItemKind::Movie).await[0];
+    assert_eq!(s.db.remote_status(m.id).await.unwrap(), None);
+
+    // Once a key is set, the existing movie is looked up.
+    let report = s.refresher().refresh_library(lib).await.unwrap();
+    assert_eq!(report.remote.updated, 1);
+    assert_eq!(report.remote.updated_ids, vec![m.id]);
+}
+
+#[tokio::test]
+async fn failed_artwork_is_retried() {
+    let s = setup().await;
+    write(&s.root, "The Matrix (1999)/The Matrix (1999).mkv", b"x");
+    let lib = s.library("movies").await;
+    s.fake.images_down.store(true, Ordering::SeqCst);
+    let refresher = s.refresher();
+    refresher.refresh_library(lib).await.unwrap();
+    let m = &items(&s.db, ItemKind::Movie).await[0];
+    assert_eq!(m.overview.as_deref(), Some("A hacker learns the truth."));
+    assert!(s.db.item_images(m.id).await.unwrap().is_empty());
+    assert_eq!(
+        s.db.remote_status(m.id).await.unwrap().as_deref(),
+        Some("error")
+    );
+
+    // Due again (as if six hours passed): the artwork comes through.
+    s.db.set_remote_state(m.id, jf_db::RemoteStatus::Error, Some(chrono::Utc::now()))
+        .await
+        .unwrap();
+    s.fake.images_down.store(false, Ordering::SeqCst);
+    refresher.refresh_library(lib).await.unwrap();
+    assert_eq!(s.db.item_images(m.id).await.unwrap().len(), 3);
+    assert_eq!(
+        s.db.remote_status(m.id).await.unwrap().as_deref(),
+        Some("ok")
+    );
 }

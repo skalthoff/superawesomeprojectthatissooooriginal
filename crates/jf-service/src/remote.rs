@@ -49,8 +49,14 @@ pub struct RemoteCounts {
 enum Outcome {
     Updated,
     NotFound,
-    /// Nothing to do (no provider for this kind, or already complete).
+    /// Nothing worth looking up (tagged and has art, Various Artists).
     Skipped,
+    /// No provider for this kind is configured. Not recorded, so the item
+    /// is looked up once one is.
+    Unavailable,
+    /// Metadata stored, but some artwork failed to download; retried
+    /// like an error.
+    Partial,
 }
 
 pub(crate) struct Remote<'a> {
@@ -122,6 +128,14 @@ impl Remote<'_> {
             Ok(Outcome::Skipped) => {
                 self.db.set_remote_state(id, RemoteStatus::Ok, None).await?;
             }
+            Ok(Outcome::Unavailable) => {}
+            Ok(Outcome::Partial) => {
+                counts.updated += 1;
+                counts.updated_ids.push(id);
+                self.db
+                    .set_remote_state(id, RemoteStatus::Error, Some(Utc::now() + RETRY_ERROR))
+                    .await?;
+            }
             Ok(Outcome::NotFound) => {
                 counts.not_found += 1;
                 self.db
@@ -152,13 +166,13 @@ impl Remote<'_> {
             ItemKind::Series => self.series(t).await,
             ItemKind::MusicAlbum => self.album(t).await,
             ItemKind::MusicArtist => self.artist(t).await,
-            _ => Ok(Outcome::Skipped),
+            _ => Ok(Outcome::Unavailable),
         }
     }
 
     async fn movie(&self, t: &RemoteTarget) -> Result<Outcome, ProviderError> {
         let Some(tmdb) = &self.providers.tmdb else {
-            return Ok(Outcome::Skipped);
+            return Ok(Outcome::Unavailable);
         };
         let mut id = t
             .provider_ids
@@ -185,7 +199,7 @@ impl Remote<'_> {
 
     async fn series(&self, t: &RemoteTarget) -> Result<Outcome, ProviderError> {
         let Some(tmdb) = &self.providers.tmdb else {
-            return Ok(Outcome::Skipped);
+            return Ok(Outcome::Unavailable);
         };
         let Some(id) = self
             .series_tmdb_id(&t.provider_ids, Some((&t.name, t.production_year)))
@@ -236,7 +250,7 @@ impl Remote<'_> {
     ) -> Result<(), PassError> {
         let Some(tmdb) = &self.providers.tmdb else {
             for t in &children {
-                self.record(t.id, Ok(Outcome::Skipped), counts).await?;
+                self.record(t.id, Ok(Outcome::Unavailable), counts).await?;
             }
             return Ok(());
         };
@@ -317,7 +331,7 @@ impl Remote<'_> {
 
     async fn album(&self, t: &RemoteTarget) -> Result<Outcome, ProviderError> {
         let Some(mb) = &self.providers.musicbrainz else {
-            return Ok(Outcome::Skipped);
+            return Ok(Outcome::Unavailable);
         };
         let has_cover = t.own_image_types.iter().any(|i| i == "Primary");
         let release_id = t.provider_ids.get("MusicBrainzAlbum").cloned();
@@ -396,7 +410,7 @@ impl Remote<'_> {
         }
         if !found {
             if self.providers.musicbrainz.is_none() && self.providers.discogs.is_none() {
-                return Ok(Outcome::Skipped);
+                return Ok(Outcome::Unavailable);
             }
             return Ok(Outcome::NotFound);
         }
@@ -422,6 +436,7 @@ impl Remote<'_> {
             .await
             .map_err(db_err)?;
         let mut records = Vec::new();
+        let mut retry_images = false;
         for img in images {
             match self.providers.images.fetch(&img.url).await {
                 Ok(Some(stored)) => records.push(ImageRecord {
@@ -434,7 +449,11 @@ impl Remote<'_> {
                 }),
                 Ok(None) => {}
                 Err(e) => {
-                    tracing::warn!(item = %t.id, url = %img.url, error = %e, "image download failed")
+                    // A file that isn't an image won't become one; a network
+                    // failure is worth another try (stored images are kept,
+                    // so a retry fetches only what's missing).
+                    retry_images |= !matches!(e, ProviderError::BadImage { .. });
+                    tracing::warn!(item = %t.id, url = %img.url, error = %e, "image download failed");
                 }
             }
         }
@@ -444,7 +463,11 @@ impl Remote<'_> {
                 .await
                 .map_err(db_err)?;
         }
-        Ok(Outcome::Updated)
+        Ok(if retry_images {
+            Outcome::Partial
+        } else {
+            Outcome::Updated
+        })
     }
 
     /// One image per type (several backdrops), skipping types the item
