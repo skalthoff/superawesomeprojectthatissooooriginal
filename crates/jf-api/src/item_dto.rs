@@ -290,6 +290,11 @@ pub async fn media_sources(state: &AppState, item: &Item) -> ApiResult<Vec<Value
         let name = many.then(|| version_name(v));
         out.push(media_source(v, name.as_deref(), &external));
     }
+    let ids: Vec<JfId> = versions.iter().map(|v| v.id).collect();
+    let with = state.db.items_with_segments(&ids).await?;
+    for (src, v) in out.iter_mut().zip(&versions) {
+        src["HasSegments"] = with.contains(&v.id).into();
+    }
     Ok(out)
 }
 
