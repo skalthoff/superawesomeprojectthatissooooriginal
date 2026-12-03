@@ -34,6 +34,7 @@ tower-http = { version = "0.6", features = ["fs", "trace", "cors", "compression-
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 md-5 = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 http-body-util = "0.1"

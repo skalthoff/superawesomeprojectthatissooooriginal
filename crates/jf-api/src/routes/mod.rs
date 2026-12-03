@@ -1,5 +1,11 @@
 mod branding;
+mod images;
+pub(crate) mod items;
+mod library;
 mod localization;
+mod playback;
+pub(crate) mod playstate;
+mod sessions;
 mod startup;
 mod system;
 mod users;
@@ -18,12 +24,14 @@ pub fn router() -> Router<AppState> {
         .merge(localization::router())
         .merge(users::router())
         .merge(branding::router())
+        .merge(items::router())
+        .merge(library::router())
+        .merge(playstate::router())
+        .merge(sessions::router())
+        .merge(images::router())
+        .merge(playback::router())
         // Not implemented yet, but asked for by clients during setup and
         // login. Answer with "off" / "empty" rather than 404.
         .route("/quickconnect/enabled", get(|| async { axum::Json(false) }))
-        .route(
-            "/library/virtualfolders",
-            get(|_: crate::auth::SetupOrAdmin| async { axum::Json(Vec::<()>::new()) }),
-        )
         .fallback(|| async { StatusCode::NOT_FOUND })
 }

@@ -106,6 +106,19 @@ impl Db {
         Ok(row.map(Session::from))
     }
 
+    /// Sessions used since `since`, most recent first.
+    pub async fn sessions_since(&self, since: DateTime<Utc>) -> Result<Vec<Session>> {
+        let rows: Vec<SessionRow> = sqlx::query_as(
+            "SELECT token, user_id, device_id, device_name, client, app_version, created_at,
+                    last_used_at
+             FROM sessions WHERE last_used_at >= ? ORDER BY last_used_at DESC",
+        )
+        .bind(since.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(Session::from).collect())
+    }
+
     pub async fn delete_session(&self, token: &str) -> Result<()> {
         sqlx::query("DELETE FROM sessions WHERE token = ?")
             .bind(token)

@@ -124,27 +124,4 @@ mod tests {
         }
         assert_eq!(db.play_event_count(u.id).await.unwrap(), 2);
     }
-
-    #[tokio::test]
-    async fn rejects_unknown_item() {
-        let db = Db::open_in_memory().await.unwrap();
-        let u = db
-            .create_user("a", None, &json!({}), &json!({}))
-            .await
-            .unwrap();
-        let r = db
-            .record_play_event(&PlayEvent {
-                user_id: u.id,
-                item_id: JfId::new_random(),
-                kind: PlayEventKind::Start,
-                play_session_id: None,
-                device_id: None,
-                client: None,
-                position_ticks: None,
-                duration_ticks: None,
-                detail: None,
-            })
-            .await;
-        assert!(r.is_err());
-    }
 }

@@ -10,7 +10,10 @@
 mod auth;
 mod dto;
 mod error;
+mod item_dto;
+mod live;
 mod network;
+mod query;
 mod routes;
 mod state;
 
