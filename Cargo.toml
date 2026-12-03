@@ -22,7 +22,7 @@ jf-recommend = { path = "crates/jf-recommend" }
 
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }
-axum = { version = "0.8", features = ["macros"] }
+axum = { version = "0.8", features = ["macros", "ws"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }

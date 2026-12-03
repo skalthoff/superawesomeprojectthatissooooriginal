@@ -21,6 +21,8 @@ pub struct AppState {
     pub sessions: crate::live::LiveSessions,
     /// The recommendation model, rebuilt as plays come in.
     pub recommender: Recommender,
+    /// Open `/socket` connections.
+    pub hub: crate::hub::Hub,
 }
 
 impl AppState {
@@ -29,9 +31,13 @@ impl AppState {
         let default_name = hostname();
         let settings = db.server_settings(&default_name).await?;
         let prober = Prober::new(&config.ffprobe, config.probe_concurrency);
+        let refresher = Refresher::new(db.clone(), prober);
+        let hub = crate::hub::Hub::default();
+        hub.follow_refreshes(&refresher);
         Ok(Self {
-            refresher: Refresher::new(db.clone(), prober),
+            refresher,
             recommender: Recommender::new(db.clone()),
+            hub,
             sessions: crate::live::LiveSessions::default(),
             db,
             config: Arc::new(config),
