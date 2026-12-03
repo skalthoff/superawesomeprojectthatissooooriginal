@@ -10,7 +10,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use jf_core::id::JfId;
 use jf_core::item::ItemKind;
-use jf_db::MetadataUpdate;
+use jf_db::{EditField, EditValue, ItemEdit};
 use serde_json::{Map, Value, json};
 
 use crate::auth::{Admin, new_token};
@@ -423,6 +423,9 @@ fn strings(v: &Value) -> Option<Value> {
     ))
 }
 
+/// Turns an editor value into a column value.
+type Convert<'a> = dyn Fn(&Value) -> EditValue + 'a;
+
 /// `POST /Items/{id}` from the metadata editor: a full `BaseItemDto`.
 async fn edit_item(
     State(s): State<AppState>,
@@ -432,11 +435,19 @@ async fn edit_item(
 ) -> ApiResult<StatusCode> {
     let v = viewer(&auth, None)?;
     let item = visible_item(&s, &v, id).await?;
-    let text = |k: &str| b.get(k).and_then(Value::as_str).map(str::to_owned);
     let mut metadata = Map::new();
+    // A list the editor sent replaces the stored one; null clears it.
     for key in ["Genres", "Tags", "Studios"] {
-        if let Some(list) = b.get(key).and_then(strings) {
-            metadata.insert(key.into(), list);
+        match b.get(key) {
+            Some(Value::Null) => {
+                metadata.insert(key.into(), Value::Null);
+            }
+            Some(v) => {
+                if let Some(list) = strings(v) {
+                    metadata.insert(key.into(), list);
+                }
+            }
+            None => {}
         }
     }
     // Studios arrive as name/id pairs.
@@ -449,65 +460,70 @@ async fn edit_item(
             .collect();
         metadata.insert("Studios".into(), Value::Array(names));
     }
-    if let Some(people) = b.get("People").and_then(Value::as_array) {
-        let people: Vec<Value> = people
-            .iter()
-            .filter_map(|p| {
-                let name = p.get("Name")?.as_str()?.trim();
-                (!name.is_empty()).then(|| {
-                    let mut o = json!({ "Name": name, "Type": p.get("Type").cloned().unwrap_or("Actor".into()) });
-                    if let Some(r) = p.get("Role").and_then(Value::as_str) {
-                        o["Role"] = r.into();
-                    }
-                    o
+    match b.get("People") {
+        Some(Value::Null) => {
+            metadata.insert("People".into(), Value::Null);
+        }
+        Some(Value::Array(people)) => {
+            let people: Vec<Value> = people
+                .iter()
+                .filter_map(|p| {
+                    let name = p.get("Name")?.as_str()?.trim();
+                    (!name.is_empty()).then(|| {
+                        let mut o = json!({ "Name": name, "Type": p.get("Type").cloned().unwrap_or("Actor".into()) });
+                        if let Some(r) = p.get("Role").and_then(Value::as_str) {
+                            o["Role"] = r.into();
+                        }
+                        o
+                    })
                 })
-            })
-            .collect();
-        metadata.insert("People".into(), Value::Array(people));
+                .collect();
+            metadata.insert("People".into(), Value::Array(people));
+        }
+        _ => {}
     }
-    let provider_ids = b
-        .get("ProviderIds")
-        .and_then(Value::as_object)
-        .map(|o| {
+    // The ids sent are the whole set: one left out or blank is removed.
+    let provider_ids = match b.get("ProviderIds") {
+        Some(Value::Object(o)) => Some(
             o.iter()
                 .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.trim().to_owned())))
                 .filter(|(_, v)| !v.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    let u = MetadataUpdate {
-        name: text("Name").filter(|n| !n.trim().is_empty()),
-        original_title: text("OriginalTitle"),
-        forced_sort_name: text("ForcedSortName"),
-        overview: text("Overview"),
-        tagline: b
-            .get("Taglines")
-            .and_then(|t| t.get(0))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        official_rating: text("OfficialRating"),
-        community_rating: b.get("CommunityRating").and_then(Value::as_f64),
-        critic_rating: b.get("CriticRating").and_then(Value::as_f64),
-        production_year: b
-            .get("ProductionYear")
-            .and_then(Value::as_i64)
-            .and_then(|y| i32::try_from(y).ok()),
-        premiere_date: b.get("PremiereDate").and_then(date),
-        end_date: b.get("EndDate").and_then(date),
-        index_number: b
-            .get("IndexNumber")
-            .and_then(Value::as_i64)
-            .and_then(|y| i32::try_from(y).ok()),
-        parent_index_number: b
-            .get("ParentIndexNumber")
-            .and_then(Value::as_i64)
-            .and_then(|y| i32::try_from(y).ok()),
-        metadata,
-        provider_ids,
-        ..MetadataUpdate::default()
+                .collect(),
+        ),
+        Some(Value::Null) => Some(std::collections::BTreeMap::new()),
+        _ => None,
     };
-    // The editor's choices win over existing locks, then become the locks.
-    let locks: Vec<String> = if b.get("LockData").and_then(Value::as_bool) == Some(true) {
+    // Each field the editor sent is set, and a null or blank one cleared.
+    let mut fields = Vec::new();
+    let text = |v: &Value| match v.as_str().map(str::trim) {
+        Some(t) if !t.is_empty() => EditValue::Text(t.to_owned()),
+        _ => EditValue::Null,
+    };
+    let int = |v: &Value| v.as_i64().map_or(EditValue::Null, EditValue::Int);
+    let real = |v: &Value| v.as_f64().map_or(EditValue::Null, EditValue::Real);
+    let day = |v: &Value| date(v).map_or(EditValue::Null, |d| EditValue::Text(d.to_string()));
+    let tagline = |v: &Value| v.get(0).map_or(EditValue::Null, text);
+    let conversions: [(&str, EditField, &Convert); 12] = [
+        ("OriginalTitle", EditField::OriginalTitle, &text),
+        ("ForcedSortName", EditField::ForcedSortName, &text),
+        ("Overview", EditField::Overview, &text),
+        ("Taglines", EditField::Tagline, &tagline),
+        ("OfficialRating", EditField::OfficialRating, &text),
+        ("CommunityRating", EditField::CommunityRating, &real),
+        ("CriticRating", EditField::CriticRating, &real),
+        ("ProductionYear", EditField::ProductionYear, &int),
+        ("PremiereDate", EditField::PremiereDate, &day),
+        ("EndDate", EditField::EndDate, &day),
+        ("IndexNumber", EditField::IndexNumber, &int),
+        ("ParentIndexNumber", EditField::ParentIndexNumber, &int),
+    ];
+    for (key, field, convert) in conversions {
+        if let Some(v) = b.get(key) {
+            fields.push((field, convert(v)));
+        }
+    }
+    // The editor's choices become the locks.
+    let locked_fields: Vec<String> = if b.get("LockData").and_then(Value::as_bool) == Some(true) {
         vec!["All".into()]
     } else {
         b.get("LockedFields")
@@ -519,9 +535,14 @@ async fn edit_item(
             })
             .unwrap_or_default()
     };
-    s.db.set_locked_fields(item.id, &[]).await?;
-    s.db.apply_local_metadata(item.id, &u, None).await?;
-    s.db.set_locked_fields(item.id, &locks).await?;
+    let edit = ItemEdit {
+        name: b.get("Name").and_then(Value::as_str).map(str::to_owned),
+        fields,
+        metadata,
+        provider_ids,
+        locked_fields,
+    };
+    s.db.edit_item(item.id, &edit).await?;
     if let Some(lib) = item.library_id {
         s.hub.library_changed(lib, &[], &[item.id], &[]).await;
     }

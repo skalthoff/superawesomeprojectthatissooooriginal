@@ -971,7 +971,41 @@ async fn admin_manages_users() {
         )
     };
     assert_eq!(login("pw1").await.0, StatusCode::UNAUTHORIZED);
-    assert_eq!(login("pw2").await.0, StatusCode::OK);
+    let (st, signed_in) = login("pw2").await;
+    assert_eq!(st, StatusCode::OK);
+
+    // A reset signs the user out everywhere.
+    let device = Harness {
+        token: signed_in["AccessToken"].as_str().unwrap().to_owned(),
+        user: kid.to_string(),
+        state: h.state.clone(),
+        svc: h.svc.clone(),
+        _cache: tempfile::tempdir().unwrap(),
+    };
+    assert_eq!(
+        device.call("GET", "/Users/Me", None).await.0,
+        StatusCode::OK
+    );
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users/{kid}/Password"),
+            Some(json!({"ResetPassword": true})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(
+        device.call("GET", "/Users/Me", None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users/{kid}/Password"),
+            Some(json!({"NewPw": "pw2"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
 
     // The only admin can't remove their own admin rights or be deleted.
     let (st, _) = h
@@ -1102,6 +1136,27 @@ async fn dashboard_keys_devices_settings_tasks_and_editing() {
     assert_eq!(item["People"][0]["Role"], "Ripley");
     assert_eq!(item["ProviderIds"]["Tmdb"], "348");
     assert_eq!(item["LockData"], true);
+
+    // Clearing a field or a provider id sticks.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Items/{id}"),
+            Some(json!({
+                "Id": id, "Name": "Alien (Director's Cut)", "ProductionYear": null,
+                "ProviderIds": {"Tmdb": ""}, "LockData": false,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let item = h.get(&format!("/Users/{}/Items/{id}", h.user)).await;
+    assert!(
+        item.get("ProductionYear").is_none_or(Value::is_null),
+        "{item}"
+    );
+    assert!(item["ProviderIds"].get("Tmdb").is_none(), "{item}");
+    assert_eq!(item["Overview"], "In space...");
+    assert_eq!(item["LockData"], false);
 
     // Media can't be deleted; collections can.
     let (st, _) = h.call("DELETE", &format!("/Items/{id}"), None).await;

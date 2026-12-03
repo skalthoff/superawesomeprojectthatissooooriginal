@@ -154,6 +154,8 @@ async fn set_policy(
     if flag("IsDisabled") == Some(true) {
         sign_out(&s, &auth, id).await?;
     }
+    // Open sockets carry the old permissions; their devices reconnect.
+    s.hub.close_user(id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -216,6 +218,7 @@ async fn change_password(
             return Err(ApiError::Forbidden);
         }
         s.db.set_password_hash(id, None).await?;
+        sign_out(s, auth, id).await?;
         return Ok(StatusCode::NO_CONTENT);
     }
     // Changing your own password needs the current one, even as an admin.
