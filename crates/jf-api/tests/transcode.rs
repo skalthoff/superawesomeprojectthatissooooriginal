@@ -204,6 +204,44 @@ async fn mkv_on_ios_gets_hls_with_levels_and_seekable_segments() {
         url.contains("TranscodeReasons=ContainerNotSupported"),
         "{url}"
     );
+    // The quality menu: Jellyfin Web asks where it is, then for
+    // PlaybackInfo again with the chosen bitrate in the body.
+    let (st, b, _) = h.raw("GET", "/System/Endpoint", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let ep: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(ep["IsInNetwork"], true);
+    let (st, b, _) = h
+        .raw(
+            "POST",
+            &format!("/Items/{id}/PlaybackInfo"),
+            Some(json!({
+                "DeviceProfile": ios_profile(),
+                "MaxStreamingBitrate": 1_500_000,
+                "StartTimeTicks": 50_000_000
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let low: Value = serde_json::from_slice(&b).unwrap();
+    let low = &low["MediaSources"][0];
+    let low_url = low["TranscodingUrl"].as_str().unwrap();
+    assert!(low_url.contains("MaxStreamingBitrate=1500000"), "{low_url}");
+    assert!(low_url.contains("StartTimeTicks=50000000"), "{low_url}");
+    let low_master = h.text(low_url).await;
+    let top: i64 = low_master
+        .lines()
+        .filter_map(|l| l.split("BANDWIDTH=").nth(1))
+        .filter_map(|b| b.split(',').next()?.parse().ok())
+        .max()
+        .unwrap();
+    assert!(top <= 1_500_000 * 12 / 10, "{low_master}");
+    // The speed test behind "Auto".
+    let (st, b, _) = h
+        .raw("GET", "/Playback/BitrateTest?Size=500000", None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(b.len(), 500_000);
+
     // Without a profile, nothing changes for clients that decide themselves.
     let (_, b, _) = h
         .raw("POST", &format!("/Items/{id}/PlaybackInfo"), None)
