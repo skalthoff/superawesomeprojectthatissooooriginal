@@ -247,7 +247,13 @@ fn parse_results(v: &Value) -> Vec<RemoteSubtitle> {
                 trusted,
                 RemoteSubtitle {
                     three_letter_language: three_letter(lang),
-                    id: format!("{ID_PREFIX}{format}-{lang}-{file_id}"),
+                    id: make_id(
+                        &format,
+                        lang,
+                        file_id,
+                        b("foreign_parts_only"),
+                        b("hearing_impaired"),
+                    ),
                     provider_name: PROVIDER.into(),
                     name,
                     format,
@@ -284,17 +290,61 @@ fn parse_results(v: &Value) -> Vec<RemoteSubtitle> {
     out.into_iter().map(|(_, r)| r).collect()
 }
 
-/// `(format, language, file_id)` from a result id.
-fn parse_id(id: &str) -> Result<(String, String, i64), OsError> {
+/// A result id: `opensubtitles_{format}[_f][_h]-{lang}-{file_id}`, the
+/// flags marking forced and hearing-impaired results so a download keeps
+/// them.
+fn make_id(format: &str, lang: &str, file_id: i64, forced: bool, sdh: bool) -> String {
+    let f = if forced { "_f" } else { "" };
+    let h = if sdh { "_h" } else { "" };
+    format!("{ID_PREFIX}{format}{f}{h}-{lang}-{file_id}")
+}
+
+/// A result id taken apart.
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedId {
+    format: String,
+    lang: String,
+    file_id: i64,
+    forced: bool,
+    hearing_impaired: bool,
+}
+
+fn parse_id(id: &str) -> Result<ParsedId, OsError> {
     let bad = || OsError::BadId(id.to_owned());
     let rest = id.strip_prefix(ID_PREFIX).ok_or_else(bad)?;
-    let (format, rest) = rest.split_once('-').ok_or_else(bad)?;
+    let (head, rest) = rest.split_once('-').ok_or_else(bad)?;
     let (lang, file) = rest.rsplit_once('-').ok_or_else(bad)?;
     let file_id = file.parse().map_err(|_| bad())?;
+    let mut parts = head.split('_');
+    let format = parts.next().unwrap_or_default();
     if !format.chars().all(|c| c.is_ascii_alphanumeric()) || format.is_empty() {
         return Err(bad());
     }
-    Ok((format.to_owned(), lang.to_owned(), file_id))
+    let (mut forced, mut hearing_impaired) = (false, false);
+    for flag in parts {
+        match flag {
+            "f" => forced = true,
+            "h" => hearing_impaired = true,
+            _ => return Err(bad()),
+        }
+    }
+    Ok(ParsedId {
+        format: format.to_owned(),
+        lang: lang.to_owned(),
+        file_id,
+        forced,
+        hearing_impaired,
+    })
+}
+
+/// The language token to save a download under: one the external
+/// subtitle scanner recognises. Brazilian Portuguese is `pob` in
+/// OpenSubtitles' and clients' lists but `pt-br` in the culture table.
+fn file_language(os: &str) -> String {
+    match three_letter(os).as_str() {
+        "pob" => "pt-br".into(),
+        other => other.to_owned(),
+    }
 }
 
 #[derive(Default)]
@@ -428,7 +478,13 @@ impl OpenSubtitles {
     /// If the id is malformed, the daily quota is used up, or the API
     /// fails.
     pub async fn download(&self, id: &str) -> Result<Downloaded, OsError> {
-        let (format, lang, file_id) = parse_id(id)?;
+        let ParsedId {
+            format,
+            lang,
+            file_id,
+            forced,
+            hearing_impaired,
+        } = parse_id(id)?;
         let creds = self.creds()?;
         let mut retried = false;
         let link = loop {
@@ -474,9 +530,9 @@ impl OpenSubtitles {
         Ok(Downloaded {
             bytes,
             format,
-            three_letter_language: three_letter(&lang),
-            forced: false,
-            hearing_impaired: false,
+            three_letter_language: file_language(&lang),
+            forced,
+            hearing_impaired,
         })
     }
 }
@@ -547,15 +603,27 @@ mod tests {
         let r = parse_results(&v);
         assert_eq!(r.len(), 3);
         // The hash match first, machine translations last.
-        assert_eq!(r[0].id, "opensubtitles_srt-en-222");
+        assert_eq!(r[0].id, "opensubtitles_srt_h-en-222");
         assert!(r[0].is_hash_match && r[0].hearing_impaired);
         assert_eq!(r[1].name, "a.srt");
         assert_eq!(r[2].three_letter_language, "pob");
         assert_eq!(r[2].name, "C");
         assert_eq!(
             parse_id("opensubtitles_srt-pt-br-333").unwrap(),
-            ("srt".into(), "pt-br".into(), 333)
+            ParsedId {
+                format: "srt".into(),
+                lang: "pt-br".into(),
+                file_id: 333,
+                forced: false,
+                hearing_impaired: false
+            }
         );
+        let flagged = parse_id("opensubtitles_ass_f_h-en-7").unwrap();
+        assert!(flagged.forced && flagged.hearing_impaired);
+        assert_eq!(flagged.format, "ass");
+        assert!(parse_id("opensubtitles_srt_x-en-1").is_err());
+        assert_eq!(file_language("pt-br"), "pt-br");
+        assert_eq!(file_language("en"), "eng");
         assert!(parse_id("opensubtitles_../x-en-1").is_err());
         assert!(parse_id("other_srt-en-1").is_err());
         let j = serde_json::to_value(&r[0]).unwrap();
