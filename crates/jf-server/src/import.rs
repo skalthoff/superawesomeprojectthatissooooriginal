@@ -1,0 +1,229 @@
+//! `jellyfin-rs import`: carry everything over from the old Jellyfin servers.
+//!
+//! The import writes a staging database next to the real one and moves it
+//! into place only when every step succeeded, so a failure halfway leaves
+//! the data folder as it was and the import can simply be run again.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
+use jf_core::config::Config;
+use jf_db::Db;
+use jf_import::{Options, Report, Source};
+use jf_media::Prober;
+use jf_service::Refresher;
+
+/// Arguments of `jellyfin-rs import`.
+#[derive(clap::Args, Debug)]
+pub struct ImportArgs {
+    /// The video server's config folder (holds `data/jellyfin.db`,
+    /// `root/default` and `metadata`). Its users keep their ids and its
+    /// server id is kept.
+    #[arg(long)]
+    video: Option<PathBuf>,
+
+    /// The music server's config folder. Users with the same name as on
+    /// the video server are merged into that account.
+    #[arg(long)]
+    music: Option<PathBuf>,
+
+    /// The config folder's path inside the old containers.
+    #[arg(long, default_value = "/config")]
+    old_config_path: String,
+
+    /// Media folder as the old containers saw it, and as it is mounted
+    /// here: `--map-path /media=/mnt/speedy`. Repeatable. Not needed when
+    /// the media is mounted at the same path.
+    #[arg(long = "map-path", value_name = "OLD=NEW", value_parser = parse_map)]
+    map_path: Vec<(String, String)>,
+
+    /// Time zone the old servers ran in (Playback Reporting stores local
+    /// times), e.g. `America/Los_Angeles`. Defaults to `$TZ`, then UTC.
+    #[arg(long, env = "TZ")]
+    timezone: Option<String>,
+
+    /// Import into a scratch database, print what would be imported and
+    /// throw it away. The data folder is left untouched (apart from copied
+    /// images).
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Skip scanning the libraries. Accounts and history are imported, but
+    /// metadata and images are only attached to items already present.
+    #[arg(long)]
+    no_scan: bool,
+}
+
+fn parse_map(s: &str) -> Result<(String, String), String> {
+    let (from, to) = s
+        .split_once('=')
+        .ok_or_else(|| format!("expected OLD=NEW, got {s:?}"))?;
+    if !from.starts_with('/') || !to.starts_with('/') {
+        return Err(format!("both sides must be absolute paths: {s:?}"));
+    }
+    Ok((from.to_owned(), to.to_owned()))
+}
+
+/// The database file plus its WAL and shared-memory files.
+fn db_files(path: &Path) -> [PathBuf; 3] {
+    let with = |suffix: &str| {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        PathBuf::from(p)
+    };
+    [path.to_owned(), with("-wal"), with("-shm")]
+}
+
+fn remove_db(path: &Path) -> std::io::Result<()> {
+    for f in db_files(path) {
+        match std::fs::remove_file(&f) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
+    let mut sources = Vec::new();
+    for (label, dir) in [("video", &args.video), ("music", &args.music)] {
+        let Some(dir) = dir else { continue };
+        if !dir.join("data").join("jellyfin.db").is_file() {
+            bail!(
+                "{label}: {} has no data/jellyfin.db; pass the old container's /config folder",
+                dir.display()
+            );
+        }
+        sources.push(Source {
+            config_dir: dir.clone(),
+            config_prefix: args.old_config_path.clone(),
+            label: label.to_owned(),
+            path_map: args.map_path.clone(),
+        });
+    }
+    if sources.is_empty() {
+        bail!("nothing to import: pass --video and/or --music");
+    }
+    let timezone = match args.timezone.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(tz) => Some(
+            tz.parse::<chrono_tz::Tz>()
+                .map_err(|e| anyhow::anyhow!("--timezone {tz:?}: {e}"))?,
+        ),
+    };
+
+    // Refuse before doing any work if the real database already has users.
+    let target = config.database_path();
+    if target.is_file() {
+        let db = Db::open(&target)
+            .await
+            .with_context(|| format!("opening {}", target.display()))?;
+        let users = db.user_count().await?;
+        db.close().await;
+        if users > 0 {
+            bail!(
+                "{} already has {users} user(s); the import needs a fresh data folder",
+                target.display()
+            );
+        }
+    }
+
+    let staging = config.data_dir.join("import-staging.db");
+    remove_db(&staging).context("removing an old staging database")?;
+    let db = Db::open(&staging)
+        .await
+        .with_context(|| format!("creating {}", staging.display()))?;
+    let refresher = Refresher::new(
+        db.clone(),
+        Prober::new(&config.ffprobe, config.probe_concurrency),
+    );
+    let opts = Options {
+        scan: !args.no_scan,
+        image_dir: config.data_dir.join("metadata").join("imported"),
+        timezone,
+    };
+    tracing::info!(
+        sources = sources.len(),
+        staging = %staging.display(),
+        dry_run = args.dry_run,
+        "importing"
+    );
+    let result = jf_import::import(&db, &refresher, &sources, &opts).await;
+    let settings = db.server_settings("Jellyfin").await;
+    db.close().await;
+
+    let reports = match result {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = remove_db(&staging);
+            return Err(e).context("import failed; the data folder was left as it was");
+        }
+    };
+    for (label, report) in &reports {
+        print_report(label, report);
+    }
+    if let Ok(s) = settings {
+        println!("server: {:?} ({})", s.server_name, s.server_id);
+    }
+
+    if args.dry_run {
+        remove_db(&staging)?;
+        println!("dry run: nothing was written to {}", target.display());
+        return Ok(());
+    }
+    // Db::close checkpointed the WAL, so the main file is complete; drop
+    // the empty target (if the server was started once) and move in.
+    remove_db(&target).with_context(|| format!("replacing {}", target.display()))?;
+    for (from, to) in db_files(&staging).iter().zip(db_files(&target)) {
+        if from.exists() {
+            std::fs::rename(from, &to)
+                .with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
+        }
+    }
+    println!("imported into {}", target.display());
+    Ok(())
+}
+
+fn print_report(label: &str, r: &Report) {
+    println!("== {label} ==");
+    println!(
+        "users: {} new, {} merged into an existing account",
+        r.users, r.users_merged
+    );
+    println!(
+        "signed-in devices: {}, API keys: {}",
+        r.sessions, r.api_keys
+    );
+    println!("libraries: {}", r.libraries);
+    println!(
+        "collections: {} with {} entries",
+        r.collections, r.collection_items
+    );
+    println!(
+        "items: {} matched, {} not found on disk; images: {}",
+        r.items_matched, r.items_unmatched, r.images
+    );
+    println!(
+        "watch state: {} rows ({} for items not found yet, kept), {} recovered, {} unmatched and dropped",
+        r.user_data, r.user_data_unattached, r.user_data_recovered, r.user_data_dropped
+    );
+    println!(
+        "display preferences: {}, media segments: {}, Playback Reporting events: {}",
+        r.display_preferences, r.segments, r.play_events
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_maps_parse() {
+        assert_eq!(
+            parse_map("/media=/mnt/speedy").unwrap(),
+            ("/media".to_owned(), "/mnt/speedy".to_owned())
+        );
+        assert!(parse_map("media=/x").is_err());
+        assert!(parse_map("/x").is_err());
+    }
+}
