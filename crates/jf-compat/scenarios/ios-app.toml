@@ -1,0 +1,45 @@
+# Jellyfin Mobile for iOS: jellyfin-web in a WKWebView with Apple's native
+# player, which prefers MP4/HLS and cannot play MKV directly.
+client = "ios-app"
+title = "Log in and play on iPhone"
+source = "jellyfin-expo (Jellyfin Mobile for iOS) 1.6: NativeShell, iOS device profile; jellyfin-web 12.4 for the UI"
+identity = 'MediaBrowser Client="Jellyfin%20iOS", Device="iPhone", DeviceId="aW9zLWNvbXBhdA", Version="1.6.2"'
+
+[[step]]
+req = "GET /System/Info/Public"
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+
+[[step]]
+req = "POST /Sessions/Capabilities/Full"
+json = { PlayableMediaTypes = ["Audio", "Video"], SupportedCommands = ["Play", "PlayState", "PlayNext", "PlayMediaSource", "SetVolume", "DisplayMessage"], SupportsMediaControl = true }
+
+[[step]]
+req = "GET /UserViews?userId=${user_id}"
+
+[[step]]
+req = "GET /UserItems/Resume?userId=${user_id}&Limit=12&Recursive=true&Fields=PrimaryImageAspectRatio&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb&EnableTotalRecordCount=false&MediaTypes=Video"
+
+[[step]]
+name = "mp4 movie: playback info"
+req = "POST /Items/${movie2_id}/PlaybackInfo?UserId=${user_id}&StartTimeTicks=0&IsPlayback=true&AutoOpenLiveStream=true&MaxStreamingBitrate=60000000"
+save = { play_session = "PlaySessionId", source_id = "MediaSources.0.Id" }
+expect = { equals = { "MediaSources.0.SupportsDirectPlay" = true } }
+json = { DeviceProfile = { MaxStreamingBitrate = 60000000, DirectPlayProfiles = [{ Container = "mp4,m4v,mov", Type = "Video", VideoCodec = "h264,hevc", AudioCodec = "aac,mp3,ac3,eac3,flac,alac" }, { Container = "mp3,aac,m4a,flac,alac,wav", Type = "Audio" }], TranscodingProfiles = [{ Container = "mp4", Type = "Video", VideoCodec = "hevc,h264", AudioCodec = "aac,ac3,eac3", Context = "Streaming", Protocol = "hls", MinSegments = 2, BreakOnNonKeyFrames = true }, { Container = "aac", Type = "Audio", AudioCodec = "aac", Context = "Streaming", Protocol = "hls" }], SubtitleProfiles = [{ Format = "vtt", Method = "Hls" }, { Format = "vtt", Method = "External" }] } }
+
+[[step]]
+name = "mp4 movie: stream"
+req = "GET /Videos/${movie2_id}/stream.mp4?Static=true&mediaSourceId=${source_id}&deviceId=aW9zLWNvbXBhdA&ApiKey=${token}"
+headers = { Range = "bytes=0-1" }
+why = "AVPlayer starts with a two-byte range request"
+expect = { status = 206, content_type = "video/mp4" }
+
+[[step]]
+name = "mkv movie: playback info"
+req = "POST /Items/${movie_id}/PlaybackInfo?UserId=${user_id}&StartTimeTicks=0&IsPlayback=true&AutoOpenLiveStream=true&MaxStreamingBitrate=60000000"
+why = "MKV is not in the profile: the server must offer a transcode (TranscodingUrl) instead of direct play"
+expect = { equals = { "MediaSources.0.SupportsDirectPlay" = false }, present = ["MediaSources.0.TranscodingUrl"] }
+json = { DeviceProfile = { MaxStreamingBitrate = 60000000, DirectPlayProfiles = [{ Container = "mp4,m4v,mov", Type = "Video", VideoCodec = "h264,hevc", AudioCodec = "aac,mp3,ac3,eac3,flac,alac" }], TranscodingProfiles = [{ Container = "mp4", Type = "Video", VideoCodec = "hevc,h264", AudioCodec = "aac,ac3,eac3", Context = "Streaming", Protocol = "hls", MinSegments = 2, BreakOnNonKeyFrames = true }], SubtitleProfiles = [{ Format = "vtt", Method = "Hls" }] } }

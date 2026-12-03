@@ -57,7 +57,11 @@ async fn list(
         .iter()
         .map(|f| f.to_ascii_lowercase())
         .collect();
-    let favourite = filters.iter().any(|f| f == "isfavorite") || q.bool("IsFavorite") == Some(true);
+    let favourite = if filters.iter().any(|f| f == "isfavorite") {
+        Some(true)
+    } else {
+        q.bool("IsFavorite")
+    };
     let sort = q
         .list("SortBy")
         .iter()
@@ -82,7 +86,7 @@ async fn list(
             library_ids: scope(s, &v, q).await?,
         }),
         user_id: v.user,
-        is_favorite: favourite.then_some(true),
+        is_favorite: favourite,
         sort,
         start_index: q.int("StartIndex").unwrap_or(0),
         limit: q.int("Limit"),

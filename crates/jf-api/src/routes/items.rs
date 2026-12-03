@@ -388,9 +388,24 @@ async fn latest_items(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Val
     let hide_played = v.user.is_some();
     let mut include = kinds(q, "IncludeItemTypes");
     if include.is_empty() {
-        include = vec![ItemKind::Movie, ItemKind::Episode, ItemKind::Video];
+        let music = match parent {
+            Some(p) => state
+                .db
+                .libraries()
+                .await?
+                .iter()
+                .any(|l| l.id == p && l.collection_type.as_deref() == Some("music")),
+            None => false,
+        };
+        include = if music {
+            vec![ItemKind::Audio]
+        } else {
+            vec![ItemKind::Movie, ItemKind::Episode, ItemKind::Video]
+        };
     }
     let mut out: Vec<Item> = Vec::new();
+    // New tracks show as their albums.
+    let mut seen_albums: std::collections::HashMap<JfId, usize> = std::collections::HashMap::new();
     let mut seen_series: std::collections::HashMap<JfId, usize> = std::collections::HashMap::new();
     let mut episodes_per_series: std::collections::HashMap<JfId, Vec<Item>> =
         std::collections::HashMap::new();
@@ -427,6 +442,14 @@ async fn latest_items(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Val
                     }
                     episodes_per_series.entry(sid).or_default().push(item);
                 }
+                (true, ItemKind::Audio, _) if item.album_id.is_some() => {
+                    if let Some(aid) = item.album_id
+                        && let std::collections::hash_map::Entry::Vacant(e) = seen_albums.entry(aid)
+                    {
+                        e.insert(out.len());
+                        out.push(item);
+                    }
+                }
                 _ => out.push(item),
             }
         }
@@ -452,6 +475,20 @@ async fn latest_items(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Val
         for s in series {
             if let Some(&pos) = seen_series.get(&s.id) {
                 out[pos] = s;
+            }
+        }
+    }
+    if !seen_albums.is_empty() {
+        let (albums, _) = state
+            .db
+            .query_items(&ItemQuery {
+                ids: seen_albums.keys().copied().collect(),
+                ..ItemQuery::default()
+            })
+            .await?;
+        for a in albums {
+            if let Some(&pos) = seen_albums.get(&a.id) {
+                out[pos] = a;
             }
         }
     }

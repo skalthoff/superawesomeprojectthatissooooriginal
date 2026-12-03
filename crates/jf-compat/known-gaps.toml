@@ -1,0 +1,31 @@
+# Client requests that do not work on jellyfin-rs yet, by scenario.
+#
+# The compat test fails when a step NOT listed here stops working (a
+# regression), and prints a notice when a listed one starts working.
+# After implementing something, refresh this file with:
+#
+#   JF_COMPAT_BLESS=1 cargo test -p jf-compat --test clients
+
+[gaps]
+"jellify" = [
+  "create playlist",
+  "delete playlist",
+  "instant mix",
+  "lyrics",
+  "playlist tracks",
+  "remove from playlist",
+  "rename playlist",
+  "reorder playlist",
+  "similar artists",
+  "stream",
+  "user playlists",
+]
+"web-5-music" = [
+  "GET /Items/${album_id}/InstantMix",
+  "add to playlist",
+  "create playlist",
+  "delete playlist",
+  "lyrics",
+  "playlist items",
+  "stream a track",
+]

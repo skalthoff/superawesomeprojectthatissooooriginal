@@ -18,6 +18,7 @@ jf-media = { path = "crates/jf-media" }
 jf-service = { path = "crates/jf-service" }
 jf-import = { path = "crates/jf-import" }
 jf-naming = { path = "crates/jf-naming" }
+jf-transcode = { path = "crates/jf-transcode" }
 jf-subtitles = { path = "crates/jf-subtitles" }
 jf-segments = { path = "crates/jf-segments" }
 jf-music = { path = "crates/jf-music" }

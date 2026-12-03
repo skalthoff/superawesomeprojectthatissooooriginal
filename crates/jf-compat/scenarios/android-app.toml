@@ -1,0 +1,64 @@
+# Jellyfin for Android (phone): jellyfin-web in a WebView, with native
+# ExoPlayer playback and downloads through the Kotlin SDK.
+client = "android-app"
+title = "Log in, play natively, download for offline"
+source = "jellyfin-android 2.6: NativeShell web wrapper, ExternalPlayer / PlayerFragment (Kotlin SDK), DownloadUtils"
+identity = 'MediaBrowser Client="Jellyfin%20Android", Version="2.6.3", DeviceId="YW5kcm9pZC1waG9uZS1jb21wYXQ", Device="Pixel%208"'
+
+[[step]]
+req = "GET /System/Info/Public"
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+
+[[step]]
+req = "POST /Sessions/Capabilities/Full"
+json = { PlayableMediaTypes = ["Audio", "Video"], SupportedCommands = ["MoveUp", "MoveDown", "Select", "Back", "GoHome", "SetVolume", "Mute", "Unmute", "DisplayContent", "Play", "PlayState", "PlayNext", "PlayMediaSource", "SetAudioStreamIndex", "SetSubtitleStreamIndex", "DisplayMessage"], SupportsMediaControl = true }
+
+[[step]]
+req = "GET /UserViews?userId=${user_id}"
+
+[[step]]
+name = "native player: item"
+req = "GET /Items/${movie2_id}?userId=${user_id}"
+
+[[step]]
+name = "native player: playback info"
+req = "POST /Items/${movie2_id}/PlaybackInfo?userId=${user_id}&maxStreamingBitrate=20000000&startTimeTicks=0&enableDirectPlay=true&enableDirectStream=true&enableTranscoding=true&autoOpenLiveStream=true"
+save = { play_session = "PlaySessionId", source_id = "MediaSources.0.Id" }
+expect = { equals = { "MediaSources.0.SupportsDirectPlay" = true } }
+json = { DeviceProfile = { Name = "ExoPlayer", MaxStreamingBitrate = 20000000, DirectPlayProfiles = [{ Type = "Video", Container = "mp4,mkv,webm,ts,mov", VideoCodec = "h264,hevc,vp9,av1", AudioCodec = "aac,mp3,opus,flac,ac3,eac3" }, { Type = "Audio", Container = "mp3,flac,aac,m4a,ogg,opus" }], TranscodingProfiles = [{ Type = "Video", Context = "Streaming", Protocol = "hls", Container = "ts", VideoCodec = "h264", AudioCodec = "aac" }], SubtitleProfiles = [{ Format = "srt", Method = "Embed" }, { Format = "ass", Method = "Embed" }, { Format = "vtt", Method = "External" }] } }
+
+[[step]]
+name = "native player: stream"
+req = "GET /Videos/${movie2_id}/stream?static=true&mediaSourceId=${source_id}&playSessionId=${play_session}&deviceId=YW5kcm9pZC1waG9uZS1jb21wYXQ"
+headers = { Range = "bytes=0-" }
+expect = { content_type = "video/", min_bytes = 1000 }
+
+[[step]]
+name = "native player: report start"
+req = "POST /Sessions/Playing"
+json = { ItemId = "${movie2_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 0, CanSeek = true, IsPaused = false, PlayMethod = "DirectPlay" }
+
+[[step]]
+name = "native player: report stopped"
+req = "POST /Sessions/Playing/Stopped"
+json = { ItemId = "${movie2_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 1000000 }
+
+[[step]]
+name = "download original file"
+req = "GET /Items/${movie2_id}/Download?ApiKey=${token}"
+why = "offline downloads save the original file"
+expect = { min_bytes = 1000 }
+
+[[step]]
+name = "download resumes with a range"
+req = "GET /Items/${movie2_id}/Download?ApiKey=${token}"
+headers = { Range = "bytes=100-" }
+expect = { status = 206 }
+
+[[step]]
+name = "reset"
+req = "DELETE /UserPlayedItems/${movie2_id}?userId=${user_id}"

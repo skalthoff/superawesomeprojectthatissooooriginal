@@ -1,0 +1,733 @@
+//! Running encodes and handing out segments.
+//!
+//! A player asks for segment `n` of a level. If it is in the cache it is
+//! served at once. If an encode is about to produce it, the request waits
+//! for it. Otherwise (a seek, a level switch, a first play) a new encode
+//! starts *at segment `n`*: thanks to the fixed segment grid it lines up
+//! with everything already cached, so nothing restarts from zero and
+//! nothing already encoded is thrown away.
+//!
+//! Encodes stop when they get too far ahead of the player, when nobody
+//! has asked for them in a while, when they run into segments that are
+//! already cached, or when the same player seeks elsewhere. GPU encodes
+//! are capped; when the GPU is full new streams start on the CPU.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use jf_core::config::Transcoding;
+use tokio::process::Command;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+
+use crate::cache;
+use crate::command::{self, EncodeSpec, Tier, VideoOut, gpu_decodes};
+use crate::hw::Hardware;
+use crate::types::HdrHandling;
+
+/// How many segments ahead of the furthest request an encode may run
+/// before it is stopped (it restarts when the player catches up).
+const MAX_AHEAD: u32 = 30;
+/// A request waits for a running encode if the segment is at most this
+/// many segments past what it has produced; further away, a new encode
+/// starts at the requested segment.
+const JOIN_WINDOW: u32 = 4;
+/// Encodes nobody has asked anything of for this long are stopped.
+const IDLE: Duration = Duration::from_secs(45);
+/// Longest a request waits for its segment.
+const WAIT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, thiserror::Error)]
+pub enum TranscodeError {
+    #[error("segment {0} is past the end")]
+    OutOfRange(u32),
+    #[error("could not start ffmpeg: {0}")]
+    Spawn(std::io::Error),
+    #[error("ffmpeg failed: {0}")]
+    Failed(String),
+    #[error("timed out waiting for segment {0}")]
+    Timeout(u32),
+    #[error("cache: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// One encode's settings plus where its output goes. Two requests with
+/// the same key share segments.
+#[derive(Debug, Clone)]
+pub struct Stream {
+    pub spec: Arc<EncodeSpec>,
+    /// Cache key: the file (path, size, modification time) and every
+    /// setting that changes the output.
+    pub key: String,
+}
+
+impl Stream {
+    /// Build the key from the spec and the file's metadata.
+    pub fn new(spec: EncodeSpec) -> Self {
+        let (size, mtime) = std::fs::metadata(&spec.input)
+            .map(|m| {
+                let t = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                (m.len(), t)
+            })
+            .unwrap_or_default();
+        let key = cache::key(&[
+            "v1",
+            &spec.input.to_string_lossy(),
+            &size.to_string(),
+            &mtime.to_string(),
+        ]) + "/"
+            + &cache::key(&[&format!(
+                "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}",
+                spec.video_out,
+                spec.audio_out,
+                spec.audio_index,
+                spec.burn_in,
+                spec.container,
+                spec.layout.segment,
+                spec.video_in.index,
+            )]);
+        Self {
+            spec: Arc::new(spec),
+            key,
+        }
+    }
+}
+
+/// Who is asking: a play session (one player watching one thing).
+pub type Owner = str;
+
+struct Job {
+    id: u64,
+    owner: String,
+    dir: PathBuf,
+    tier: Tier,
+    start: u32,
+    started: SystemTime,
+    /// The next segment not yet on disk.
+    next: AtomicU32,
+    /// The furthest segment asked of this encode.
+    wanted: AtomicU32,
+    last_demand: Mutex<Instant>,
+    stop: AtomicBool,
+    stopped: Notify,
+    progress: Notify,
+    /// `Some` once ffmpeg has exited: `Ok` for a clean end or a stop.
+    exit: Mutex<Option<Result<(), String>>>,
+}
+
+impl Job {
+    fn demand(&self, n: u32) {
+        self.wanted.fetch_max(n, Ordering::Relaxed);
+        *self.last_demand.lock().unwrap() = Instant::now();
+    }
+
+    fn finished(&self) -> bool {
+        self.exit.lock().unwrap().is_some()
+    }
+
+    fn kill(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.stopped.notify_one();
+    }
+}
+
+/// A running encode, for the dashboard.
+#[derive(Debug, Clone)]
+pub struct JobInfo {
+    pub owner: String,
+    pub tier: &'static str,
+    pub start_segment: u32,
+    pub next_segment: u32,
+    pub input: PathBuf,
+}
+
+#[derive(Default)]
+struct State {
+    jobs: Vec<Arc<Job>>,
+    /// Per (stream key, owner): the encoder family in use, so a session
+    /// never mixes segments from different encoders.
+    families: HashMap<(String, String), &'static str>,
+    /// Files whose GPU decode failed: decode those on the CPU.
+    no_gpu_decode: HashSet<PathBuf>,
+    /// Files no GPU tier could handle at all.
+    no_gpu: HashSet<PathBuf>,
+}
+
+struct Inner {
+    ffmpeg: PathBuf,
+    root: PathBuf,
+    hw: Hardware,
+    cfg: Transcoding,
+    gpu: Arc<Semaphore>,
+    cpu: Arc<Semaphore>,
+    state: Mutex<State>,
+    ids: AtomicU64,
+}
+
+/// The transcoding service. Cheap to clone.
+#[derive(Clone)]
+pub struct Transcoder {
+    inner: Arc<Inner>,
+}
+
+impl Transcoder {
+    /// `cache_root` is the directory segments are kept in (on kenmore,
+    /// `/cache/transcode` on NVMe).
+    #[must_use]
+    pub fn new(ffmpeg: PathBuf, cache_root: PathBuf, hw: Hardware, cfg: Transcoding) -> Self {
+        let gpu = if hw.accel.is_some() {
+            cfg.max_gpu_jobs.max(1)
+        } else {
+            0
+        };
+        Self {
+            inner: Arc::new(Inner {
+                ffmpeg,
+                root: cache_root,
+                gpu: Arc::new(Semaphore::new(gpu)),
+                cpu: Arc::new(Semaphore::new(cfg.max_cpu_jobs.max(1))),
+                hw,
+                cfg,
+                state: Mutex::new(State::default()),
+                ids: AtomicU64::new(1),
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn hardware(&self) -> &Hardware {
+        &self.inner.hw
+    }
+
+    /// The best tier for this stream, ignoring load.
+    fn preferred_tier(&self, spec: &EncodeSpec, st: &State) -> Tier {
+        let Some(accel) = self.inner.hw.accel else {
+            return Tier::Cpu;
+        };
+        let VideoOut::Encode { codec, hdr, .. } = &spec.video_out else {
+            return Tier::Cpu;
+        };
+        let enc = self.inner.hw.encoders;
+        let can_encode = match codec {
+            crate::types::VideoCodec::H264 => true,
+            crate::types::VideoCodec::Hevc => enc.hevc,
+            crate::types::VideoCodec::Av1 => enc.av1,
+        } && (*hdr != HdrHandling::Keep || enc.ten_bit);
+        if !can_encode || st.no_gpu.contains(&spec.input) {
+            return Tier::Cpu;
+        }
+        let gpu_tonemap_missing =
+            *hdr == HdrHandling::Tonemap && self.inner.hw.toolbox.gpu_tonemap.is_none();
+        let text_burn = spec.burn_in.as_ref().is_some_and(command::BurnIn::is_text);
+        if !gpu_decodes(&spec.video_in)
+            || gpu_tonemap_missing
+            || text_burn
+            || st.no_gpu_decode.contains(&spec.input)
+        {
+            Tier::CpuDecode(accel)
+        } else {
+            Tier::Gpu(accel)
+        }
+    }
+
+    fn dir(&self, stream: &Stream, family: &str) -> PathBuf {
+        self.inner.root.join(&stream.key).join(family)
+    }
+
+    fn segment_path(&self, stream: &Stream, family: &str, n: u32) -> PathBuf {
+        self.dir(stream, family)
+            .join(format!("{n}.{}", stream.spec.container.extension()))
+    }
+
+    /// Pick (and remember) the encoder family for this session: one that
+    /// already has segment `n` cached, else the preferred one if the GPU
+    /// has room, else the CPU.
+    fn family_for(&self, stream: &Stream, owner: &Owner, n: u32) -> (&'static str, Tier) {
+        let mut st = self.inner.state.lock().unwrap();
+        let preferred = self.preferred_tier(&stream.spec, &st);
+        let k = (stream.key.clone(), owner.to_owned());
+        if let Some(f) = st.families.get(&k).copied() {
+            let tier = if f == preferred.encoder_family() {
+                preferred
+            } else {
+                Tier::Cpu
+            };
+            return (f, tier);
+        }
+        let is_copy = matches!(stream.spec.video_out, VideoOut::Copy);
+        let (family, tier) = if is_copy {
+            ("copy", Tier::Cpu)
+        } else if self
+            .segment_path(stream, preferred.encoder_family(), n)
+            .exists()
+        {
+            (preferred.encoder_family(), preferred)
+        } else if self.segment_path(stream, "cpu", n).exists() {
+            ("cpu", Tier::Cpu)
+        } else if preferred.uses_gpu() && self.inner.gpu.available_permits() == 0 {
+            // The GPU is full: start this stream on the CPU.
+            tracing::info!(input = %stream.spec.input.display(), "GPU busy, transcoding on the CPU");
+            ("cpu", Tier::Cpu)
+        } else {
+            (preferred.encoder_family(), preferred)
+        };
+        st.families.insert(k, family);
+        (family, tier)
+    }
+
+    /// The init segment of an fMP4 stream. `hint` is the segment the
+    /// player will ask for first.
+    ///
+    /// # Errors
+    /// If no encode can produce it.
+    pub async fn init_segment(
+        &self,
+        stream: &Stream,
+        owner: &Owner,
+        hint: u32,
+    ) -> Result<PathBuf, TranscodeError> {
+        let (family, _) = self.family_for(stream, owner, hint);
+        let dir = self.dir(stream, family);
+        let init = dir.join("init.mp4");
+        if init.exists() {
+            cache::touch(&init);
+            return Ok(init);
+        }
+        // Any finished encode's header will do: they are identical.
+        if self.adopt_init(&dir, &init)? {
+            return Ok(init);
+        }
+        self.segment(stream, owner, hint).await?;
+        // The encode may have fallen back to another encoder family.
+        let (family, _) = self.family_for(stream, owner, hint);
+        let dir = self.dir(stream, family);
+        let init = dir.join("init.mp4");
+        if init.exists() || self.adopt_init(&dir, &init)? {
+            cache::touch(&init);
+            return Ok(init);
+        }
+        Err(TranscodeError::Failed("no init segment written".into()))
+    }
+
+    fn adopt_init(&self, dir: &Path, init: &Path) -> Result<bool, TranscodeError> {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return Ok(false);
+        };
+        let ext = "mp4";
+        let has_segment = std::fs::read_dir(dir)?.flatten().any(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(|n| n.strip_suffix(&format!(".{ext}")))
+                .is_some_and(|s| s.parse::<u32>().is_ok())
+        });
+        if !has_segment {
+            return Ok(false);
+        }
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with("init-")
+                && name.ends_with(".mp4")
+                && e.metadata().is_ok_and(|m| m.len() > 0)
+            {
+                let tmp = dir.join(format!("init.mp4.{}", std::process::id()));
+                std::fs::copy(e.path(), &tmp)?;
+                std::fs::rename(&tmp, init)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Segment `n` of `stream`, encoding it if needed.
+    ///
+    /// # Errors
+    /// If `n` is past the end, ffmpeg fails on every tier, or it takes
+    /// too long.
+    pub async fn segment(
+        &self,
+        stream: &Stream,
+        owner: &Owner,
+        n: u32,
+    ) -> Result<PathBuf, TranscodeError> {
+        if n >= stream.spec.layout.count() {
+            return Err(TranscodeError::OutOfRange(n));
+        }
+        if matches!(stream.spec.video_out, VideoOut::Copy) {
+            // Copied video can only be cut at the source's own keyframes,
+            // which the fixed grid doesn't know about.
+            return Err(TranscodeError::Failed(
+                "video copy needs a keyframe-based segment layout".into(),
+            ));
+        }
+        let deadline = Instant::now() + WAIT;
+        let mut attempts = 0;
+        loop {
+            let (family, tier) = self.family_for(stream, owner, n);
+            let path = self.segment_path(stream, family, n);
+            let dir = self.dir(stream, family);
+            if path.exists() {
+                cache::touch(&path);
+                self.note_demand(&dir, owner, n);
+                return Ok(path);
+            }
+            let job = match self.joinable(&dir, n) {
+                Some(j) => j,
+                None => {
+                    attempts += 1;
+                    if attempts > 4 {
+                        return Err(TranscodeError::Failed(
+                            "gave up after repeated failures".into(),
+                        ));
+                    }
+                    self.start(stream, owner, family, tier, n).await?
+                }
+            };
+            job.demand(n);
+            match self.wait_for(&job, &path, deadline).await {
+                Ok(()) => {
+                    cache::touch(&path);
+                    return Ok(path);
+                }
+                Err(WaitEnd::Timeout) => return Err(TranscodeError::Timeout(n)),
+                Err(WaitEnd::Exited(Ok(()))) => {
+                    // Stopped or ended without our segment: try again.
+                }
+                Err(WaitEnd::Exited(Err(e))) => {
+                    self.fail_over(stream, owner, &job, &e);
+                }
+            }
+            if Instant::now() > deadline {
+                return Err(TranscodeError::Timeout(n));
+            }
+        }
+    }
+
+    /// Record that `owner` is watching around `n`, so encodes for it keep
+    /// running.
+    fn note_demand(&self, dir: &Path, owner: &Owner, n: u32) {
+        let st = self.inner.state.lock().unwrap();
+        for j in st.jobs.iter().filter(|j| j.dir == dir && j.owner == owner) {
+            j.demand(n);
+        }
+    }
+
+    /// A running encode in `dir` that will reach `n` soon.
+    fn joinable(&self, dir: &Path, n: u32) -> Option<Arc<Job>> {
+        let st = self.inner.state.lock().unwrap();
+        st.jobs
+            .iter()
+            .filter(|j| j.dir == dir && !j.finished() && !j.stop.load(Ordering::Relaxed))
+            .find(|j| j.start <= n && n < j.next.load(Ordering::Relaxed) + JOIN_WINDOW)
+            .cloned()
+    }
+
+    /// After a failed encode, move this file (and session) down a tier.
+    fn fail_over(&self, stream: &Stream, owner: &Owner, job: &Job, err: &str) {
+        let mut st = self.inner.state.lock().unwrap();
+        let input = stream.spec.input.clone();
+        match job.tier {
+            Tier::Gpu(_) => {
+                tracing::warn!(input = %input.display(), error = err, "GPU decode failed, decoding on the CPU");
+                st.no_gpu_decode.insert(input);
+            }
+            Tier::CpuDecode(_) => {
+                tracing::warn!(input = %input.display(), error = err, "GPU encode failed, using the CPU");
+                st.no_gpu.insert(input);
+                st.families
+                    .insert((stream.key.clone(), owner.to_owned()), "cpu");
+            }
+            Tier::Cpu => {
+                tracing::error!(input = %input.display(), error = err, "transcode failed");
+            }
+        }
+    }
+
+    async fn acquire(&self, tier: Tier) -> Option<OwnedSemaphorePermit> {
+        let sem = if tier.uses_gpu() {
+            &self.inner.gpu
+        } else {
+            &self.inner.cpu
+        };
+        sem.clone().acquire_owned().await.ok()
+    }
+
+    /// Start an encode at segment `n`, first stopping this session's other
+    /// encodes of the same stream (it seeked away from them).
+    async fn start(
+        &self,
+        stream: &Stream,
+        owner: &Owner,
+        family: &'static str,
+        tier: Tier,
+        n: u32,
+    ) -> Result<Arc<Job>, TranscodeError> {
+        let dir = self.dir(stream, family);
+        let mine: Vec<Arc<Job>> = {
+            let st = self.inner.state.lock().unwrap();
+            st.jobs
+                .iter()
+                .filter(|j| j.dir == dir && j.owner == owner)
+                .cloned()
+                .collect()
+        };
+        for j in &mine {
+            j.kill();
+        }
+        // Copies (remux) are cheap and don't take a slot.
+        let permit = if family == "copy" {
+            None
+        } else {
+            self.acquire(tier).await
+        };
+        // Someone else may have started what we need meanwhile.
+        if let Some(j) = self.joinable(&dir, n) {
+            return Ok(j);
+        }
+        tokio::fs::create_dir_all(&dir).await?;
+        let args = command::build(&stream.spec, tier, &self.inner.hw.toolbox, n, &dir);
+        tracing::info!(
+            input = %stream.spec.input.display(),
+            tier = tier.name(),
+            segment = n,
+            "starting transcode"
+        );
+        tracing::debug!(args = ?args, "ffmpeg");
+        let mut cmd = Command::new(&self.inner.ffmpeg);
+        cmd.args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let child = cmd.spawn().map_err(TranscodeError::Spawn)?;
+        let job = Arc::new(Job {
+            id: self.inner.ids.fetch_add(1, Ordering::Relaxed),
+            owner: owner.to_owned(),
+            dir: dir.clone(),
+            tier,
+            start: n,
+            started: SystemTime::now(),
+            next: AtomicU32::new(n),
+            wanted: AtomicU32::new(n),
+            last_demand: Mutex::new(Instant::now()),
+            stop: AtomicBool::new(false),
+            stopped: Notify::new(),
+            progress: Notify::new(),
+            exit: Mutex::new(None),
+        });
+        self.inner.state.lock().unwrap().jobs.push(job.clone());
+        let me = self.clone();
+        let ext = stream.spec.container.extension();
+        let count = stream.spec.layout.count();
+        tokio::spawn({
+            let job = job.clone();
+            async move {
+                me.supervise(job, child, permit, ext, count).await;
+            }
+        });
+        Ok(job)
+    }
+
+    /// Watch an encode: track progress, stop it when it's not needed, and
+    /// record how it ended.
+    async fn supervise(
+        &self,
+        job: Arc<Job>,
+        mut child: tokio::process::Child,
+        permit: Option<OwnedSemaphorePermit>,
+        ext: &'static str,
+        count: u32,
+    ) {
+        use tokio::io::AsyncReadExt;
+        let mut stderr = child.stderr.take();
+        let err_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(e) = stderr.as_mut() {
+                let _ = e.read_to_end(&mut buf).await;
+            }
+            buf
+        });
+        let mut status = None;
+        loop {
+            tokio::select! {
+                s = child.wait() => { status = s.ok(); }
+                () = job.stopped.notified() => {}
+                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            // Progress: everything up to `next` is on disk.
+            let mut next = job.next.load(Ordering::Relaxed);
+            let mut reached_cached = false;
+            while next < count {
+                let p = job.dir.join(format!("{next}.{ext}"));
+                match std::fs::metadata(&p) {
+                    Ok(m) => {
+                        // Written before this encode started: we have
+                        // caught up with an earlier encode's segments.
+                        if m.modified().is_ok_and(|t| t < job.started) && next > job.start {
+                            reached_cached = true;
+                        }
+                        next += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if next != job.next.swap(next, Ordering::Relaxed) {
+                job.progress.notify_waiters();
+            }
+            if status.is_some() {
+                break;
+            }
+            let wanted = job.wanted.load(Ordering::Relaxed);
+            let idle = job.last_demand.lock().unwrap().elapsed() > IDLE;
+            let ahead = next > wanted + MAX_AHEAD;
+            if job.stop.load(Ordering::Relaxed) || idle || ahead || reached_cached {
+                tracing::debug!(
+                    job = job.id,
+                    idle,
+                    ahead,
+                    reached_cached,
+                    "stopping transcode"
+                );
+                job.stop.store(true, Ordering::Relaxed);
+                let _ = child.start_kill();
+                status = child.wait().await.ok();
+                break;
+            }
+        }
+        drop(permit);
+        let stderr = err_task.await.unwrap_or_default();
+        let stopped = job.stop.load(Ordering::Relaxed);
+        let ok = stopped || status.is_some_and(|s| s.success());
+        let result = if ok {
+            Ok(())
+        } else {
+            let text = String::from_utf8_lossy(&stderr);
+            let tail: Vec<&str> = text.lines().rev().take(6).collect();
+            Err(tail.into_iter().rev().collect::<Vec<_>>().join("\n"))
+        };
+        if let Err(e) = &result {
+            tracing::warn!(job = job.id, tier = job.tier.name(), error = %e, "transcode failed");
+        }
+        // Clean up this encode's partial segment and its own playlist,
+        // leaving alone anything another running encode is writing.
+        {
+            let st = self.inner.state.lock().unwrap();
+            let next = job.next.load(Ordering::Relaxed);
+            for n in job.start..=next {
+                let others_writing = st.jobs.iter().any(|j| {
+                    j.id != job.id
+                        && j.dir == job.dir
+                        && !j.finished()
+                        && j.start <= n
+                        && n <= j.next.load(Ordering::Relaxed)
+                });
+                if !others_writing {
+                    let _ = std::fs::remove_file(job.dir.join(format!("{n}.{ext}.tmp")));
+                }
+            }
+            let others_same_start = st.jobs.iter().any(|j| {
+                j.id != job.id && j.dir == job.dir && j.start == job.start && !j.finished()
+            });
+            if !others_same_start {
+                let _ = std::fs::remove_file(job.dir.join(format!("job-{}.m3u8", job.start)));
+            }
+        }
+        *job.exit.lock().unwrap() = Some(result);
+        job.progress.notify_waiters();
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .jobs
+            .retain(|j| j.id != job.id);
+    }
+
+    async fn wait_for(&self, job: &Job, path: &Path, deadline: Instant) -> Result<(), WaitEnd> {
+        loop {
+            let notified = job.progress.notified();
+            if path.exists() {
+                return Ok(());
+            }
+            if let Some(r) = job.exit.lock().unwrap().clone() {
+                return if path.exists() {
+                    Ok(())
+                } else {
+                    Err(WaitEnd::Exited(r))
+                };
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(WaitEnd::Timeout);
+            }
+            let _ = tokio::time::timeout(left.min(Duration::from_millis(250)), notified).await;
+        }
+    }
+
+    /// Stop everything a play session is running.
+    pub fn stop_owner(&self, owner: &Owner) {
+        let mut st = self.inner.state.lock().unwrap();
+        for j in st.jobs.iter().filter(|j| j.owner == owner) {
+            j.kill();
+        }
+        st.families.retain(|(_, o), _| o != owner);
+    }
+
+    /// Running encodes.
+    #[must_use]
+    pub fn jobs(&self) -> Vec<JobInfo> {
+        let st = self.inner.state.lock().unwrap();
+        st.jobs
+            .iter()
+            .map(|j| JobInfo {
+                owner: j.owner.clone(),
+                tier: j.tier.name(),
+                start_segment: j.start,
+                next_segment: j.next.load(Ordering::Relaxed),
+                input: j.dir.clone(),
+            })
+            .collect()
+    }
+
+    /// Trim the cache to its budget. Run it now and then.
+    pub async fn evict(&self) -> u64 {
+        let busy: HashSet<PathBuf> = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .jobs
+            .iter()
+            .map(|j| j.dir.clone())
+            .collect();
+        let root = self.inner.root.clone();
+        let budget = self.inner.cfg.cache_max_gb.saturating_mul(1_000_000_000);
+        tokio::task::spawn_blocking(move || cache::evict(&root, budget, &busy))
+            .await
+            .unwrap_or(0)
+    }
+
+    /// Evict every ten minutes, forever.
+    pub fn spawn_eviction(&self) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let freed = me.evict().await;
+                if freed > 0 {
+                    tracing::info!(freed_mb = freed / 1_000_000, "trimmed transcode cache");
+                }
+                tokio::time::sleep(Duration::from_secs(600)).await;
+            }
+        });
+    }
+}
+
+enum WaitEnd {
+    Timeout,
+    Exited(Result<(), String>),
+}

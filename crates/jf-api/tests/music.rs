@@ -234,6 +234,16 @@ async fn music_browse() {
     );
     let first_id = first["Id"].as_str().unwrap().to_owned();
 
+    // Latest in the music library: new tracks as their album.
+    let latest = h
+        .get(&format!(
+            "/Items/Latest?ParentId={lib}&userId={}&Limit=16",
+            h.user
+        ))
+        .await;
+    assert_eq!(latest.as_array().unwrap().len(), 1, "{latest}");
+    assert_eq!(latest[0]["Id"], album_id);
+
     // Artist pages: albums by album artist, tracks they appear on.
     let by_artist = h
         .get(&format!(
