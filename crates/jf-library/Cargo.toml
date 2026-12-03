@@ -1,0 +1,18 @@
+[package]
+name = "jf-library"
+description = "Library scanning for jellyfin-rs: folders on disk into movies, series, seasons and episodes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jf-core.workspace = true
+jf-naming.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -128,6 +128,17 @@ pub fn resolve(entries: &[(&str, bool)]) -> Vec<FileStack> {
     stacks
         .into_iter()
         .filter(|(_, s)| s.parts.len() >= 2)
+        .map(|(name, mut s)| {
+            // Play order is part order. Upstream keeps path order, which
+            // puts `part10` before `part2`.
+            if s.is_numerical {
+                s.parts
+                    .sort_by_key(|(n, _)| n.parse::<u64>().unwrap_or(u64::MAX));
+            } else {
+                s.parts.sort_by_key(|(n, _)| n.to_ascii_lowercase());
+            }
+            (name, s)
+        })
         .map(|(name, s)| FileStack {
             name,
             is_directory: s.is_directory,
