@@ -120,7 +120,7 @@ impl Db {
         &self,
         id: JfId,
         u: &MetadataUpdate,
-        fingerprint: &str,
+        fingerprint: Option<&str>,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let row: Option<(Option<String>, Option<String>)> =
@@ -180,7 +180,7 @@ impl Db {
                 run_time_ticks = COALESCE(run_time_ticks, ?),
                 metadata = ?,
                 locked_fields = CASE WHEN ? THEN '[\"All\"]' ELSE locked_fields END,
-                local_fingerprint = ?,
+                local_fingerprint = COALESCE(?, local_fingerprint),
                 metadata_refreshed_at = ?,
                 updated_at = ?
              WHERE id = ?",

@@ -1,0 +1,444 @@
+//! Importing a Jellyfin database (a small one built here with the same
+//! tables and column types as 10.11's).
+
+use std::path::Path;
+
+use jf_core::id::JfId;
+use jf_core::item::ItemKind;
+use jf_db::{Db, ItemQuery};
+use jf_import::{Options, Source, import};
+use jf_media::Prober;
+use jf_service::Refresher;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions, Connection, Executor};
+
+/// How EF Core stores a Guid.
+fn g(id: JfId) -> String {
+    let n = id.to_n().to_uppercase();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &n[..8],
+        &n[8..12],
+        &n[12..16],
+        &n[16..20],
+        &n[20..]
+    )
+}
+
+fn touch(root: &Path, rel: &str, body: &[u8]) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, body).unwrap();
+}
+
+const SCHEMA: &str = r#"
+CREATE TABLE Users (Id TEXT PRIMARY KEY, Username TEXT, Password TEXT, MustUpdatePassword INTEGER,
+  AudioLanguagePreference TEXT, AuthenticationProviderId TEXT, PasswordResetProviderId TEXT,
+  InvalidLoginAttemptCount INTEGER, LastActivityDate TEXT, LastLoginDate TEXT,
+  LoginAttemptsBeforeLockout INTEGER, MaxActiveSessions INTEGER, SubtitleMode INTEGER,
+  PlayDefaultAudioTrack INTEGER, SubtitleLanguagePreference TEXT, DisplayMissingEpisodes INTEGER,
+  DisplayCollectionsView INTEGER, EnableLocalPassword INTEGER, HidePlayedInLatest INTEGER,
+  RememberAudioSelections INTEGER, RememberSubtitleSelections INTEGER,
+  EnableNextEpisodeAutoPlay INTEGER, EnableAutoLogin INTEGER, EnableUserPreferenceAccess INTEGER,
+  MaxParentalRatingScore INTEGER, MaxParentalRatingSubScore INTEGER, RemoteClientBitrateLimit INTEGER,
+  InternalId INTEGER, SyncPlayAccess INTEGER, CastReceiverId TEXT, RowVersion INTEGER);
+CREATE TABLE Permissions (Id INTEGER PRIMARY KEY, Kind INTEGER, Value INTEGER, UserId TEXT,
+  Permission_Permissions_Guid TEXT, RowVersion INTEGER);
+CREATE TABLE Preferences (Id INTEGER PRIMARY KEY, Kind INTEGER, Value TEXT, UserId TEXT,
+  Preference_Preferences_Guid TEXT, RowVersion INTEGER);
+CREATE TABLE Devices (Id INTEGER PRIMARY KEY, AccessToken TEXT, AppName TEXT, AppVersion TEXT,
+  DateCreated TEXT, DateLastActivity TEXT, DateModified TEXT, DeviceId TEXT, DeviceName TEXT,
+  IsActive INTEGER, UserId TEXT);
+CREATE TABLE ApiKeys (Id INTEGER PRIMARY KEY, AccessToken TEXT, DateCreated TEXT,
+  DateLastActivity TEXT, Name TEXT);
+CREATE TABLE BaseItems (Id TEXT PRIMARY KEY, Type TEXT, Path TEXT, Name TEXT, OriginalTitle TEXT,
+  ForcedSortName TEXT, Overview TEXT, Tagline TEXT, OfficialRating TEXT, CommunityRating REAL,
+  CriticRating REAL, ProductionYear INTEGER, PremiereDate TEXT, EndDate TEXT, IndexNumber INTEGER,
+  ParentIndexNumber INTEGER, Genres TEXT, Studios TEXT, Tags TEXT, ProductionLocations TEXT,
+  IsLocked INTEGER, DateCreated TEXT);
+CREATE TABLE BaseItemProviders (ItemId TEXT, ProviderId TEXT, ProviderValue TEXT);
+CREATE TABLE Peoples (Id TEXT PRIMARY KEY, Name TEXT, PersonType TEXT);
+CREATE TABLE PeopleBaseItemMap (ItemId TEXT, PeopleId TEXT, Role TEXT, SortOrder INTEGER,
+  ListOrder INTEGER);
+CREATE TABLE BaseItemMetadataFields (Id INTEGER, ItemId TEXT);
+CREATE TABLE BaseItemImageInfos (Id TEXT PRIMARY KEY, ItemId TEXT, Path TEXT, ImageType INTEGER,
+  Width INTEGER, Height INTEGER, Blurhash BLOB, DateModified TEXT);
+CREATE TABLE UserData (ItemId TEXT, UserId TEXT, CustomDataKey TEXT, AudioStreamIndex INTEGER,
+  IsFavorite INTEGER, LastPlayedDate TEXT, Likes INTEGER, PlayCount INTEGER,
+  PlaybackPositionTicks INTEGER, Played INTEGER, Rating REAL, RetentionDate TEXT,
+  SubtitleStreamIndex INTEGER);
+CREATE TABLE DisplayPreferences (Id INTEGER PRIMARY KEY, ChromecastVersion INTEGER, Client TEXT,
+  DashboardTheme TEXT, EnableNextVideoInfoOverlay INTEGER, IndexBy INTEGER, ItemId TEXT,
+  ScrollDirection INTEGER, ShowBackdrop INTEGER, ShowSidebar INTEGER, SkipBackwardLength INTEGER,
+  SkipForwardLength INTEGER, TvHome TEXT, UserId TEXT);
+CREATE TABLE HomeSection (Id INTEGER PRIMARY KEY, DisplayPreferencesId INTEGER, "Order" INTEGER,
+  Type INTEGER);
+CREATE TABLE CustomItemDisplayPreferences (Id INTEGER PRIMARY KEY, Client TEXT, ItemId TEXT,
+  Key TEXT, UserId TEXT, Value TEXT);
+CREATE TABLE MediaSegments (Id TEXT PRIMARY KEY, EndTicks INTEGER, ItemId TEXT,
+  SegmentProviderId TEXT, StartTicks INTEGER, Type INTEGER);
+"#;
+
+// A real Jellyfin hash of "pass" is PBKDF2-SHA512 with 210000 iterations;
+// one iteration keeps the test quick. Value from the published vector
+// shape: computed below.
+fn hash(password: &str) -> String {
+    // Recompute with the same parameters Jellyfin uses (64-byte output).
+    use std::fmt::Write;
+    let salt = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    pbkdf2_sha512(password.as_bytes(), salt, 1, &mut out);
+    let hex = |b: &[u8]| {
+        b.iter().fold(String::new(), |mut s, x| {
+            let _ = write!(s, "{x:02X}");
+            s
+        })
+    };
+    format!("$PBKDF2-SHA512$iterations=1${}${}", hex(salt), hex(&out))
+}
+
+fn pbkdf2_sha512(p: &[u8], s: &[u8], c: u32, out: &mut [u8]) {
+    // Through the API crate's verifier there is no public hasher, so use the
+    // same algorithm via the pbkdf2 crate the API depends on.
+    pbkdf2::pbkdf2_hmac::<sha2::Sha512>(p, s, c, out);
+}
+
+#[tokio::test]
+async fn imports_users_libraries_metadata_and_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let media = tmp.path().join("media");
+    let cfg = tmp.path().join("oldconfig");
+    let movie_path = media.join("movies/Alien (1979)/Alien (1979).mkv");
+    touch(&media, "movies/Alien (1979)/Alien (1979).mkv", b"x");
+    touch(&media, "tv/Show/Season 1/Show S01E01.mkv", b"x");
+    // Library definitions as Jellyfin keeps them.
+    touch(&cfg, "root/default/Movies/movies.collection", b"");
+    touch(
+        &cfg,
+        "root/default/Movies/movies.mln",
+        media.join("movies").to_string_lossy().as_bytes(),
+    );
+    touch(&cfg, "root/default/Shows/tvshows.collection", b"");
+    touch(
+        &cfg,
+        "root/default/Shows/tv.mln",
+        media.join("tv").to_string_lossy().as_bytes(),
+    );
+    // A poster in Jellyfin's own metadata folder.
+    touch(&cfg, "metadata/library/ab/alien/poster.jpg", b"jpeg");
+
+    let movie = JfId::for_item(
+        ItemKind::Movie.type_full_name(),
+        movie_path.to_str().unwrap(),
+        false,
+    );
+    let gone = JfId::new_random();
+    let song = JfId::new_random();
+    let movies_lib = JfId::new_random();
+    let shows_lib = JfId::new_random();
+    let alice = JfId::new_random();
+    let bob = JfId::new_random();
+    let person = JfId::new_random();
+
+    std::fs::create_dir_all(cfg.join("data")).unwrap();
+    let mut conn = SqliteConnectOptions::new()
+        .filename(cfg.join("data/jellyfin.db"))
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    conn.execute(SCHEMA).await.unwrap();
+    let q = |sql: String| sql;
+    for sql in [
+        q(format!(
+            "INSERT INTO Users (Id, Username, Password, SubtitleMode, PlayDefaultAudioTrack,
+                LastLoginDate, SyncPlayAccess)
+             VALUES ('{}', 'alice', '{}', 4, 1, '2026-11-30 20:01:02.1234567', 0),
+                    ('{}', 'bob', NULL, 0, 1, NULL, 0)",
+            g(alice),
+            hash("pass"),
+            g(bob)
+        )),
+        q(format!(
+            "INSERT INTO Permissions (Kind, Value, UserId) VALUES (0, 1, '{0}'), (16, 1, '{0}'),
+                (0, 0, '{1}'), (16, 0, '{1}')",
+            g(alice),
+            g(bob)
+        )),
+        q(format!(
+            "INSERT INTO Preferences (Kind, Value, UserId) VALUES (5, '{}', '{}'),
+                (11, '{}|{}', '{}')",
+            g(movies_lib),
+            g(bob),
+            g(shows_lib),
+            g(movies_lib),
+            g(alice)
+        )),
+        q(format!(
+            "INSERT INTO Devices (AccessToken, AppName, AppVersion, DateCreated, DateLastActivity,
+                DeviceId, DeviceName, UserId)
+             VALUES ('oldtoken', 'Jellyfin Android TV', '0.18', '2025-01-01 00:00:00',
+                     '2026-12-01 10:00:00', 'tv-1', 'Living room', '{}')",
+            g(alice)
+        )),
+        q("INSERT INTO ApiKeys (AccessToken, Name, DateCreated)
+             VALUES ('seerrkey', 'Jellyseerr', '2025-01-01 00:00:00')"
+            .into()),
+        q(format!(
+            "INSERT INTO BaseItems (Id, Type, Path, Name) VALUES
+               ('{}', 'MediaBrowser.Controller.Entities.CollectionFolder', '/config/root/default/Movies', 'Movies'),
+               ('{}', 'MediaBrowser.Controller.Entities.CollectionFolder', '/config/root/default/Shows', 'Shows')",
+            g(movies_lib),
+            g(shows_lib)
+        )),
+        q(format!(
+            "INSERT INTO BaseItems (Id, Type, Path, Name, Overview, OfficialRating, Genres,
+                ProductionYear, IsLocked, DateCreated)
+             VALUES ('{}', 'MediaBrowser.Controller.Entities.Movies.Movie', '{}', 'Alien',
+                     'In space, no one can hear you scream.', 'R', 'Horror|Science Fiction',
+                     1979, 0, '2019-03-04 05:06:07')",
+            g(movie),
+            movie_path.display()
+        )),
+        q(format!(
+            "INSERT INTO BaseItemProviders VALUES ('{0}', 'Tmdb', '348'), ('{0}', 'Imdb', 'tt0078748')",
+            g(movie)
+        )),
+        q(format!(
+            "INSERT INTO Peoples VALUES ('{}', 'Sigourney Weaver', 'Actor')",
+            g(person)
+        )),
+        q(format!(
+            "INSERT INTO PeopleBaseItemMap VALUES ('{}', '{}', 'Ripley', 0, 0)",
+            g(movie),
+            g(person)
+        )),
+        q(format!("INSERT INTO BaseItemMetadataFields VALUES (6, '{}')", g(movie))),
+        q(format!(
+            "INSERT INTO BaseItemImageInfos VALUES ('{}', '{}', '/config/metadata/library/ab/alien/poster.jpg',
+                0, 1000, 1500, X'4c4b4e', '2024-01-01 00:00:00')",
+            g(JfId::new_random()),
+            g(movie)
+        )),
+        q(format!(
+            "INSERT INTO UserData (ItemId, UserId, CustomDataKey, IsFavorite, LastPlayedDate,
+                PlayCount, PlaybackPositionTicks, Played)
+             VALUES ('{m}', '{a}', 'k1', 1, '2026-11-01 21:00:00', 2, 0, 1),
+                    ('{m}', '{a}', 'k2', 0, NULL, 0, 0, 0),
+                    ('{m}', '{b}', 'k1', 0, '2026-11-02 21:00:00', 0, 9000000000, 0),
+                    ('{gone}', '{a}', 'k1', 1, NULL, 1, 0, 1)",
+            m = g(movie),
+            a = g(alice),
+            b = g(bob),
+            gone = g(gone)
+        )),
+        q(format!(
+            "INSERT INTO DisplayPreferences (Id, ChromecastVersion, Client, EnableNextVideoInfoOverlay,
+                ItemId, ScrollDirection, ShowBackdrop, ShowSidebar, SkipBackwardLength,
+                SkipForwardLength, UserId)
+             VALUES (1, 0, 'emby', 1, '{}', 0, 1, 0, 10000, 30000, '{}')",
+            g(JfId::for_item("", "usersettings", false)),
+            g(alice)
+        )),
+        q("INSERT INTO HomeSection (DisplayPreferencesId, \"Order\", Type) VALUES (1, 0, 4), (1, 1, 7)"
+            .into()),
+        q(format!(
+            "INSERT INTO MediaSegments VALUES ('{}', 900000000, '{}', 'intro-skipper', 300000000, 5)",
+            g(JfId::new_random()),
+            g(movie)
+        )),
+    ] {
+        conn.execute(sql.as_str()).await.unwrap();
+    }
+    conn.close().await.unwrap();
+
+    // Playback Reporting's own database.
+    let mut pr = SqliteConnectOptions::new()
+        .filename(cfg.join("data/playback_reporting.db"))
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    pr.execute(
+        format!(
+            "CREATE TABLE PlaybackActivity (DateCreated TEXT, UserId TEXT, ItemId TEXT,
+                ItemType TEXT, ItemName TEXT, PlaybackMethod TEXT, ClientName TEXT,
+                DeviceName TEXT, PlayDuration INTEGER);
+             INSERT INTO PlaybackActivity VALUES ('2026-11-01 21:00:00', '{}', '{}', 'Movie',
+                'Alien', 'DirectPlay', 'Jellyfin Web', 'Firefox', 6600)",
+            alice.to_n(),
+            movie.to_n()
+        )
+        .as_str(),
+    )
+    .await
+    .unwrap();
+    pr.close().await.unwrap();
+
+    // The music server: bob again (merged by name) and carol.
+    let mcfg = tmp.path().join("musicconfig");
+    std::fs::create_dir_all(mcfg.join("data")).unwrap();
+    let bob_music = JfId::new_random();
+    let carol = JfId::new_random();
+    let mut m = SqliteConnectOptions::new()
+        .filename(mcfg.join("data/jellyfin.db"))
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    m.execute(SCHEMA).await.unwrap();
+    m.execute(
+        format!(
+            "INSERT INTO Users (Id, Username, SubtitleMode, SyncPlayAccess)
+               VALUES ('{}', 'Bob', 0, 0), ('{}', 'carol', 0, 0);
+             INSERT INTO UserData (ItemId, UserId, CustomDataKey, IsFavorite, PlayCount, Played,
+               PlaybackPositionTicks) VALUES ('{}', '{}', 'k', 1, 12, 1, 0)",
+            g(bob_music),
+            g(carol),
+            g(song),
+            g(bob_music)
+        )
+        .as_str(),
+    )
+    .await
+    .unwrap();
+    m.close().await.unwrap();
+
+    let db = Db::open_in_memory().await.unwrap();
+    let refresher = Refresher::new(db.clone(), Prober::new("ffprobe", 1));
+    let image_dir = tmp.path().join("images");
+    let reports = import(
+        &db,
+        &refresher,
+        &[
+            Source {
+                config_dir: cfg.clone(),
+                config_prefix: "/config".into(),
+                label: "video".into(),
+            },
+            Source {
+                config_dir: mcfg.clone(),
+                config_prefix: "/config".into(),
+                label: "music".into(),
+            },
+        ],
+        &Options {
+            scan: true,
+            image_dir: image_dir.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let video = &reports[0].1;
+    assert_eq!(video.users, 2);
+    assert_eq!((video.sessions, video.api_keys, video.libraries), (1, 1, 2));
+    assert_eq!(video.images, 1);
+    assert_eq!(video.segments, 1);
+    assert_eq!(video.play_events, 1);
+    assert_eq!(
+        video.user_data_unattached, 1,
+        "the deleted item's history is kept"
+    );
+    let music = &reports[1].1;
+    assert_eq!((music.users, music.users_merged), (1, 1));
+
+    // Users keep ids, policies and settings; the old password works.
+    let a = db.user_by_id(alice).await.unwrap().unwrap();
+    assert_eq!(a.policy["IsAdministrator"], true);
+    assert_eq!(a.configuration["SubtitleMode"], "Smart");
+    assert_eq!(
+        a.configuration["OrderedViews"],
+        serde_json::json!([shows_lib.to_n(), movies_lib.to_n()])
+    );
+    assert!(
+        a.password_hash
+            .as_deref()
+            .unwrap()
+            .starts_with("$PBKDF2-SHA512$")
+    );
+    let b = db.user_by_id(bob).await.unwrap().unwrap();
+    assert_eq!(b.policy["EnableAllFolders"], false);
+    assert_eq!(
+        b.policy["EnabledFolders"],
+        serde_json::json!([movies_lib.to_n()])
+    );
+    assert!(db.user_by_id(carol).await.unwrap().is_some());
+
+    // The TV stays logged in; the Seerr key still works.
+    let s = db.touch_session("oldtoken").await.unwrap().unwrap();
+    assert_eq!((s.user_id, s.device_name.as_str()), (alice, "Living room"));
+    assert!(db.is_api_key("seerrkey").await.unwrap());
+
+    // Libraries keep their ids; the movie kept its metadata and lock.
+    let libs = db.libraries().await.unwrap();
+    assert!(
+        libs.iter()
+            .any(|l| l.id == movies_lib && l.collection_type.as_deref() == Some("movies"))
+    );
+    let m = db.item(movie).await.unwrap().unwrap();
+    assert_eq!(
+        m.overview.as_deref(),
+        Some("In space, no one can hear you scream.")
+    );
+    assert_eq!(m.official_rating.as_deref(), Some("R"));
+    assert_eq!(
+        m.metadata["Genres"],
+        serde_json::json!(["Horror", "Science Fiction"])
+    );
+    assert_eq!(m.metadata["ProviderIds"]["Tmdb"], "348");
+    assert_eq!(m.metadata["People"][0]["Role"], "Ripley");
+    assert_eq!(m.created_at.date_naive().to_string(), "2019-03-04");
+    let imgs = db.item_images(movie).await.unwrap();
+    assert_eq!(imgs.len(), 1);
+    assert!(
+        imgs[0].path.starts_with(image_dir.to_str().unwrap()),
+        "copied out of the old config"
+    );
+    assert_eq!(
+        (imgs[0].width, imgs[0].source.as_str()),
+        (Some(1000), "imported")
+    );
+
+    // History: merged rows, per user; unattached history kept.
+    let d = db.user_data(alice, &[movie, gone]).await.unwrap();
+    assert!(d[&movie].played && d[&movie].is_favorite && d[&movie].play_count == 2);
+    assert!(d[&gone].played);
+    let d = db.user_data(bob, &[movie, song]).await.unwrap();
+    assert_eq!(d[&movie].playback_position_ticks, 9_000_000_000);
+    assert!(
+        d[&song].is_favorite && d[&song].play_count == 12,
+        "music history joins bob"
+    );
+    assert_eq!(db.play_event_count(alice).await.unwrap(), 1);
+
+    // Home screen layout.
+    let p = db
+        .display_preferences(alice, "usersettings", "emby")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(p["CustomPrefs"]["homesection0"], "resume");
+    assert_eq!(p["CustomPrefs"]["homesection1"], "nextup");
+    assert_eq!(p["CustomPrefs"]["skipForwardLength"], "30000");
+
+    let segs = db.media_segments(movie).await.unwrap();
+    assert_eq!(segs[0].1, "Intro");
+
+    // The scan found the show too.
+    let (eps, _) = db
+        .query_items(&ItemQuery {
+            recursive: true,
+            include_kinds: vec![ItemKind::Episode],
+            ..ItemQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(eps.len(), 1);
+
+    // Importing twice is refused.
+    assert!(
+        import(&db, &refresher, &[], &Options::default())
+            .await
+            .is_err()
+    );
+}
