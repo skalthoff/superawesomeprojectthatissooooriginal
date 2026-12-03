@@ -1,0 +1,71 @@
+Afrikaans|af
+العربية|ar
+Беларуская|be
+Български|bg-BG
+বাংলা (বাংলাদেশ)|bn
+Català|ca
+Čeština|cs
+Cymraeg|cy
+Dansk|da
+Deutsch|de
+English (United Kingdom)|en-GB
+English|en-US
+Ελληνικά|el
+Esperanto|eo
+Español|es
+Español americano|es_419
+Español (Argentina)|es-AR
+Español (Dominicana)|es_DO
+Español (México)|es-MX
+Eesti|et
+Basque|eu
+فارسی|fa
+Suomi|fi
+Filipino|fil
+Français|fr
+Français (Canada)|fr-CA
+Galego|gl
+Schwiizerdütsch|gsw
+עִבְרִית|he
+हिन्दी|hi
+Hrvatski|hr
+Magyar|hu
+Bahasa Indonesia|id
+Íslenska|is
+Italiano|it
+日本語|ja
+Qazaqşa|kk
+한국어|ko
+Lietuvių|lt
+Latviešu|lv
+Македонски|mk
+മലയാളം|ml
+मराठी|mr
+Bahasa Melayu|ms
+Norsk bokmål|nb
+नेपाली|ne
+Nederlands|nl
+Norsk nynorsk|nn
+ਪੰਜਾਬੀ|pa
+Polski|pl
+Pirate|pr
+Português|pt
+Português (Brasil)|pt-BR
+Português (Portugal)|pt-PT
+Românește|ro
+Русский|ru
+Slovenčina|sk
+Slovenščina|sl-SI
+Shqip|sq
+Српски|sr
+Svenska|sv
+தமிழ்|ta
+తెలుగు|te
+ภาษาไทย|th
+Türkçe|tr
+Українська|uk
+اُردُو|ur_PK
+Tiếng Việt|vi
+汉语 (简体字)|zh-CN
+漢語 (繁體字)|zh-TW
+廣東話 (香港)|zh-HK

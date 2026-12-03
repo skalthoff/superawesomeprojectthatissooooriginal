@@ -1,0 +1,6 @@
+# jellyfin-rs configuration used inside the container image.
+# Runtime settings (server name, languages, users) live in the database.
+bind = "0.0.0.0:8096"
+data_dir = "/data"
+cache_dir = "/cache"
+web_dir = "/usr/share/jellyfin/web"

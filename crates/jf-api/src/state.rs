@@ -1,0 +1,55 @@
+use std::sync::Arc;
+use std::time::Instant;
+
+use jf_core::config::Config;
+use jf_db::{Db, ServerSettings};
+use tokio::sync::RwLock;
+
+/// Shared state for request handlers. Cheap to clone.
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Db,
+    pub config: Arc<Config>,
+    /// Cached copy of the runtime settings; written through to the database.
+    pub settings: Arc<RwLock<ServerSettings>>,
+    pub started: Instant,
+}
+
+impl AppState {
+    /// Load runtime settings and build the state.
+    pub async fn new(db: Db, config: Config) -> Result<Self, jf_db::DbError> {
+        let default_name = hostname();
+        let settings = db.server_settings(&default_name).await?;
+        Ok(Self {
+            db,
+            config: Arc::new(config),
+            settings: Arc::new(RwLock::new(settings)),
+            started: Instant::now(),
+        })
+    }
+
+    pub async fn settings(&self) -> ServerSettings {
+        self.settings.read().await.clone()
+    }
+
+    /// Apply `f` to the settings and persist the result.
+    pub async fn update_settings(
+        &self,
+        f: impl FnOnce(&mut ServerSettings),
+    ) -> Result<(), jf_db::DbError> {
+        let mut guard = self.settings.write().await;
+        let mut next = guard.clone();
+        f(&mut next);
+        self.db.save_server_settings(&next).await?;
+        *guard = next;
+        Ok(())
+    }
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Jellyfin".to_owned())
+}
