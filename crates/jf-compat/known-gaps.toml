@@ -10,9 +10,6 @@
 "_2-discover" = [
   "album artists",
 ]
-"ios-app" = [
-  "mkv movie: playback info",
-]
 "jellify" = [
   "album tracks",
   "artist albums",
