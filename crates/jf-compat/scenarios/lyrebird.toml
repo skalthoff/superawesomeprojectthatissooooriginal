@@ -65,7 +65,7 @@ why = "Jellyfin 12.4 returns no music genres here without a ParentId; 10.11 on a
 
 [[step]]
 name = "genre id for the next step"
-req = "GET /Genres?userId=${user_id}&ParentId=${library}"
+req = "GET /Genres?userId=${user_id}&ParentId=${library}&IncludeItemTypes=Audio"
 why = "not a Lyrebird request: stands in for the genre list above, which is empty on 12.4"
 expect = { min_items = { Items = 1 } }
 save = { genre_id = "Items.0.Id" }
