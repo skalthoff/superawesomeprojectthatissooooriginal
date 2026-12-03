@@ -260,9 +260,15 @@ impl Db {
                     additional_parts = excluded.additional_parts,
                     production_year = COALESCE(items.production_year, excluded.production_year),
                     premiere_date = COALESCE(items.premiere_date, excluded.premiere_date),
-                    index_number = COALESCE(excluded.index_number, items.index_number),
-                    index_number_end = COALESCE(excluded.index_number_end, items.index_number_end),
-                    parent_index_number = COALESCE(excluded.parent_index_number, items.parent_index_number),
+                    index_number = CASE WHEN items.metadata_refreshed_at IS NULL
+                                THEN COALESCE(excluded.index_number, items.index_number)
+                                ELSE COALESCE(items.index_number, excluded.index_number) END,
+                    index_number_end = CASE WHEN items.metadata_refreshed_at IS NULL
+                                THEN COALESCE(excluded.index_number_end, items.index_number_end)
+                                ELSE COALESCE(items.index_number_end, excluded.index_number_end) END,
+                    parent_index_number = CASE WHEN items.metadata_refreshed_at IS NULL
+                                THEN COALESCE(excluded.parent_index_number, items.parent_index_number)
+                                ELSE COALESCE(items.parent_index_number, excluded.parent_index_number) END,
                     container = excluded.container,
                     size = excluded.size,
                     file_modified_at = excluded.file_modified_at,

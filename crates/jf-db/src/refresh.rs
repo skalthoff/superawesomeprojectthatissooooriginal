@@ -134,7 +134,12 @@ impl Db {
         let locked: Vec<String> = locked
             .and_then(|l| serde_json::from_str(&l).ok())
             .unwrap_or_default();
-        let is_locked = |f: &str| locked.iter().any(|l| l.eq_ignore_ascii_case(f));
+        // "All" (what `<lockdata>` writes) locks every field.
+        let is_locked = |f: &str| {
+            locked
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(f) || l.eq_ignore_ascii_case("All"))
+        };
         let mut meta: serde_json::Map<String, serde_json::Value> = metadata
             .and_then(|m| serde_json::from_str(&m).ok())
             .unwrap_or_default();
@@ -176,21 +181,37 @@ impl Db {
                 metadata = ?,
                 locked_fields = CASE WHEN ? THEN '[\"All\"]' ELSE locked_fields END,
                 local_fingerprint = ?,
-                metadata_refreshed_at = CASE WHEN ? IS NOT NULL THEN ? ELSE metadata_refreshed_at END,
+                metadata_refreshed_at = ?,
                 updated_at = ?
              WHERE id = ?",
         )
         .bind(name)
         .bind(name.map(|n| sort_name(n)))
-        .bind(u.original_title.as_ref().filter(|_| keep("OriginalTitle", true)))
-        .bind(u.forced_sort_name.as_ref().filter(|_| keep("SortName", true)))
+        .bind(
+            u.original_title
+                .as_ref()
+                .filter(|_| keep("OriginalTitle", true)),
+        )
+        .bind(
+            u.forced_sort_name
+                .as_ref()
+                .filter(|_| keep("SortName", true)),
+        )
         .bind(u.overview.as_ref().filter(|_| keep("Overview", true)))
         .bind(u.tagline.as_ref().filter(|_| keep("Tagline", true)))
-        .bind(u.official_rating.as_ref().filter(|_| keep("OfficialRating", true)))
+        .bind(
+            u.official_rating
+                .as_ref()
+                .filter(|_| keep("OfficialRating", true)),
+        )
         .bind(u.community_rating.filter(|_| keep("CommunityRating", true)))
         .bind(u.critic_rating.filter(|_| keep("CriticRating", true)))
         .bind(u.production_year.filter(|_| keep("ProductionYear", true)))
-        .bind(u.premiere_date.filter(|_| keep("PremiereDate", true)).map(|d| d.to_string()))
+        .bind(
+            u.premiere_date
+                .filter(|_| keep("PremiereDate", true))
+                .map(|d| d.to_string()),
+        )
         .bind(u.end_date.map(|d| d.to_string()))
         .bind(u.index_number)
         .bind(u.parent_index_number)
@@ -199,7 +220,6 @@ impl Db {
         .bind(serde_json::Value::Object(meta).to_string())
         .bind(u.lock)
         .bind(fingerprint)
-        .bind(name)
         .bind(now())
         .bind(now())
         .bind(id.to_n())
@@ -322,6 +342,33 @@ impl Db {
             .collect())
     }
 
+    /// Images of many items at once.
+    pub async fn images_for(
+        &self,
+        ids: &[JfId],
+    ) -> Result<std::collections::HashMap<JfId, Vec<StoredImage>>> {
+        let mut out: std::collections::HashMap<JfId, Vec<StoredImage>> =
+            std::collections::HashMap::new();
+        for chunk in ids.chunks(500) {
+            let mut q = sqlx::QueryBuilder::new(
+                "SELECT item_id, image_type, idx, path, width, height, blurhash, modified_at, source
+                 FROM item_images WHERE item_id IN (",
+            );
+            let mut sep = q.separated(", ");
+            for id in chunk {
+                sep.push_bind(id.to_n());
+            }
+            q.push(") ORDER BY item_id, image_type, idx");
+            let rows: Vec<StoredImageWithItem> = q.build_query_as().fetch_all(&self.pool).await?;
+            for r in rows {
+                if let Ok(id) = r.item_id.parse() {
+                    out.entry(id).or_default().push(r.image);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Images of an item, by type and index.
     pub async fn item_images(&self, id: JfId) -> Result<Vec<StoredImage>> {
         let rows = sqlx::query_as(
@@ -375,4 +422,11 @@ pub struct StoredImage {
     pub blurhash: Option<String>,
     pub modified_at: String,
     pub source: String,
+}
+
+#[derive(FromRow)]
+struct StoredImageWithItem {
+    item_id: String,
+    #[sqlx(flatten)]
+    image: StoredImage,
 }

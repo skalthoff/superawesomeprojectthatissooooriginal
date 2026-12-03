@@ -170,3 +170,68 @@ async fn music_libraries_are_not_scanned_yet() {
     let err = refresher.refresh_library(lib.id).await.unwrap_err();
     assert!(matches!(err, RefreshError::Unsupported(_)), "{err}");
 }
+
+#[tokio::test]
+async fn nfo_episode_numbers_and_locks_survive_rescans() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path();
+    write(r, "Show/Season 1/Show S01E01.mkv", b"x");
+    // The NFO says this file is really episode 5.
+    write(
+        r,
+        "Show/Season 1/Show S01E01.nfo",
+        b"<episodedetails><title>Pilot</title><season>1</season><episode>5</episode></episodedetails>",
+    );
+    write(
+        r,
+        "Show/tvshow.nfo",
+        b"<tvshow><title>Locked Show</title><lockdata>true</lockdata></tvshow>",
+    );
+    let db = Db::open_in_memory().await.unwrap();
+    let lib = db
+        .create_library(
+            "TV",
+            Some("tvshows"),
+            &[r.to_str().unwrap().to_owned()],
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    let refresher = Refresher::new(db.clone(), Prober::new("ffprobe", 1));
+    refresher.refresh_library(lib.id).await.unwrap();
+
+    let episode = |db: Db| async move {
+        db.query_items(&ItemQuery {
+            recursive: true,
+            include_kinds: vec![ItemKind::Episode],
+            ..ItemQuery::default()
+        })
+        .await
+        .unwrap()
+        .0
+        .remove(0)
+    };
+    assert_eq!(episode(db.clone()).await.index_number, Some(5));
+    refresher.refresh_library(lib.id).await.unwrap();
+    let e = episode(db.clone()).await;
+    assert_eq!((e.name.as_str(), e.index_number), ("Pilot", Some(5)));
+
+    // A locked series ignores later NFO edits.
+    std::thread::sleep(Duration::from_millis(20));
+    write(
+        r,
+        "Show/tvshow.nfo",
+        b"<tvshow><title>Changed</title></tvshow>",
+    );
+    refresher.refresh_library(lib.id).await.unwrap();
+    let series = db
+        .query_items(&ItemQuery {
+            recursive: true,
+            include_kinds: vec![ItemKind::Series],
+            ..ItemQuery::default()
+        })
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(series[0].name, "Locked Show");
+}
