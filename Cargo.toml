@@ -17,6 +17,7 @@ jf-library = { path = "crates/jf-library" }
 jf-media = { path = "crates/jf-media" }
 jf-service = { path = "crates/jf-service" }
 jf-naming = { path = "crates/jf-naming" }
+jf-subtitles = { path = "crates/jf-subtitles" }
 
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }

@@ -17,6 +17,8 @@ pub struct AppState {
     pub started: Instant,
     /// Library scans and metadata refreshes.
     pub refresher: Refresher,
+    /// Subtitle tracks read from files and extracted from media.
+    pub subtitles: jf_subtitles::extract::Extractor,
     /// What each device is playing now.
     pub sessions: crate::live::LiveSessions,
 }
@@ -30,6 +32,7 @@ impl AppState {
         Ok(Self {
             refresher: Refresher::new(db.clone(), prober),
             sessions: crate::live::LiveSessions::default(),
+            subtitles: jf_subtitles::extract::Extractor::new(&config.ffmpeg, &config.cache_dir),
             db,
             config: Arc::new(config),
             settings: Arc::new(RwLock::new(settings)),
