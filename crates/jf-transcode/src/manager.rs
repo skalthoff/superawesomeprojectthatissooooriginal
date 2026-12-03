@@ -848,7 +848,8 @@ impl Transcoder {
             .unwrap()
             .jobs
             .iter()
-            .map(|j| j.dir.clone())
+            // A copy's GOP files live in a directory of their own.
+            .flat_map(|j| [j.dir.clone(), command::gop_dir(&j.dir, j.start)])
             .collect();
         let root = self.inner.root.clone();
         let budget = self.inner.cfg.cache_max_gb.saturating_mul(1_000_000_000);

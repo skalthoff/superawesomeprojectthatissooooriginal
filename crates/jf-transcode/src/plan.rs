@@ -249,7 +249,14 @@ impl StreamParams {
             && src_codec.as_ref().is_some_and(|c| wanted.contains(c))
             && (src_codec.as_deref() == Some("h264") || container == SegmentContainer::Mp4)
             && info.bitrate.is_none_or(|b| b <= max_bitrate)
-            && !video.is_some_and(|v| v.is_interlaced);
+            && !video.is_some_and(|v| v.is_interlaced)
+            // A copy keeps the source size, so it must fit the asked limits.
+            && self
+                .max_width
+                .is_none_or(|m| video.and_then(|v| v.width).is_some_and(|w| w <= m))
+            && self
+                .max_height
+                .is_none_or(|m| video.and_then(|v| v.height).is_some_and(|h| h <= m));
         let mut container = container;
         let video_target = if copy {
             VideoTarget::Copy
@@ -658,5 +665,35 @@ mod tests {
         assert!(matches!(spec.burn_in, Some(BurnIn::Bitmap { index: 2 })));
         assert_eq!(spec.layout.frames, Some(72));
         assert_eq!(spec.audio_index, Some(1));
+    }
+
+    #[test]
+    fn copy_only_within_the_asked_size() {
+        let i = info();
+        let q = |extra: &str| {
+            let url = format!(
+                "VideoCodec=hevc&SegmentContainer=mp4&MaxStreamingBitrate=100000000{extra}"
+            );
+            StreamParams::from_query(|n| {
+                url.split('&').find_map(|kv| {
+                    let (k, v) = kv.split_once('=')?;
+                    k.eq_ignore_ascii_case(n).then(|| v.to_owned())
+                })
+            })
+        };
+        let enc = EncoderSupport::CPU;
+        assert_eq!(q("").target(&i, enc, true).video, VideoTarget::Copy);
+        assert!(!matches!(
+            q("&MaxWidth=1920").target(&i, enc, true).video,
+            VideoTarget::Copy
+        ));
+        assert!(!matches!(
+            q("&MaxHeight=1080").target(&i, enc, true).video,
+            VideoTarget::Copy
+        ));
+        assert_eq!(
+            q("&MaxWidth=3840").target(&i, enc, true).video,
+            VideoTarget::Copy
+        );
     }
 }
