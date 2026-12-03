@@ -8,6 +8,7 @@
 //! - [`hw`]: what the GPU can do, found by trying it.
 //! - [`manager`]: running encodes, seek-restarts and the segment cache.
 
+pub mod audio;
 pub mod cache;
 pub mod command;
 pub mod conditions;

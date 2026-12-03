@@ -205,6 +205,20 @@ impl Transcoder {
         &self.inner.hw
     }
 
+    /// Music for `/Audio/{id}/universal`: transcoded from `start` seconds,
+    /// or from the cache.
+    ///
+    /// # Errors
+    /// If ffmpeg can't be started.
+    pub async fn audio(
+        &self,
+        input: &Path,
+        out: &crate::audio::AudioOut,
+        start: f64,
+    ) -> std::io::Result<crate::audio::AudioStream> {
+        crate::audio::stream(&self.inner.ffmpeg, &self.inner.root, input, out, start).await
+    }
+
     /// The best tier for this stream, ignoring load.
     fn preferred_tier(&self, spec: &EncodeSpec, st: &State) -> Tier {
         let Some(accel) = self.inner.hw.accel else {
