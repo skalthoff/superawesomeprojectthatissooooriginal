@@ -1,11 +1,13 @@
 //! Library scanning: turning folders on disk into the item tree Jellyfin
 //! clients expect (movies; series, seasons and episodes; extras and
-//! alternate versions), with the item ids Jellyfin itself would assign.
+//! alternate versions; music artists, albums and tracks), with the item
+//! ids Jellyfin itself would assign.
 
 mod common;
 pub mod fs;
 pub mod images;
 mod movies;
+mod music;
 pub mod nfo;
 mod tv;
 
@@ -92,7 +94,7 @@ impl std::fmt::Display for ScanError {
 impl std::error::Error for ScanError {}
 
 /// Walk a library's folders and return every item found. Blocking; run it
-/// on a blocking thread. Music libraries are not scanned yet.
+/// on a blocking thread.
 ///
 /// # Errors
 /// [`ScanError::FolderUnavailable`] if any library folder can't be listed
@@ -114,7 +116,7 @@ pub fn scan(library: &Library) -> Result<Vec<ScannedItem>, ScanError> {
                 movies::scan_root(library, root, &mut out);
             }
             CollectionType::TvShows => tv::scan_root(library, root, &mut out),
-            CollectionType::Music => {}
+            CollectionType::Music => music::scan_root(library, root, &mut out),
         }
     }
     let errors = fs::take_errors();

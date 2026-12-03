@@ -1,7 +1,7 @@
 //! Libraries ("virtual folders" in Jellyfin's API) and applying scan
 //! results to the item tree.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use jf_core::id::JfId;
@@ -69,6 +69,25 @@ pub fn library_id_for_name(name: &str) -> JfId {
         &format!("root\\default\\{name}"),
         false,
     )
+}
+
+/// A hash of everything the scanner found out about an item.
+/// Each stored item of a library: id to (path, scan fingerprint).
+async fn stored_fingerprints(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    library_id: JfId,
+) -> Result<HashMap<String, (Option<String>, Option<String>)>> {
+    let rows: Vec<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT id, path, scan_fingerprint FROM items WHERE library_id = ?")
+            .bind(library_id.to_n())
+            .fetch_all(&mut **tx)
+            .await?;
+    Ok(rows.into_iter().map(|(id, p, f)| (id, (p, f))).collect())
+}
+
+fn scan_fingerprint(item: &ScannedItem) -> String {
+    use md5::{Digest, Md5};
+    format!("{:x}", Md5::digest(format!("{item:?}").as_bytes()))
 }
 
 const LIBRARY_SELECT: &str =
@@ -217,16 +236,48 @@ impl Db {
             .execute(&mut *tx)
             .await?;
 
-        let existing: Vec<(String,)> = sqlx::query_as("SELECT id FROM items WHERE library_id = ?")
-            .bind(library_id.to_n())
-            .fetch_all(&mut *tx)
-            .await?;
-        let existing: HashSet<String> = existing.into_iter().map(|(id,)| id).collect();
+        let mut existing = stored_fingerprints(&mut tx, library_id).await?;
+        // Items that changed kind (or id) at the same path go first, before
+        // any stored fingerprint is trusted: deleting a folder takes its
+        // children with it, and those must then be written again.
+        let mut replaced = Vec::new();
+        {
+            let by_path: HashMap<&str, &str> = existing
+                .iter()
+                .filter_map(|(id, (path, _))| Some((path.as_deref()?, id.as_str())))
+                .collect();
+            for item in items {
+                if let Some(path) = &item.path
+                    && let Some(old) = by_path.get(path.as_str())
+                    && *old != item.id.to_n()
+                {
+                    replaced.push((*old).to_owned());
+                }
+            }
+        }
+        if !replaced.is_empty() {
+            for id in &replaced {
+                sqlx::query("DELETE FROM items WHERE id = ?")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            existing = stored_fingerprints(&mut tx, library_id).await?;
+        }
         let mut stats = ScanStats::default();
         let ts = now();
 
         for item in items {
             let id = item.id.to_n();
+            let fingerprint = scan_fingerprint(item);
+            if existing
+                .get(&id)
+                .is_some_and(|(_, f)| f.as_deref() == Some(fingerprint.as_str()))
+            {
+                // Exactly what the last scan stored.
+                stats.updated += 1;
+                continue;
+            }
             if let Some(path) = &item.path {
                 // An item that changed kind (or id) at the same path.
                 sqlx::query("DELETE FROM items WHERE path = ? AND id != ?")
@@ -235,15 +286,16 @@ impl Db {
                     .execute(&mut *tx)
                     .await?;
             }
-            let is_new = !existing.contains(&id);
+            let is_new = !existing.contains_key(&id);
             sqlx::query(
                 "INSERT INTO items (
                     id, kind, parent_id, library_id, series_id, season_id, owner_id,
                     primary_version_id, extra_type, name, sort_name, path, is_folder,
                     is_virtual, video_type, additional_parts, production_year,
                     premiere_date, index_number, index_number_end, parent_index_number,
-                    container, size, file_modified_at, in_mixed_folder, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    container, size, file_modified_at, in_mixed_folder, album_id,
+                    scan_fingerprint, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(id) DO UPDATE SET
                     kind = excluded.kind,
                     parent_id = excluded.parent_id,
@@ -277,6 +329,8 @@ impl Db {
                     size = excluded.size,
                     file_modified_at = excluded.file_modified_at,
                     in_mixed_folder = excluded.in_mixed_folder,
+                    album_id = excluded.album_id,
+                    scan_fingerprint = excluded.scan_fingerprint,
                     updated_at = CASE WHEN items.file_modified_at IS excluded.file_modified_at
                                       AND items.size IS excluded.size
                                       AND items.parent_id IS excluded.parent_id
@@ -313,6 +367,8 @@ impl Db {
                 t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
             }))
             .bind(item.in_mixed_folder)
+            .bind(item.album_id.map(|a| a.to_n()))
+            .bind(&fingerprint)
             .bind(&ts)
             .bind(&ts)
             .execute(&mut *tx)
@@ -326,7 +382,7 @@ impl Db {
         }
 
         let seen: HashSet<String> = items.iter().map(|i| i.id.to_n()).collect();
-        for id in existing.difference(&seen) {
+        for id in existing.keys().filter(|id| !seen.contains(*id)) {
             // Deleting a season also removes its episodes, so count what
             // the scan no longer has rather than rows affected.
             sqlx::query("DELETE FROM items WHERE id = ?")

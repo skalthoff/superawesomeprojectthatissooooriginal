@@ -32,6 +32,7 @@ client work. No libraries or playback yet.
 | `jf-media` | ffprobe now, ffmpeg transcoding later |
 | `jf-subtitles` | Subtitle parsing and conversion (SRT, WebVTT, ASS/SSA, TTML, JSON), one-pass extraction of embedded tracks and fonts, the delivery choice per client |
 | `jf-segments` | Intro, credits, recap and preview detection (chapter names, audio fingerprints shared across a season) for the media segments API |
+| `jf-music` | Audio tags (lofty), artist and genre ids, album roll-ups, lyrics files, embedded cover art |
 | `jf-db` | SQLite schema and queries (sqlx): users, libraries, the item tree, the play-event log |
 | `jf-service` | Background work: scan, read local metadata, probe; periodic rescans |
 | `jf-api` | axum routes matching Jellyfin's paths and JSON |
@@ -50,7 +51,8 @@ Config keys (all optional): `bind` (default `0.0.0.0:8096`), `data_dir`,
 `cache_dir`, `web_dir` (a jellyfin-web build to serve at `/web`), `base_url`,
 `known_proxies` (reverse proxies trusted to report the client address),
 `ffmpeg` and `ffprobe` (binaries; default from `PATH`), `probe_concurrency`
-(files probed at once during a scan, default 4) and `scan_interval_minutes`
+(files probed at once during a scan, default 4), `music_scan_concurrency`
+(audio files whose tags are read at once, default 8) and `scan_interval_minutes`
 (automatic rescans of every library, default 720; 0 turns them off).
 
 `jellyfin-rs healthcheck` asks a running server's `/health` endpoint whether

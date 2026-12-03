@@ -1,0 +1,21 @@
+[package]
+name = "jf-music"
+description = "Music for jellyfin-rs: audio tags, artists and albums, lyrics and cover art"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jf-core.workspace = true
+chrono.workspace = true
+lofty = "0.25"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

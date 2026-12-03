@@ -5,6 +5,7 @@
 //! `fancy-regex` for the look-arounds and atomic groups .NET supports), and
 //! the test suite replays upstream's test cases from `tests/fixtures`.
 
+pub mod audio;
 pub mod clean;
 mod collate;
 pub mod episode;
