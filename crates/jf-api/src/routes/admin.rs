@@ -1,0 +1,550 @@
+//! The rest of the admin dashboard: API keys, devices, server settings,
+//! scheduled tasks, item editing and deletion, and the plugin/log pages
+//! this server has nothing to show on.
+
+use std::sync::OnceLock;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use jf_core::id::JfId;
+use jf_core::item::ItemKind;
+use jf_db::MetadataUpdate;
+use serde_json::{Map, Value, json};
+
+use crate::auth::{Admin, new_token};
+use crate::dto::jf_date;
+use crate::error::{ApiError, ApiResult};
+use crate::query::Q;
+use crate::routes::items::{viewer, visible_item};
+use crate::state::AppState;
+
+pub fn router() -> Router<AppState> {
+    let empty_list = || async { Json(json!([])) };
+    let empty_page =
+        || async { Json(json!({ "Items": [], "TotalRecordCount": 0, "StartIndex": 0 })) };
+    Router::new()
+        .route("/auth/keys", get(api_keys).post(create_api_key))
+        .route("/auth/keys/{key}", delete(delete_api_key))
+        .route("/devices", get(devices).delete(delete_device))
+        .route("/devices/info", get(device_info))
+        .route(
+            "/devices/options",
+            get(device_options).post(set_device_options),
+        )
+        .route("/system/configuration", get(get_config).post(set_config))
+        .route(
+            "/system/configuration/{key}",
+            get(get_named_config).post(set_named_config),
+        )
+        .route("/scheduledtasks", get(tasks))
+        .route("/scheduledtasks/{id}", get(task))
+        .route(
+            "/scheduledtasks/running/{id}",
+            post(run_task).delete(stop_task),
+        )
+        .route("/items/{id}", post(edit_item).delete(delete_item))
+        .route("/plugins", get(empty_list))
+        .route("/packages", get(empty_list))
+        .route("/repositories", get(empty_list))
+        .route("/system/logs", get(empty_list))
+        .route("/system/activitylog/entries", get(empty_page))
+}
+
+// ---------------------------------------------------------------- API keys
+
+async fn api_keys(State(s): State<AppState>, _: Admin) -> ApiResult<Json<Value>> {
+    let items: Vec<Value> =
+        s.db.api_keys()
+            .await?
+            .into_iter()
+            .enumerate()
+            .map(|(i, (token, name, created))| {
+                json!({
+                    "Id": i + 1,
+                    "AccessToken": token,
+                    "AppName": name,
+                    "AppVersion": "",
+                    "DeviceId": "",
+                    "DeviceName": "",
+                    "UserId": JfId::nil(),
+                    "IsActive": true,
+                    "DateCreated": jf_date(created),
+                    "DateLastActivity": jf_date(created),
+                })
+            })
+            .collect();
+    let total = items.len();
+    Ok(Json(
+        json!({ "Items": items, "TotalRecordCount": total, "StartIndex": 0 }),
+    ))
+}
+
+async fn create_api_key(State(s): State<AppState>, _: Admin, q: Q) -> ApiResult<StatusCode> {
+    let app = q
+        .str("App")
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| ApiError::BadRequest("app is required".into()))?;
+    s.db.create_api_key(&new_token(), app).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_api_key(
+    State(s): State<AppState>,
+    _: Admin,
+    Path(key): Path<String>,
+) -> ApiResult<StatusCode> {
+    s.db.delete_api_key(&key).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ----------------------------------------------------------------- Devices
+
+/// One entry per device: its most recent session.
+async fn device_list(s: &AppState) -> ApiResult<Vec<Value>> {
+    let users: std::collections::HashMap<JfId, String> =
+        s.db.users()
+            .await?
+            .into_iter()
+            .map(|u| (u.id, u.name))
+            .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for sess in s.db.sessions_since(chrono::DateTime::UNIX_EPOCH).await? {
+        if !seen.insert(sess.device_id.clone()) {
+            continue;
+        }
+        out.push(json!({
+            "Id": sess.device_id,
+            "Name": sess.device_name,
+            "CustomName": null,
+            "AppName": sess.client,
+            "AppVersion": sess.app_version,
+            "LastUserId": sess.user_id,
+            "LastUserName": users.get(&sess.user_id),
+            "DateLastActivity": jf_date(sess.last_used_at),
+            "Capabilities": { "PlayableMediaTypes": [], "SupportedCommands": [] },
+            "IconUrl": null,
+        }));
+    }
+    Ok(out)
+}
+
+async fn devices(State(s): State<AppState>, _: Admin, q: Q) -> ApiResult<Json<Value>> {
+    let mut items = device_list(&s).await?;
+    if let Some(u) = q.id("UserId")? {
+        items.retain(|d| d["LastUserId"] == json!(u));
+    }
+    let total = items.len();
+    Ok(Json(
+        json!({ "Items": items, "TotalRecordCount": total, "StartIndex": 0 }),
+    ))
+}
+
+async fn device_info(State(s): State<AppState>, _: Admin, q: Q) -> ApiResult<Json<Value>> {
+    let id = q.str("Id").ok_or(ApiError::NotFound)?;
+    device_list(&s)
+        .await?
+        .into_iter()
+        .find(|d| d["Id"] == id)
+        .map(Json)
+        .ok_or(ApiError::NotFound)
+}
+
+async fn device_options(_: Admin, q: Q) -> ApiResult<Json<Value>> {
+    let id = q.str("Id").ok_or(ApiError::NotFound)?;
+    Ok(Json(json!({ "DeviceId": id, "CustomName": null })))
+}
+
+async fn set_device_options(_: Admin) -> StatusCode {
+    // Custom device names aren't stored yet.
+    StatusCode::NO_CONTENT
+}
+
+/// Sign a device out (the dashboard's "delete device").
+async fn delete_device(State(s): State<AppState>, _: Admin, q: Q) -> ApiResult<StatusCode> {
+    let id = q
+        .str("Id")
+        .ok_or_else(|| ApiError::BadRequest("id is required".into()))?;
+    for t in s.db.delete_device(id).await? {
+        s.hub.close_session(&crate::hub::session_id(&t)).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------- Configuration
+
+/// `ServerConfiguration` with the fields this server uses; anything the
+/// dashboard saves is kept and handed back.
+fn default_config() -> Value {
+    json!({
+        "LogFileRetentionDays": 3,
+        "IsStartupWizardCompleted": true,
+        "EnableMetrics": false,
+        "EnableNormalizedItemByNameIds": true,
+        "IsPortAuthorized": true,
+        "QuickConnectAvailable": false,
+        "EnableCaseSensitiveItemIds": true,
+        "DisableLiveTvChannelUserDataName": true,
+        "MetadataPath": "",
+        "PreferredMetadataLanguage": "en",
+        "MetadataCountryCode": "US",
+        "SortReplaceCharacters": [".", "+", "%"],
+        "SortRemoveCharacters": [",", "&", "-", "{", "}", "'"],
+        "SortRemoveWords": ["the", "a", "an"],
+        "MinResumePct": 5,
+        "MaxResumePct": 90,
+        "MinResumeDurationSeconds": 300,
+        "MinAudiobookResume": 5,
+        "MaxAudiobookResume": 5,
+        "InactiveSessionThreshold": 0,
+        "LibraryMonitorDelay": 60,
+        "LibraryUpdateDuration": 30,
+        "ImageSavingConvention": "Legacy",
+        "MetadataOptions": [],
+        "SkipDeserializationForBasicTypes": true,
+        "ServerName": "",
+        "UICulture": "en-US",
+        "SaveMetadataHidden": false,
+        "ContentTypes": [],
+        "RemoteClientBitrateLimit": 0,
+        "EnableFolderView": false,
+        "EnableGroupingIntoCollections": false,
+        "DisplaySpecialsWithinSeasons": true,
+        "CodecsUsed": [],
+        "PluginRepositories": [],
+        "EnableExternalContentInSuggestions": true,
+        "ImageExtractionTimeoutMs": 0,
+        "PathSubstitutions": [],
+        "EnableSlowResponseWarning": true,
+        "SlowResponseThresholdMs": 500,
+        "CorsHosts": ["*"],
+        "ActivityLogRetentionDays": 30,
+        "LibraryScanFanoutConcurrency": 0,
+        "LibraryMetadataRefreshConcurrency": 0,
+        "RemoveOldPlugins": false,
+        "AllowClientLogUpload": true,
+        "DummyChapterDuration": 0,
+        "ChapterImageResolution": "MatchSource",
+        "ParallelImageEncodingLimit": 0,
+        "CastReceiverApplications": [],
+        "TrickplayOptions": {},
+    })
+}
+
+fn overlay(mut base: Value, top: &Value) -> Value {
+    if let (Some(b), Some(t)) = (base.as_object_mut(), top.as_object()) {
+        for (k, v) in t {
+            b.insert(k.clone(), v.clone());
+        }
+    }
+    base
+}
+
+async fn get_config(State(s): State<AppState>, _: Admin) -> ApiResult<Json<Value>> {
+    let stored = s.db.config_document("server").await?.unwrap_or_default();
+    let settings = s.settings().await;
+    let mut v = overlay(default_config(), &stored);
+    v["ServerName"] = settings.server_name.into();
+    v["UICulture"] = settings.ui_culture.into();
+    v["PreferredMetadataLanguage"] = settings.preferred_metadata_language.into();
+    v["MetadataCountryCode"] = settings.metadata_country_code.into();
+    v["IsStartupWizardCompleted"] = settings.startup_wizard_completed.into();
+    v["CachePath"] = s.config.cache_dir.to_string_lossy().into_owned().into();
+    Ok(Json(v))
+}
+
+async fn set_config(
+    State(s): State<AppState>,
+    _: Admin,
+    Json(body): Json<Value>,
+) -> ApiResult<StatusCode> {
+    if !body.is_object() {
+        return Err(ApiError::BadRequest(
+            "expected a ServerConfiguration".into(),
+        ));
+    }
+    let text = |k: &str| {
+        body[k]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
+    let (name, culture, lang, country) = (
+        text("ServerName"),
+        text("UICulture"),
+        text("PreferredMetadataLanguage"),
+        text("MetadataCountryCode"),
+    );
+    s.update_settings(|st| {
+        if let Some(v) = name {
+            st.server_name = v;
+        }
+        if let Some(v) = culture {
+            st.ui_culture = v;
+        }
+        if let Some(v) = lang {
+            st.preferred_metadata_language = v;
+        }
+        if let Some(v) = country {
+            st.metadata_country_code = v;
+        }
+    })
+    .await?;
+    s.db.save_config_document("server", &body).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Named sections (`network`, `encoding`, `metadata`, `branding`, ...).
+/// Stored as given; sections other threads own read their own keys.
+fn config_key(key: &str) -> ApiResult<String> {
+    if key.is_empty()
+        || key.len() > 64
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(ApiError::BadRequest("bad configuration key".into()));
+    }
+    Ok(key.to_ascii_lowercase())
+}
+
+async fn get_named_config(
+    State(s): State<AppState>,
+    _: Admin,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let key = config_key(&key)?;
+    Ok(Json(
+        s.db.config_document(&key)
+            .await?
+            .unwrap_or_else(|| json!({})),
+    ))
+}
+
+async fn set_named_config(
+    State(s): State<AppState>,
+    _: Admin,
+    Path(key): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<StatusCode> {
+    let key = config_key(&key)?;
+    if key == "server" {
+        return Err(ApiError::BadRequest("use /System/Configuration".into()));
+    }
+    s.db.save_config_document(&key, &body).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// --------------------------------------------------------- Scheduled tasks
+
+/// The one task the dashboard can run here: scan every library.
+fn scan_task_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| JfId::for_item("", "RefreshMediaLibraryTask", false).to_n())
+}
+
+fn task_dto(s: &AppState) -> Value {
+    let running = s.refresher.any_running();
+    json!({
+        "Name": "Scan Media Library",
+        "State": if running { "Running" } else { "Idle" },
+        "Id": scan_task_id(),
+        "Key": "RefreshLibrary",
+        "Category": "Library",
+        "Description": "Scans your media library for new files and refreshes metadata.",
+        "IsHidden": false,
+        "Triggers": [],
+    })
+}
+
+async fn tasks(State(s): State<AppState>, _: Admin) -> Json<Value> {
+    Json(json!([task_dto(&s)]))
+}
+
+async fn task(
+    State(s): State<AppState>,
+    _: Admin,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if id != scan_task_id() {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(task_dto(&s)))
+}
+
+async fn run_task(
+    State(s): State<AppState>,
+    _: Admin,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    if id != scan_task_id() {
+        return Err(ApiError::NotFound);
+    }
+    let r = s.refresher.clone();
+    tokio::spawn(async move {
+        r.refresh_all().await;
+    });
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn stop_task(_: Admin, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    if id != scan_task_id() {
+        return Err(ApiError::NotFound);
+    }
+    // A scan finishes its current library; there's no cancel yet.
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ------------------------------------------------------------------- Items
+
+fn date(v: &Value) -> Option<chrono::NaiveDate> {
+    let s = v.as_str()?;
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|d| d.date_naive())
+        .ok()
+        .or_else(|| chrono::NaiveDate::parse_from_str(s.get(..10)?, "%Y-%m-%d").ok())
+}
+
+fn strings(v: &Value) -> Option<Value> {
+    let a = v.as_array()?;
+    Some(Value::Array(
+        a.iter()
+            .filter_map(|x| {
+                x.as_str()
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(Value::from)
+            })
+            .collect(),
+    ))
+}
+
+/// `POST /Items/{id}` from the metadata editor: a full `BaseItemDto`.
+async fn edit_item(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+    Path(id): Path<JfId>,
+    Json(b): Json<Value>,
+) -> ApiResult<StatusCode> {
+    let v = viewer(&auth, None)?;
+    let item = visible_item(&s, &v, id).await?;
+    let text = |k: &str| b.get(k).and_then(Value::as_str).map(str::to_owned);
+    let mut metadata = Map::new();
+    for key in ["Genres", "Tags", "Studios"] {
+        if let Some(list) = b.get(key).and_then(strings) {
+            metadata.insert(key.into(), list);
+        }
+    }
+    // Studios arrive as name/id pairs.
+    if let Some(st) = b.get("Studios").and_then(Value::as_array)
+        && st.iter().any(Value::is_object)
+    {
+        let names: Vec<Value> = st
+            .iter()
+            .filter_map(|x| x.get("Name").and_then(Value::as_str).map(Value::from))
+            .collect();
+        metadata.insert("Studios".into(), Value::Array(names));
+    }
+    if let Some(people) = b.get("People").and_then(Value::as_array) {
+        let people: Vec<Value> = people
+            .iter()
+            .filter_map(|p| {
+                let name = p.get("Name")?.as_str()?.trim();
+                (!name.is_empty()).then(|| {
+                    let mut o = json!({ "Name": name, "Type": p.get("Type").cloned().unwrap_or("Actor".into()) });
+                    if let Some(r) = p.get("Role").and_then(Value::as_str) {
+                        o["Role"] = r.into();
+                    }
+                    o
+                })
+            })
+            .collect();
+        metadata.insert("People".into(), Value::Array(people));
+    }
+    let provider_ids = b
+        .get("ProviderIds")
+        .and_then(Value::as_object)
+        .map(|o| {
+            o.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.trim().to_owned())))
+                .filter(|(_, v)| !v.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let u = MetadataUpdate {
+        name: text("Name").filter(|n| !n.trim().is_empty()),
+        original_title: text("OriginalTitle"),
+        forced_sort_name: text("ForcedSortName"),
+        overview: text("Overview"),
+        tagline: b
+            .get("Taglines")
+            .and_then(|t| t.get(0))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        official_rating: text("OfficialRating"),
+        community_rating: b.get("CommunityRating").and_then(Value::as_f64),
+        critic_rating: b.get("CriticRating").and_then(Value::as_f64),
+        production_year: b
+            .get("ProductionYear")
+            .and_then(Value::as_i64)
+            .and_then(|y| i32::try_from(y).ok()),
+        premiere_date: b.get("PremiereDate").and_then(date),
+        end_date: b.get("EndDate").and_then(date),
+        index_number: b
+            .get("IndexNumber")
+            .and_then(Value::as_i64)
+            .and_then(|y| i32::try_from(y).ok()),
+        parent_index_number: b
+            .get("ParentIndexNumber")
+            .and_then(Value::as_i64)
+            .and_then(|y| i32::try_from(y).ok()),
+        metadata,
+        provider_ids,
+        ..MetadataUpdate::default()
+    };
+    // The editor's choices win over existing locks, then become the locks.
+    let locks: Vec<String> = if b.get("LockData").and_then(Value::as_bool) == Some(true) {
+        vec!["All".into()]
+    } else {
+        b.get("LockedFields")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    s.db.set_locked_fields(item.id, &[]).await?;
+    s.db.apply_local_metadata(item.id, &u, None).await?;
+    s.db.set_locked_fields(item.id, &locks).await?;
+    if let Some(lib) = item.library_id {
+        s.hub.library_changed(lib, &[], &[item.id], &[]).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Only collections can be deleted: deleting media would remove files
+/// from disk, which this server never does.
+async fn delete_item(
+    State(s): State<AppState>,
+    Admin(auth): Admin,
+    Path(id): Path<JfId>,
+) -> ApiResult<StatusCode> {
+    let v = viewer(&auth, None)?;
+    let item = visible_item(&s, &v, id).await?;
+    if item.kind != ItemKind::BoxSet {
+        return Err(ApiError::BadRequest(
+            "only collections can be deleted; remove media files on disk instead".into(),
+        ));
+    }
+    s.db.delete_collection(id).await?;
+    if let Some(lib) = item.library_id {
+        s.hub.library_changed(lib, &[], &[], &[id]).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}

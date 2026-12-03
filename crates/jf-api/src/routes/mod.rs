@@ -1,3 +1,4 @@
+mod admin;
 mod branding;
 mod collections;
 mod images;
@@ -40,6 +41,7 @@ pub fn router() -> Router<AppState> {
         .merge(socket::router())
         .merge(collections::router())
         .merge(names::router())
+        .merge(admin::router())
         // Not implemented yet, but asked for by clients during setup and
         // login. Answer with "off" / "empty" rather than 404.
         .route("/quickconnect/enabled", get(|| async { axum::Json(false) }))

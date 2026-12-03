@@ -1000,3 +1000,127 @@ async fn admin_manages_users() {
     let (st, _) = h.call("GET", &format!("/Users/{kid}"), None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn dashboard_keys_devices_settings_tasks_and_editing() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    let h = Harness::new().await;
+
+    // API keys.
+    let (st, _) = h.call("POST", "/Auth/Keys?App=Sonarr", None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let keys = h.get("/Auth/Keys").await;
+    assert_eq!(keys["Items"][0]["AppName"], "Sonarr");
+    let key = keys["Items"][0]["AccessToken"].as_str().unwrap().to_owned();
+    let (st, _) = h
+        .call("GET", &format!("/System/Info?api_key={key}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h.call("DELETE", &format!("/Auth/Keys/{key}"), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(h.get("/Auth/Keys").await["TotalRecordCount"], 0);
+
+    // Devices: the harness's own login is one.
+    let devices = h.get("/Devices").await;
+    assert_eq!(devices["Items"][0]["Id"], "dev-1");
+    assert_eq!(devices["Items"][0]["LastUserName"], "admin");
+
+    // Server settings round-trip and update the server name.
+    let mut cfg = h.get("/System/Configuration").await;
+    cfg["ServerName"] = "kenmore".into();
+    cfg["EnableFolderView"] = true.into();
+    let (st, _) = h.call("POST", "/System/Configuration", Some(cfg)).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let cfg = h.get("/System/Configuration").await;
+    assert_eq!(
+        (
+            cfg["ServerName"].as_str(),
+            cfg["EnableFolderView"].as_bool()
+        ),
+        (Some("kenmore"), Some(true))
+    );
+    assert_eq!(h.get("/System/Info/Public").await["ServerName"], "kenmore");
+    let (st, _) = h
+        .call(
+            "POST",
+            "/System/Configuration/network",
+            Some(json!({"EnableHttps": false})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(
+        h.get("/System/Configuration/network").await["EnableHttps"],
+        false
+    );
+
+    // Library + the scan task.
+    let path = m.join("movies").to_string_lossy().replace('/', "%2F");
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Library/VirtualFolders?collectionType=movies&name=Movies&paths={path}&refreshLibrary=false"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let tasks = h.get("/ScheduledTasks").await;
+    let task = tasks[0]["Id"].as_str().unwrap().to_owned();
+    let (st, _) = h
+        .call("POST", &format!("/ScheduledTasks/Running/{task}"), None)
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let mut movies = Value::Null;
+    for _ in 0..100 {
+        movies = h.get("/Items?Recursive=true&IncludeItemTypes=Movie").await;
+        if movies["TotalRecordCount"] == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let id = movies["Items"][0]["Id"].as_str().unwrap().to_owned();
+
+    // The metadata editor.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Items/{id}"),
+            Some(json!({
+                "Id": id, "Name": "Alien (Director's Cut)", "Overview": "In space...",
+                "ProductionYear": 1979, "Genres": ["Horror", "Sci-Fi"],
+                "People": [{"Name": "Sigourney Weaver", "Type": "Actor", "Role": "Ripley"}],
+                "ProviderIds": {"Tmdb": "348"}, "LockData": true,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let item = h.get(&format!("/Users/{}/Items/{id}", h.user)).await;
+    assert_eq!(item["Name"], "Alien (Director's Cut)");
+    assert_eq!(item["Overview"], "In space...");
+    assert_eq!(item["Genres"], json!(["Horror", "Sci-Fi"]));
+    assert_eq!(item["People"][0]["Role"], "Ripley");
+    assert_eq!(item["ProviderIds"]["Tmdb"], "348");
+    assert_eq!(item["LockData"], true);
+
+    // Media can't be deleted; collections can.
+    let (st, _) = h.call("DELETE", &format!("/Items/{id}"), None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (_, c) = h
+        .call("POST", &format!("/Collections?Name=Set&Ids={id}"), None)
+        .await;
+    let c = c["Id"].as_str().unwrap().to_owned();
+    let (st, _) = h.call("DELETE", &format!("/Items/{c}"), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(
+        h.get(&format!("/Items/{id}")).await["Name"],
+        "Alien (Director's Cut)"
+    );
+
+    // Pages with nothing to show answer, not 404.
+    assert_eq!(h.get("/Plugins").await, json!([]));
+    assert_eq!(
+        h.get("/System/ActivityLog/Entries").await["TotalRecordCount"],
+        0
+    );
+}
