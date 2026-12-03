@@ -143,6 +143,7 @@ async fn imports_users_libraries_metadata_and_history() {
     let song = JfId::new_random();
     let movies_lib = JfId::new_random();
     let shows_lib = JfId::new_random();
+    let boxsets_lib = JfId::new_random();
     let alice = JfId::new_random();
     let bob = JfId::new_random();
     let person = JfId::new_random();
@@ -173,9 +174,10 @@ async fn imports_users_libraries_metadata_and_history() {
             g(bob)
         )),
         q(format!(
-            "INSERT INTO Preferences (Kind, Value, UserId) VALUES (5, '{}', '{}'),
+            "INSERT INTO Preferences (Kind, Value, UserId) VALUES (5, '{}|{}', '{}'),
                 (11, '{}|{}', '{}')",
             g(movies_lib),
+            g(boxsets_lib),
             g(bob),
             g(shows_lib),
             g(movies_lib),
@@ -198,7 +200,7 @@ async fn imports_users_libraries_metadata_and_history() {
                ('{}', 'MediaBrowser.Controller.Entities.CollectionFolder', '/config/root/default/Collections', 'Collections')",
             g(movies_lib),
             g(shows_lib),
-            g(JfId::new_random())
+            g(boxsets_lib)
         )),
         q(format!(
             "INSERT INTO BaseItems (Id, Type, Path, Name, Overview, OfficialRating, Genres,
@@ -492,6 +494,39 @@ async fn imports_users_libraries_metadata_and_history() {
     .await;
     assert!(bad.is_err());
     assert_eq!(db.user_count().await.unwrap(), 0);
+
+    // A prescan creates and scans the libraries ahead of time; the import
+    // then rescans them (picking up what changed) instead of creating them.
+    let sources_for_prescan = [
+        Source {
+            config_dir: cfg.clone(),
+            config_prefix: "/config".into(),
+            label: "video".into(),
+            path_map: Vec::new(),
+        },
+        Source {
+            config_dir: mcfg.clone(),
+            config_prefix: "/config".into(),
+            label: "music".into(),
+            path_map: Vec::new(),
+        },
+    ];
+    let pre = jf_import::prescan(&db, &refresher, &sources_for_prescan)
+        .await
+        .unwrap();
+    assert_eq!(pre[0], ("video".to_owned(), 2));
+    assert!(db.item(movie).await.unwrap().is_some(), "scanned ahead");
+    assert_eq!(db.user_count().await.unwrap(), 0);
+    // Added after the prescan: the import's rescan finds it.
+    touch(&media, "movies/Late (2026)/Late (2026).mkv", b"x");
+    let late = JfId::for_item(
+        ItemKind::Movie.type_full_name(),
+        media
+            .join("movies/Late (2026)/Late (2026).mkv")
+            .to_str()
+            .unwrap(),
+        false,
+    );
     let reports = import(
         &db,
         &refresher,
@@ -519,7 +554,16 @@ async fn imports_users_libraries_metadata_and_history() {
     .unwrap();
     let video = &reports[0].1;
     assert_eq!(video.users, 2);
-    assert_eq!((video.sessions, video.api_keys, video.libraries), (1, 1, 2));
+    assert_eq!(
+        (video.sessions, video.api_keys, video.libraries),
+        (1, 1, 0),
+        "libraries came from the prescan"
+    );
+    assert_eq!(db.libraries().await.unwrap().len(), 2);
+    assert!(
+        db.item(late).await.unwrap().is_some(),
+        "rescanned at import"
+    );
     assert_eq!(video.images, 1);
     assert_eq!(video.segments, 1);
     assert_eq!(video.play_events, 1);
@@ -529,6 +573,7 @@ async fn imports_users_libraries_metadata_and_history() {
     );
     assert_eq!((video.user_data_recovered, video.user_data_dropped), (2, 1));
     assert_eq!((video.playlists, video.playlist_items), (1, 1));
+    assert_eq!(video.playlist_entries_read, 1);
     let d = db.user_data(bob, &[episode]).await.unwrap();
     assert!(
         d[&episode].played && d[&episode].play_count == 3,
@@ -557,6 +602,14 @@ async fn imports_users_libraries_metadata_and_history() {
         ),
         (0, 1, 3),
         "same-named playlist merged into the video server's"
+    );
+    assert_eq!(
+        (
+            music.playlist_entries_read,
+            music.playlist_entries_already,
+            music.entries_unresolved
+        ),
+        (3, 0, 0)
     );
     let entries = db.playlist_entries(playlist).await.unwrap();
     assert_eq!(entries[0], (movie, movie), "from playlist.xml, by path");
@@ -592,7 +645,8 @@ async fn imports_users_libraries_metadata_and_history() {
     assert_eq!(b.policy["EnableAllFolders"], false);
     assert_eq!(
         b.policy["EnabledFolders"],
-        serde_json::json!([movies_lib.to_n()])
+        serde_json::json!([movies_lib.to_n(), jf_db::collections_folder_id().to_n()]),
+        "the old boxsets library becomes our collections folder"
     );
     assert!(db.user_by_id(carol).await.unwrap().is_some());
 

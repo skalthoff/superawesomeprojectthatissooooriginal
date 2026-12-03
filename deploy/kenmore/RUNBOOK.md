@@ -138,19 +138,34 @@ the changeover (and a full library refresh).
 The old servers keep running on their ports (8096 and 8097); jellyfin-rs
 runs on **8098** (`JF_PORT=8098` in `.env`). Nothing in NPM changes.
 
-**T1. Dry-run import against live copies.** The importer copies the DB files
-(and any `-wal`) to a temp dir before reading, so it is safe while the old
-servers run. A dry run writes nothing:
+**T0. Prescan the libraries.** Scanning ~183,000 music tracks takes about
+30 minutes, so do it ahead of time while the old servers run. It creates and
+scans the libraries only (no users, no history) into
+`/data/import-prescan.db`; every later import starts from it and only scans
+what changed:
 
 ```sh
 cd $STACK
 docker compose run --rm importer import \
+  --video /old/jellyfin --music /old/jellyfin-music --prescan
+```
+
+**T1. Dry-run import against live copies.** The importer copies the DB files
+(and any `-wal`) to a temp dir before reading, so it is safe while the old
+servers run. A dry run writes nothing (and keeps the prescan):
+
+```sh
+docker compose run --rm importer import \
   --video /old/jellyfin --music /old/jellyfin-music --dry-run
 ```
 
-Expect about 17 + 3 users (some may merge), ~38,000 played items and 325
-favourites. Anything it reports as unmatched is worth a look before the real
-day.
+With the prescan it should take a few minutes, not 33. Expect about 17 + 3
+users (some merge), and on the video server about 40,000 watch-state rows
+merged into ~13,300 (~12,700 played, ~120 favourites): Jellyfin keeps about
+three rows per user and item, one per data key. The collections and
+playlists lines show entries imported out of entries read; "entries naming
+no item" should be 0. Anything else reported as unmatched is worth a look
+before the real day.
 
 **T2. Real trial import and start.**
 
@@ -160,7 +175,8 @@ docker compose up -d jellyfin-rs
 docker compose ps                       # STATUS should become "(healthy)"
 ```
 
-The first scan reads every library but skips probing for imported items.
+The import uses the prescan and then deletes it (its libraries are now in
+the real database). The server's first scan skips probing for imported items.
 Watch it with `docker compose logs -f jellyfin-rs`.
 
 **T3. Try it.** Open `http://kenmore:8098` and sign in with an existing
@@ -187,11 +203,24 @@ account and password. Then check:
       Delete the temporary proxy host afterwards.
 
 To repeat the trial with fresh data:
-`docker compose down && sudo rm -rf /mnt/jellyfin-ssd/jellyfin-rs/data/* && docker compose run --rm importer`.
+`docker compose down && sudo rm -rf /mnt/jellyfin-ssd/jellyfin-rs/data/*`,
+then T0 and T2 again.
 
 ---
 
-## Changeover (about 30 minutes, everyone offline)
+## Changeover (about 10 minutes, everyone offline)
+
+**C0. Prescan (while the old servers still run, the hour before).** The trial
+import used up the earlier prescan, so make a new one beside the trial data:
+
+```sh
+cd $STACK
+docker compose run --rm importer import \
+  --video /old/jellyfin --music /old/jellyfin-music --prescan
+```
+
+About 30 minutes the first time; run it again just before C2 to catch up on
+anything added since (a minute or two).
 
 **C1. Check the proxy hosts are as expected.** In NPM: #5
 (jellyfin / home.jellyfin / plex.skalthoff.com) → `kenmore.skalthoff.com:8096`
@@ -227,9 +256,15 @@ sudo tar --exclude='*/cache/*' --exclude='*/transcodes/*' \
 **C4. Fresh import.**
 
 ```sh
-sudo rm -rf /mnt/jellyfin-ssd/jellyfin-rs/data/*   # drop the trial database
+# Drop the trial data but keep the prescan from C0.
+sudo find /mnt/jellyfin-ssd/jellyfin-rs/data -mindepth 1 -maxdepth 1 \
+  ! -name import-prescan.db -exec rm -rf {} +
 docker compose run --rm importer
 ```
+
+It should print `starting from the prescanned libraries` near the top and take
+a few minutes. Without a prescan it still works, it just scans everything
+(about 30 minutes).
 
 It must end with a summary and exit 0. If it fails, go to **Rollback**; nothing
 has changed yet.
