@@ -27,6 +27,8 @@ pub struct AppState {
     pub names_synced: Arc<std::sync::atomic::AtomicI64>,
     /// Video transcoding: encodes, the segment cache, the GPU.
     pub transcoder: jf_transcode::Transcoder,
+    /// Internet lyrics, unless turned off.
+    pub lrclib: Option<jf_music::lrclib::LrcLib>,
 }
 
 impl AppState {
@@ -68,7 +70,14 @@ impl AppState {
             hw,
             config.transcoding.clone(),
         );
+        let lrclib = (!config.lrclib_url.is_empty())
+            .then(|| jf_music::lrclib::LrcLib::new(&config.lrclib_url))
+            .and_then(|r| {
+                r.map_err(|e| tracing::warn!(error = %e, "LRCLIB client"))
+                    .ok()
+            });
         Ok(Self {
+            lrclib,
             transcoder,
             refresher,
             hub,

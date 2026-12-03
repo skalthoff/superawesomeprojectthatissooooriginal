@@ -392,10 +392,13 @@ pub async fn item_dtos(
         .filter(|i| is_music(i.kind))
         .map(|i| i.id)
         .collect();
-    let links = if music_ids.is_empty() {
-        HashMap::new()
+    let (links, stored_lyrics) = if music_ids.is_empty() {
+        (HashMap::new(), HashSet::new())
     } else {
-        state.db.links_for(&music_ids).await?
+        (
+            state.db.links_for(&music_ids).await?,
+            state.db.have_stored_lyrics(&music_ids).await?,
+        )
     };
     let libraries: HashMap<JfId, Option<String>> =
         if items.iter().any(|i| i.kind == ItemKind::CollectionFolder) {
@@ -489,6 +492,9 @@ pub async fn item_dtos(
 
         if is_music(item.kind) {
             music_fields(&mut v, item, links.get(&item.id), opts);
+            if stored_lyrics.contains(&item.id) {
+                v["HasLyrics"] = true.into();
+            }
             if let Some(aid) = item.album_id
                 && let Some(album) = lookup(aid)
             {

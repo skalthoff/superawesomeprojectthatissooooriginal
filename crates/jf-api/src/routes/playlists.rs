@@ -94,6 +94,27 @@ async fn editable(s: &AppState, v: &Viewer, id: JfId) -> ApiResult<(Item, Playli
     Ok((item, info))
 }
 
+/// The items with these ids. An empty list finds nothing (an empty id
+/// filter in an item query would match everything).
+async fn items_by_id(
+    s: &AppState,
+    ids: Vec<JfId>,
+    library_ids: Option<Vec<JfId>>,
+) -> ApiResult<HashMap<JfId, Item>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let (found, _) =
+        s.db.query_items(&ItemQuery {
+            ids,
+            include_hidden: true,
+            library_ids,
+            ..ItemQuery::default()
+        })
+        .await?;
+    Ok(found.into_iter().map(|i| (i.id, i)).collect())
+}
+
 /// Entries for `items`: the item's own id unless it is already in the
 /// playlist (or earlier in `items`), then a random one.
 async fn new_entries(
@@ -102,17 +123,17 @@ async fn new_entries(
     items: &[JfId],
     allow_duplicates: bool,
 ) -> ApiResult<Vec<NewPlaylistEntry>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
     let existing = s.db.playlist_entries(playlist).await?;
     let mut used: std::collections::HashSet<JfId> = existing.iter().map(|(e, _)| *e).collect();
     let present: std::collections::HashSet<JfId> = existing.iter().map(|(_, i)| *i).collect();
-    let (found, _) =
-        s.db.query_items(&ItemQuery {
-            ids: items.to_vec(),
-            include_hidden: true,
-            ..ItemQuery::default()
-        })
-        .await?;
-    let paths: HashMap<JfId, Option<String>> = found.into_iter().map(|i| (i.id, i.path)).collect();
+    let paths: HashMap<JfId, Option<String>> = items_by_id(s, items.to_vec(), None)
+        .await?
+        .into_iter()
+        .map(|(id, i)| (id, i.path))
+        .collect();
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for id in items {
@@ -223,14 +244,16 @@ async fn update(
     let (_, info) = editable(&s, &v, id).await?;
     let b = body_json(&body);
     let shares = shares_of(field(&b, "Users"));
-    // Only the owner shares.
-    if shares.is_some() && !(v.is_admin || v.user == info.owner_user_id) {
+    let is_public = field(&b, "IsPublic").and_then(Value::as_bool);
+    // Only the owner shares or publishes.
+    let sharing = shares.is_some() || is_public.is_some_and(|p| p != info.is_public);
+    if sharing && !(v.is_admin || v.user == info.owner_user_id) {
         return Err(ApiError::Forbidden);
     }
     s.db.update_playlist(
         id,
         field(&b, "Name").and_then(Value::as_str),
-        field(&b, "IsPublic").and_then(Value::as_bool),
+        is_public,
         shares.as_deref(),
     )
     .await?;
@@ -259,15 +282,7 @@ async fn items(
     visible(&s, &v, id).await?;
     let entries = s.db.playlist_entries(id).await?;
     let ids: Vec<JfId> = entries.iter().map(|(_, i)| *i).collect();
-    let (found, _) =
-        s.db.query_items(&ItemQuery {
-            ids,
-            include_hidden: true,
-            library_ids: v.libraries.clone(),
-            ..ItemQuery::default()
-        })
-        .await?;
-    let by_id: HashMap<JfId, Item> = found.into_iter().map(|i| (i.id, i)).collect();
+    let by_id = items_by_id(&s, ids, v.libraries.clone()).await?;
     let present: Vec<(JfId, &Item)> = entries
         .iter()
         .filter_map(|(e, i)| Some((*e, by_id.get(i)?)))
@@ -430,14 +445,7 @@ async fn sort(
         .and_then(Value::as_str)
         .is_some_and(|o| o.eq_ignore_ascii_case("descending"));
     let entries = s.db.playlist_entries(id).await?;
-    let (found, _) =
-        s.db.query_items(&ItemQuery {
-            ids: entries.iter().map(|(_, i)| *i).collect(),
-            include_hidden: true,
-            ..ItemQuery::default()
-        })
-        .await?;
-    let by_id: HashMap<JfId, Item> = found.into_iter().map(|i| (i.id, i)).collect();
+    let by_id = items_by_id(&s, entries.iter().map(|(_, i)| *i).collect(), None).await?;
     let first = |i: &Item, key: &str| -> String {
         i.metadata
             .get(key)
