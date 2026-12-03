@@ -79,27 +79,33 @@ async fn playback_info(
         }
         // Direct play, remux or transcode, from the client's profile.
         let info = match sid.parse::<JfId>() {
-            Ok(source_id) => {
-                s.db.item(source_id)
-                    .await?
-                    .and_then(|i| crate::item_dto::media_info(&i))
-                    .map(|m| (source_id, m))
-            }
+            Ok(source_id) => s.db.item(source_id).await?.and_then(|i| {
+                let m = crate::item_dto::media_info(&i)?;
+                Some((source_id, m, i.path))
+            }),
             Err(_) => None,
         };
-        let plan = info.and_then(|(source_id, m)| {
-            m.streams.iter().any(|st| st.kind == "Video").then(|| {
-                crate::routes::hls::plan_source(
-                    &s,
-                    &ask,
-                    &m,
-                    source_id,
-                    &token,
-                    &play_session,
-                    auth.client.device_id.as_deref(),
-                )
-            })
-        });
+        let mut plan = None;
+        if let Some((source_id, m, path)) = info
+            && m.streams.iter().any(|st| st.kind == "Video")
+        {
+            let remuxable = match &path {
+                Some(p) => crate::routes::hls::keyframes(&s, std::path::Path::new(p), &m)
+                    .await
+                    .is_some(),
+                None => false,
+            };
+            plan = Some(crate::routes::hls::plan_source(
+                &s,
+                &ask,
+                &m,
+                source_id,
+                &token,
+                &play_session,
+                auth.client.device_id.as_deref(),
+                remuxable,
+            ));
+        }
         let (method, out_container, hls) = match &plan {
             Some(p) if p.transcoding_url.is_some() => {
                 src["SupportsDirectPlay"] = false.into();

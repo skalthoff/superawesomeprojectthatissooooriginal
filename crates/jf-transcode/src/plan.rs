@@ -366,6 +366,24 @@ pub fn layout(info: &MediaInfo, segment_seconds: f64) -> Layout {
     Layout::new(duration.max(0.1), fps(info), segment_seconds)
 }
 
+/// The segment grid for a target: cut at the source's keyframes for a
+/// copy (which needs them), the fixed grid otherwise.
+#[must_use]
+pub fn layout_for(
+    t: &Target,
+    info: &MediaInfo,
+    keyframes: Option<&[f64]>,
+    segment_seconds: f64,
+) -> Layout {
+    match (&t.video, keyframes) {
+        (VideoTarget::Copy, Some(kf)) => {
+            let duration = info.run_time_ticks.unwrap_or(0) as f64 / 10_000_000.0;
+            Layout::keyframes(duration.max(0.1), kf, segment_seconds)
+        }
+        _ => layout(info, segment_seconds),
+    }
+}
+
 /// The levels on offer: the ladder for an encode, one level for a copy.
 #[must_use]
 pub fn levels(t: &Target, info: &MediaInfo, max_levels: usize) -> Vec<Level> {

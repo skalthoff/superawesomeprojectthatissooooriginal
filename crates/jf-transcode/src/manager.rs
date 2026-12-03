@@ -25,6 +25,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use crate::cache;
 use crate::command::{self, EncodeSpec, Tier, VideoOut, gpu_decodes};
 use crate::hw::Hardware;
+use crate::remux::Joiner;
 use crate::types::HdrHandling;
 
 /// How many segments ahead of the furthest request an encode may run
@@ -101,6 +102,9 @@ impl Stream {
     }
 }
 
+/// A file as it is now: path, size and modification time.
+type FileKey = (PathBuf, u64, u64);
+
 /// Who is asking: a play session (one player watching one thing).
 pub type Owner = str;
 
@@ -173,6 +177,8 @@ struct Inner {
     audio: Arc<Semaphore>,
     state: Mutex<State>,
     ids: AtomicU64,
+    /// Keyframe indexes by file (path, size, modification time).
+    keyframes: Mutex<HashMap<FileKey, Option<Arc<[f64]>>>>,
 }
 
 /// The transcoding service. Cheap to clone.
@@ -202,6 +208,7 @@ impl Transcoder {
                 cfg,
                 state: Mutex::new(State::default()),
                 ids: AtomicU64::new(1),
+                keyframes: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -231,6 +238,47 @@ impl Transcoder {
             &self.inner.audio,
         )
         .await
+    }
+
+    /// The video keyframes of a file, when its container has an index we
+    /// can read (Matroska): what a remux needs. Remembered per file.
+    pub async fn keyframes(
+        &self,
+        path: &Path,
+        container: Option<&str>,
+        video_index: i32,
+    ) -> Option<Arc<[f64]>> {
+        if !crate::keyframes::is_matroska(container) {
+            return None;
+        }
+        let meta = tokio::fs::metadata(path).await.ok()?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let key = (path.to_owned(), meta.len(), mtime);
+        if let Some(k) = self.inner.keyframes.lock().unwrap().get(&key) {
+            return k.clone();
+        }
+        let p = path.to_owned();
+        let found = tokio::task::spawn_blocking(move || {
+            crate::keyframes::matroska(&p, video_index)
+        })
+        .await
+        .ok()
+        .and_then(|r| {
+            r.map_err(|e| tracing::debug!(path = %path.display(), error = %e, "no keyframe index"))
+                .ok()
+        })
+        .flatten()
+        .map(Arc::<[f64]>::from);
+        let mut cache = self.inner.keyframes.lock().unwrap();
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(key, found.clone());
+        found
     }
 
     /// The best tier for this stream, ignoring load.
@@ -408,9 +456,8 @@ impl Transcoder {
         if n >= stream.spec.layout.count() {
             return Err(TranscodeError::OutOfRange(n));
         }
-        if matches!(stream.spec.video_out, VideoOut::Copy) {
-            // Copied video can only be cut at the source's own keyframes,
-            // which the fixed grid doesn't know about.
+        if matches!(stream.spec.video_out, VideoOut::Copy) && stream.spec.layout.cuts.is_none() {
+            // Copied video can only be cut at the source's own keyframes.
             return Err(TranscodeError::Failed(
                 "video copy needs a keyframe-based segment layout".into(),
             ));
@@ -549,6 +596,23 @@ impl Transcoder {
             return Ok(j);
         }
         tokio::fs::create_dir_all(&dir).await?;
+        let ext = stream.spec.container.extension();
+        let joiner = if matches!(stream.spec.video_out, VideoOut::Copy) {
+            let gops = command::gop_dir(&dir, n);
+            // Left over from a copy that was killed before cleaning up.
+            let _ = tokio::fs::remove_dir_all(&gops).await;
+            tokio::fs::create_dir_all(&gops).await?;
+            Some(Joiner::new(
+                &stream.spec.layout,
+                n,
+                gops,
+                dir.join(format!("job-{n}.m3u8")),
+                dir.clone(),
+                ext,
+            ))
+        } else {
+            None
+        };
         let args = command::build(&stream.spec, tier, &self.inner.hw.toolbox, n, &dir);
         tracing::info!(
             input = %stream.spec.input.display(),
@@ -581,12 +645,11 @@ impl Transcoder {
         });
         self.inner.state.lock().unwrap().jobs.push(job.clone());
         let me = self.clone();
-        let ext = stream.spec.container.extension();
         let count = stream.spec.layout.count();
         tokio::spawn({
             let job = job.clone();
             async move {
-                me.supervise(job, child, permit, ext, count).await;
+                me.supervise(job, child, permit, ext, count, joiner).await;
             }
         });
         Ok(job)
@@ -601,6 +664,7 @@ impl Transcoder {
         permit: Option<OwnedSemaphorePermit>,
         ext: &'static str,
         count: u32,
+        mut joiner: Option<Joiner>,
     ) {
         use tokio::io::AsyncReadExt;
         let mut stderr = child.stderr.take();
@@ -612,11 +676,29 @@ impl Transcoder {
             buf
         });
         let mut status = None;
+        let mut join_error = None;
         loop {
             tokio::select! {
                 s = child.wait() => { status = s.ok(); }
                 () = job.stopped.notified() => {}
                 () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            // A copy: join the GOPs written so far into segments.
+            if let Some(mut j) = joiner.take() {
+                let finished = status.is_some_and(|s: std::process::ExitStatus| s.success());
+                let (j, r) = tokio::task::spawn_blocking(move || {
+                    let r = j.step(finished);
+                    (j, r)
+                })
+                .await
+                .unwrap_or_else(|e| panic!("joining GOPs: {e}"));
+                joiner = Some(j);
+                if let Err(e) = r {
+                    tracing::error!(job = job.id, error = %e, "remux failed");
+                    join_error = Some(e);
+                    let _ = child.start_kill();
+                    status = child.wait().await.ok();
+                }
             }
             // Progress: everything up to `next` is on disk.
             let mut next = job.next.load(Ordering::Relaxed);
@@ -662,7 +744,9 @@ impl Transcoder {
         let stderr = err_task.await.unwrap_or_default();
         let stopped = job.stop.load(Ordering::Relaxed);
         let ok = stopped || status.is_some_and(|s| s.success());
-        let result = if ok {
+        let result = if let Some(e) = join_error {
+            Err(e)
+        } else if ok {
             Ok(())
         } else {
             let text = String::from_utf8_lossy(&stderr);
@@ -694,6 +778,9 @@ impl Transcoder {
             });
             if !others_same_start {
                 let _ = std::fs::remove_file(job.dir.join(format!("job-{}.m3u8", job.start)));
+                if joiner.is_some() {
+                    let _ = std::fs::remove_dir_all(command::gop_dir(&job.dir, job.start));
+                }
             }
         }
         *job.exit.lock().unwrap() = Some(result);

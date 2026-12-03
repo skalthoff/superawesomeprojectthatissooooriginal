@@ -249,6 +249,29 @@ async fn mkv_on_ios_gets_hls_with_levels_and_seekable_segments() {
     let plain: Value = serde_json::from_slice(&b).unwrap();
     assert!(plain["MediaSources"][0]["TranscodingUrl"].is_null());
 
+    // H.264 the client can play: the video is remuxed, cut at the MKV's
+    // keyframes (every 250 frames here), one level.
+    assert_eq!(src["SupportsDirectStream"], true, "{src}");
+    let master = h.text(&url).await;
+    let variants: Vec<&str> = master.lines().filter(|l| l.starts_with("hls1/")).collect();
+    assert_eq!(variants.len(), 1, "{master}");
+    let base = format!("/videos/{id}/");
+    let level = h.text(&format!("{base}{}", variants[0])).await;
+    let segs: Vec<&str> = level.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(segs.len(), 2, "{level}");
+    assert!(level.contains("#EXTINF:10.427"), "{level}");
+    for file in [
+        format!("init.mp4?{}", segs[0].split_once('?').unwrap().1),
+        segs[1].to_owned(),
+        segs[0].to_owned(),
+    ] {
+        let (st, body, _) = h.raw("GET", &format!("{base}hls1/0/{file}"), None).await;
+        assert_eq!(st, StatusCode::OK, "{file}");
+        assert!(!body.is_empty());
+    }
+
+    // The same without stream copy: encoded.
+    let url = url.replace("AllowVideoStreamCopy=true", "AllowVideoStreamCopy=false");
     // Master playlist: several levels, all advertising codecs.
     let master = h.text(&url).await;
     assert!(master.starts_with("#EXTM3U"));
