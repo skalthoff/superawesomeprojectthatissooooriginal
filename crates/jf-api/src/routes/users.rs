@@ -17,7 +17,12 @@ pub fn router() -> Router<AppState> {
         .route("/users/public", get(public_users))
         .route("/users/me", get(me))
         .route("/users", get(all_users))
-        .route("/users/{id}", get(user_by_id))
+        .route(
+            "/users/{id}",
+            get(user_by_id)
+                .post(crate::routes::user_admin::update_user)
+                .delete(crate::routes::user_admin::delete_user),
+        )
         .route("/sessions/logout", post(logout))
 }
 

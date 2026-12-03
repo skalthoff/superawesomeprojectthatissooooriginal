@@ -54,6 +54,9 @@ pub struct Config {
     pub scan_interval_minutes: u64,
     /// Internet metadata (TMDB, MusicBrainz, ...).
     pub metadata: MetadataConfig,
+    /// Find intros and credits in TV episodes after each scan (audio
+    /// fingerprints, on the CPU at low priority).
+    pub detect_segments: bool,
 }
 
 /// A credential: kept out of `Debug` output and logs.
@@ -135,6 +138,7 @@ impl Default for Config {
             probe_concurrency: 4,
             scan_interval_minutes: 12 * 60,
             metadata: MetadataConfig::default(),
+            detect_segments: true,
         }
     }
 }

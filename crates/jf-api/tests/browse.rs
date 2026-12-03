@@ -194,6 +194,19 @@ async fn libraries_browse_play_resume() {
         .await;
     assert_eq!(names(&movies), ["Alien", "Heat"]);
     assert_eq!(movies["TotalRecordCount"], 2);
+    // The alphabet picker counts what comes before a letter.
+    let before_h = h
+        .get(&format!(
+            "/Items?ParentId={movies_lib}&IncludeItemTypes=Movie&Recursive=true&NameLessThan=H&Limit=0&EnableTotalRecordCount=true"
+        ))
+        .await;
+    assert_eq!(before_h["TotalRecordCount"], 1);
+    let from_h = h
+        .get(&format!(
+            "/Items?ParentId={movies_lib}&IncludeItemTypes=Movie&Recursive=true&NameStartsWithOrGreater=H"
+        ))
+        .await;
+    assert_eq!(names(&from_h), ["Heat"]);
     let alien = &movies["Items"][0];
     assert_eq!(alien["ProductionYear"], 1979);
     let tag = alien["ImageTags"]["Primary"].as_str().unwrap().to_owned();
@@ -283,8 +296,25 @@ async fn libraries_browse_play_resume() {
         )
         .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
+    // A client that reports only some capabilities still lists the rest.
+    let (st, _) = h
+        .call(
+            "POST",
+            "/Sessions/Capabilities/Full",
+            Some(json!({"PlayableMediaTypes": ["Video"], "SupportedCommands": []})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
     let live = h.get("/Sessions").await;
     assert_eq!(live[0]["NowPlayingItem"]["Id"], e1);
+    assert_eq!(
+        live[0]["Capabilities"]["PlayableMediaTypes"],
+        json!(["Video"])
+    );
+    assert_eq!(
+        live[0]["Capabilities"]["SupportsPersistentIdentifier"],
+        true
+    );
     let (st, _) = h
         .call(
             "POST",
@@ -697,6 +727,104 @@ async fn playback_info_ranges_and_subtitles() {
 }
 
 #[tokio::test]
+async fn intros_and_credits_are_detected_and_served() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("ffmpeg not installed; skipping");
+        return;
+    }
+    let media = tempfile::tempdir().unwrap();
+    let season = media.path().join("tv/Show/Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    let make = |n: u64, pre: u32| {
+        let wav = jf_segments::test_audio::episode(media.path(), &format!("{n}.wav"), n, pre, 600);
+        let ok = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=16x16:r=1",
+            ])
+            .arg("-i")
+            .arg(&wav)
+            .args(["-shortest", "-c:v", "mpeg4", "-c:a", "flac"])
+            .arg(season.join(format!("Show - S01E0{n}.mkv")))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    };
+    // One episode first: nothing to compare it with yet.
+    make(1, 0);
+
+    let h = Harness::new().await;
+    let lib = h
+        .state
+        .db
+        .create_library(
+            "Shows",
+            Some("tvshows"),
+            &[media.path().join("tv").to_string_lossy().into_owned()],
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    h.state.refresher.refresh_library(lib.id).await.unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let detector = jf_segments::detector::Detector::new(
+        h.state.db.clone(),
+        std::path::Path::new("ffmpeg"),
+        cache.path(),
+    );
+    assert_eq!(detector.run_pass().await.unwrap(), 1);
+    let eps = h
+        .get("/Items?Recursive=true&IncludeItemTypes=Episode")
+        .await;
+    let e1 = eps["Items"][0]["Id"].as_str().unwrap().to_owned();
+    let segs = h.get(&format!("/MediaSegments/{e1}")).await;
+    assert_eq!(segs["TotalRecordCount"], 0);
+
+    // Two more arrive; the first episode gets its intro from them.
+    make(2, 40);
+    make(3, 60);
+    h.state.refresher.refresh_library(lib.id).await.unwrap();
+    assert_eq!(detector.run_pass().await.unwrap(), 1);
+    // Nothing left to do the second time.
+    assert_eq!(detector.run_pass().await.unwrap(), 0);
+    let segs = h.get(&format!("/MediaSegments/{e1}")).await;
+    assert_eq!(segs["Items"][0]["Type"], "Intro", "{segs}");
+
+    let eps = h
+        .get("/Items?Recursive=true&IncludeItemTypes=Episode&SortBy=IndexNumber")
+        .await;
+    let e2 = eps["Items"][1]["Id"].as_str().unwrap().to_owned();
+    let segs = h.get(&format!("/MediaSegments/{e2}")).await;
+    let items = segs["Items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{segs}");
+    let intro = &items[0];
+    assert_eq!(intro["Type"], "Intro");
+    assert_eq!(intro["ItemId"], e2.as_str());
+    let secs = |v: &Value| v.as_i64().unwrap() as f64 / 1e7;
+    assert!((secs(&intro["StartTicks"]) - 40.0).abs() < 2.0, "{intro}");
+    assert!((secs(&intro["EndTicks"]) - 70.0).abs() < 2.0, "{intro}");
+    assert_eq!(items[1]["Type"], "Outro");
+    let only = h
+        .get(&format!("/MediaSegments/{e2}?includeSegmentTypes=Outro"))
+        .await;
+    assert_eq!(only["TotalRecordCount"], 1);
+
+    let (_, info) = h
+        .call(
+            "POST",
+            &format!("/Items/{e2}/PlaybackInfo?UserId={}", h.user),
+            None,
+        )
+        .await;
+    assert_eq!(info["MediaSources"][0]["HasSegments"], true);
+}
+
+#[tokio::test]
 async fn collections_group_movies_and_show_as_a_view() {
     let media = tempfile::tempdir().unwrap();
     let m = media.path();
@@ -890,4 +1018,316 @@ async fn people_studios_and_search() {
 
 fn crate_name_id(kind: &str, name: &str) -> String {
     jf_db::name_id(kind.parse().unwrap(), name).to_string()
+}
+
+#[tokio::test]
+async fn admin_manages_users() {
+    let h = Harness::new().await;
+    // Create a user with a password, as the dashboard does.
+    let (st, u) = h
+        .call(
+            "POST",
+            "/Users/New",
+            Some(json!({"Name": "kid", "Password": "pw1"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{u}");
+    let kid = u["Id"].as_str().unwrap().to_owned();
+    assert_eq!(u["Policy"]["IsAdministrator"], false);
+    assert_eq!(u["HasPassword"], true);
+
+    // The kid signs in.
+    let login = |pw: &'static str| {
+        h.call(
+            "POST",
+            "/Users/AuthenticateByName",
+            Some(json!({"Username": "kid", "Pw": pw})),
+        )
+    };
+    let (st, _) = login("pw1").await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Policy: limit to no libraries, keep other fields.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users/{kid}/Policy"),
+            Some(json!({"EnableAllFolders": false, "EnabledFolders": []})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let u = h.get(&format!("/Users/{kid}")).await;
+    assert_eq!(u["Policy"]["EnableAllFolders"], false);
+    assert_eq!(u["Policy"]["IsAdministrator"], false);
+
+    // Settings, rename.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users/{kid}/Configuration"),
+            Some(json!({"SubtitleLanguagePreference": "eng", "HidePlayedInLatest": false})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users/{kid}"),
+            Some(json!({"Name": "Kiddo"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let u = h.get(&format!("/Users/{kid}")).await;
+    assert_eq!(u["Name"], "Kiddo");
+    assert_eq!(u["Configuration"]["SubtitleLanguagePreference"], "eng");
+    assert_eq!(u["Configuration"]["HidePlayedInLatest"], false);
+
+    // An admin resets a password; then sets a new one.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users/{kid}/Password"),
+            Some(json!({"NewPw": "pw2"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let login = |pw: &'static str| {
+        h.call(
+            "POST",
+            "/Users/AuthenticateByName",
+            Some(json!({"Username": "Kiddo", "Pw": pw})),
+        )
+    };
+    assert_eq!(login("pw1").await.0, StatusCode::UNAUTHORIZED);
+    let (st, signed_in) = login("pw2").await;
+    assert_eq!(st, StatusCode::OK);
+
+    // A reset signs the user out everywhere.
+    let device = Harness {
+        token: signed_in["AccessToken"].as_str().unwrap().to_owned(),
+        user: kid.to_string(),
+        state: h.state.clone(),
+        svc: h.svc.clone(),
+        _cache: tempfile::tempdir().unwrap(),
+    };
+    assert_eq!(
+        device.call("GET", "/Users/Me", None).await.0,
+        StatusCode::OK
+    );
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users/{kid}/Password"),
+            Some(json!({"ResetPassword": true})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(
+        device.call("GET", "/Users/Me", None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users/{kid}/Password"),
+            Some(json!({"NewPw": "pw2"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // The only admin can't remove their own admin rights or be deleted.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users/{}/Policy", h.user),
+            Some(json!({"IsAdministrator": false})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = h.call("DELETE", &format!("/Users/{}", h.user), None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Disabling signs the user out and blocks sign-in; deleting removes them.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users/{kid}/Policy"),
+            Some(json!({"IsDisabled": true})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_ne!(login("pw2").await.0, StatusCode::OK);
+    let (st, _) = h.call("DELETE", &format!("/Users/{kid}"), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = h.call("GET", &format!("/Users/{kid}"), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn dashboard_keys_devices_settings_tasks_and_editing() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    let h = Harness::new().await;
+
+    // API keys.
+    let (st, _) = h.call("POST", "/Auth/Keys?App=Sonarr", None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let keys = h.get("/Auth/Keys").await;
+    assert_eq!(keys["Items"][0]["AppName"], "Sonarr");
+    let key = keys["Items"][0]["AccessToken"].as_str().unwrap().to_owned();
+    let (st, _) = h
+        .call("GET", &format!("/System/Info?api_key={key}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h.call("DELETE", &format!("/Auth/Keys/{key}"), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(h.get("/Auth/Keys").await["TotalRecordCount"], 0);
+
+    // Devices: the harness's own login is one.
+    let devices = h.get("/Devices").await;
+    assert_eq!(devices["Items"][0]["Id"], "dev-1");
+    assert_eq!(devices["Items"][0]["LastUserName"], "admin");
+
+    // Server settings round-trip and update the server name.
+    let mut cfg = h.get("/System/Configuration").await;
+    cfg["ServerName"] = "kenmore".into();
+    cfg["EnableFolderView"] = true.into();
+    let (st, _) = h.call("POST", "/System/Configuration", Some(cfg)).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let cfg = h.get("/System/Configuration").await;
+    assert_eq!(
+        (
+            cfg["ServerName"].as_str(),
+            cfg["EnableFolderView"].as_bool()
+        ),
+        (Some("kenmore"), Some(true))
+    );
+    assert_eq!(h.get("/System/Info/Public").await["ServerName"], "kenmore");
+    let (st, _) = h
+        .call(
+            "POST",
+            "/System/Configuration/network",
+            Some(json!({"EnableHttps": false})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(
+        h.get("/System/Configuration/network").await["EnableHttps"],
+        false
+    );
+
+    // Library + the scan task.
+    let path = m.join("movies").to_string_lossy().replace('/', "%2F");
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Library/VirtualFolders?collectionType=movies&name=Movies&paths={path}&refreshLibrary=false"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let tasks = h.get("/ScheduledTasks").await;
+    let task = tasks[0]["Id"].as_str().unwrap().to_owned();
+    let (st, _) = h
+        .call("POST", &format!("/ScheduledTasks/Running/{task}"), None)
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let mut movies = Value::Null;
+    for _ in 0..100 {
+        movies = h.get("/Items?Recursive=true&IncludeItemTypes=Movie").await;
+        if movies["TotalRecordCount"] == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let id = movies["Items"][0]["Id"].as_str().unwrap().to_owned();
+
+    // Seerr signs in with an API key alone, no user.
+    let (st, _) = h.call("POST", "/Auth/Keys?App=Seerr", None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let seerr = Harness {
+        token: h.get("/Auth/Keys").await["Items"][0]["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        user: String::new(),
+        state: h.state.clone(),
+        svc: h.svc.clone(),
+        _cache: tempfile::tempdir().unwrap(),
+    };
+    assert_eq!(
+        seerr.get("/Library/MediaFolders").await["TotalRecordCount"],
+        1
+    );
+    assert_eq!(seerr.get("/Users").await[0]["Name"], "admin");
+    let found = seerr
+        .get(&format!("/Items?Ids={id}&Fields=ProviderIds,MediaSources"))
+        .await;
+    assert_eq!(found["Items"][0]["Id"], id.as_str());
+    assert!(found["Items"][0]["MediaSources"].is_array(), "{found}");
+
+    // The metadata editor.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Items/{id}"),
+            Some(json!({
+                "Id": id, "Name": "Alien (Director's Cut)", "Overview": "In space...",
+                "ProductionYear": 1979, "Genres": ["Horror", "Sci-Fi"],
+                "People": [{"Name": "Sigourney Weaver", "Type": "Actor", "Role": "Ripley"}],
+                "ProviderIds": {"Tmdb": "348"}, "LockData": true,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let item = h.get(&format!("/Users/{}/Items/{id}", h.user)).await;
+    assert_eq!(item["Name"], "Alien (Director's Cut)");
+    assert_eq!(item["Overview"], "In space...");
+    assert_eq!(item["Genres"], json!(["Horror", "Sci-Fi"]));
+    assert_eq!(item["People"][0]["Role"], "Ripley");
+    assert_eq!(item["ProviderIds"]["Tmdb"], "348");
+    assert_eq!(item["LockData"], true);
+
+    // Clearing a field or a provider id sticks.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Items/{id}"),
+            Some(json!({
+                "Id": id, "Name": "Alien (Director's Cut)", "ProductionYear": null,
+                "ProviderIds": {"Tmdb": ""}, "LockData": false,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let item = h.get(&format!("/Users/{}/Items/{id}", h.user)).await;
+    assert!(
+        item.get("ProductionYear").is_none_or(Value::is_null),
+        "{item}"
+    );
+    assert!(item["ProviderIds"].get("Tmdb").is_none(), "{item}");
+    assert_eq!(item["Overview"], "In space...");
+    assert_eq!(item["LockData"], false);
+
+    // Media can't be deleted; collections can.
+    let (st, _) = h.call("DELETE", &format!("/Items/{id}"), None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (_, c) = h
+        .call("POST", &format!("/Collections?Name=Set&Ids={id}"), None)
+        .await;
+    let c = c["Id"].as_str().unwrap().to_owned();
+    let (st, _) = h.call("DELETE", &format!("/Items/{c}"), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(
+        h.get(&format!("/Items/{id}")).await["Name"],
+        "Alien (Director's Cut)"
+    );
+
+    // Pages with nothing to show answer, not 404.
+    assert_eq!(h.get("/Plugins").await, json!([]));
+    assert_eq!(
+        h.get("/System/ActivityLog/Entries").await["TotalRecordCount"],
+        0
+    );
 }

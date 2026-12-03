@@ -13,6 +13,7 @@ path = "src/main.rs"
 jf-core.workspace = true
 jf-db.workspace = true
 jf-api.workspace = true
+jf-segments.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true

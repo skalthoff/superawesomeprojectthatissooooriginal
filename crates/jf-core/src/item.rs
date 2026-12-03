@@ -103,7 +103,7 @@ impl ItemKind {
             Self::UserView => "MediaBrowser.Controller.Entities.UserView",
             Self::Person => "MediaBrowser.Controller.Entities.Person",
             Self::Genre => "MediaBrowser.Controller.Entities.Genre",
-            Self::MusicGenre => "MediaBrowser.Controller.Entities.MusicGenre",
+            Self::MusicGenre => "MediaBrowser.Controller.Entities.Audio.MusicGenre",
             Self::Studio => "MediaBrowser.Controller.Entities.Studio",
         }
     }
