@@ -1,0 +1,73 @@
+client = "jellyfin-web"
+title = "Play a movie with subtitles and report progress"
+source = "jellyfin-web 12.4: playbackmanager (getPlaybackInfo, reportPlaybackStart/Progress/Stopped), htmlVideoPlayer"
+identity = 'MediaBrowser Client="Jellyfin Web", Device="Chrome", DeviceId="TW96aWxsYS81LjAgY29tcGF0", Version="12.4.0"'
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+
+[[step]]
+req = "POST /Items/${movie_id}/PlaybackInfo?UserId=${user_id}&StartTimeTicks=0&IsPlayback=true&AutoOpenLiveStream=true&MaxStreamingBitrate=140000000"
+save = { play_session = "PlaySessionId", source_id = "MediaSources.0.Id", container = "MediaSources.0.Container" }
+expect = { present = ["MediaSources.0.SupportsDirectPlay", "MediaSources.0.MediaStreams", "PlaySessionId"] }
+
+[step.json]
+DeviceProfile = { MaxStreamingBitrate = 140000000, MaxStaticBitrate = 100000000, MusicStreamingTranscodingBitrate = 384000, DirectPlayProfiles = [
+  { Container = "webm", Type = "Video", VideoCodec = "vp8,vp9,av1", AudioCodec = "vorbis,opus" },
+  { Container = "mp4,m4v", Type = "Video", VideoCodec = "h264,hevc,vp9,av1", AudioCodec = "aac,mp3,ac3,eac3,flac,opus" },
+  { Container = "mkv", Type = "Video", VideoCodec = "h264,hevc,vp9,av1", AudioCodec = "aac,mp3,ac3,eac3,flac,opus" },
+  { Container = "mp3", Type = "Audio" }, { Container = "flac", Type = "Audio" }, { Container = "m4a", AudioCodec = "aac", Type = "Audio" },
+], TranscodingProfiles = [
+  { Container = "ts", Type = "Audio", AudioCodec = "aac", Context = "Streaming", Protocol = "hls", MaxAudioChannels = "2", MinSegments = 1, BreakOnNonKeyFrames = true },
+  { Container = "mp4", Type = "Video", AudioCodec = "aac,mp3,ac3", VideoCodec = "hevc,h264", Context = "Streaming", Protocol = "hls", MaxAudioChannels = "2", MinSegments = 1, BreakOnNonKeyFrames = true },
+], ContainerProfiles = [], CodecProfiles = [
+  { Type = "Video", Codec = "h264", Conditions = [{ Condition = "LessThanEqual", Property = "VideoLevel", Value = "52", IsRequired = false }] },
+], SubtitleProfiles = [{ Format = "vtt", Method = "External" }, { Format = "ass", Method = "External" }, { Format = "ssa", Method = "External" }] }
+
+[[step]]
+name = "direct play stream"
+req = "GET /Videos/${movie_id}/stream.${container}?Static=true&mediaSourceId=${source_id}&deviceId=TW96aWxsYS81LjAgY29tcGF0&ApiKey=${token}"
+headers = { Range = "bytes=0-" }
+expect = { content_type = "video/", min_bytes = 1000 }
+
+[[step]]
+name = "subtitles as WebVTT"
+req = "GET /Videos/${movie_id}/${source_id}/Subtitles/${movie_sub_index}/0/Stream.vtt?ApiKey=${token}"
+expect = { content_type = "text/vtt", min_bytes = 20 }
+
+[[step]]
+name = "report start"
+req = "POST /Sessions/Playing"
+json = { ItemId = "${movie_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 0, IsPaused = false, IsMuted = false, CanSeek = true, PlayMethod = "DirectPlay", RepeatMode = "RepeatNone", PlaybackOrder = "Default", VolumeLevel = 100, AudioStreamIndex = 1, SubtitleStreamIndex = -1, NowPlayingQueue = [{ Id = "${movie_id}", PlaylistItemId = "playlistItem0" }], PlaylistItemId = "playlistItem0" }
+
+[[step]]
+name = "report progress"
+req = "POST /Sessions/Playing/Progress"
+json = { ItemId = "${movie_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 30000000, IsPaused = false, CanSeek = true, PlayMethod = "DirectPlay", EventName = "timeupdate", RepeatMode = "RepeatNone", PlaybackOrder = "Default" }
+
+[[step]]
+name = "now playing on the dashboard"
+req = "GET /Sessions?ActiveWithinSeconds=960"
+expect = { present = ["[NowPlayingItem.Id=${movie_id}].PlayState.PositionTicks"] }
+
+[[step]]
+name = "report pause"
+req = "POST /Sessions/Playing/Progress"
+json = { ItemId = "${movie_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 40000000, IsPaused = true, CanSeek = true, PlayMethod = "DirectPlay", EventName = "pause" }
+
+[[step]]
+name = "report stopped"
+req = "POST /Sessions/Playing/Stopped"
+json = { ItemId = "${movie_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 40000000 }
+
+[[step]]
+name = "watched after stopping"
+req = "GET /Items/${movie_id}?userId=${user_id}"
+why = "a film shorter than five minutes counts as watched once played (Jellyfin's MinResumeDurationSeconds)"
+expect = { equals = { "UserData.Played" = true, "UserData.PlaybackPositionTicks" = 0 } }
+
+[[step]]
+name = "reset watched"
+req = "DELETE /UserPlayedItems/${movie_id}?userId=${user_id}"

@@ -1,0 +1,88 @@
+# Jellyfin Web 12.4 (also the shell of the iOS app, the Android app, webOS
+# and Jellyfin Media Player): the login page, then the home screen.
+client = "jellyfin-web"
+title = "Log in and load the home screen"
+source = "jellyfin-web 12.4: apiclient connect flow, home sections (resume, next up, latest per library)"
+identity = 'MediaBrowser Client="Jellyfin Web", Device="Chrome", DeviceId="TW96aWxsYS81LjAgY29tcGF0", Version="12.4.0"'
+
+[[step]]
+req = "GET /System/Info/Public"
+why = "server picker / connect"
+expect = { present = ["Id", "Version", "ServerName"] }
+
+[[step]]
+req = "GET /Branding/Configuration"
+why = "login disclaimer"
+
+[[step]]
+req = "GET /QuickConnect/Enabled"
+why = "shows the Quick Connect button"
+
+[[step]]
+req = "GET /Users/Public"
+why = "user tiles on the login page"
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+expect = { present = ["User.Policy", "User.Configuration", "SessionInfo.Id", "ServerId"] }
+
+[[step]]
+req = "GET /Users/Me"
+expect = { present = ["Id", "Configuration.OrderedViews", "Policy.EnableMediaPlayback"] }
+
+[[step]]
+req = "GET /System/Info"
+
+[[step]]
+req = "POST /Sessions/Capabilities/Full"
+why = "registers what the browser can play and which remote commands it supports"
+json = { PlayableMediaTypes = ["Audio", "Video"], SupportedCommands = ["MoveUp", "MoveDown", "MoveLeft", "MoveRight", "PageUp", "PageDown", "Select", "Back", "ToggleFullscreen", "GoHome", "GoToSettings", "SetVolume", "Mute", "Unmute", "ToggleMute", "DisplayContent", "Play", "PlayState", "PlayNext", "PlayMediaSource", "SetAudioStreamIndex", "SetSubtitleStreamIndex", "SetMaxStreamingBitrate", "DisplayMessage", "SetRepeatMode", "SetShuffleQueue"], SupportsMediaControl = true }
+
+[[step]]
+req = "GET /DisplayPreferences/usersettings?userId=${user_id}&client=emby"
+why = "home section order and theme"
+expect = { present = ["CustomPrefs"] }
+
+[[step]]
+req = "GET /UserViews?userId=${user_id}"
+expect = { min_items = { Items = 3 } }
+
+[[step]]
+name = "resume video"
+req = "GET /UserItems/Resume?userId=${user_id}&Limit=12&Recursive=true&Fields=PrimaryImageAspectRatio&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb&EnableTotalRecordCount=false&MediaTypes=Video"
+
+[[step]]
+name = "resume audio"
+req = "GET /UserItems/Resume?userId=${user_id}&Limit=12&Recursive=true&Fields=PrimaryImageAspectRatio&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb&EnableTotalRecordCount=false&MediaTypes=Audio"
+
+[[step]]
+name = "latest movies"
+req = "GET /Items/Latest?userId=${user_id}&Limit=16&Fields=PrimaryImageAspectRatio,Path&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb&ParentId=${movies_view}"
+expect = { min_items = { "" = 2 } }
+
+[[step]]
+name = "latest episodes"
+req = "GET /Items/Latest?userId=${user_id}&Limit=16&Fields=PrimaryImageAspectRatio,Path&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb&ParentId=${tv_view}"
+expect = { min_items = { "" = 1 } }
+
+[[step]]
+name = "latest music"
+req = "GET /Items/Latest?userId=${user_id}&Limit=16&Fields=PrimaryImageAspectRatio,Path&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb&ParentId=${music_view}"
+expect = { min_items = { "" = 1 } }
+
+[[step]]
+req = "GET /Shows/NextUp?userId=${user_id}&Limit=24&Fields=PrimaryImageAspectRatio,DateCreated,Path,MediaSourceCount&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Banner,Thumb&EnableTotalRecordCount=false&DisableFirstEpisode=false&EnableResumable=false&EnableRewatching=false"
+
+[[step]]
+name = "movie poster card"
+req = "GET /Items/${movie_id}/Images/Primary?fillHeight=446&fillWidth=297&quality=96"
+expect = { content_type = "image/", min_bytes = 100 }
+
+[[step]]
+name = "websocket"
+req = "GET /socket?ApiKey=${token}&deviceId=TW96aWxsYS81LjAgY29tcGF0"
+why = "live updates and remote control; the page works without it but goes stale"
+headers = { Connection = "Upgrade", Upgrade = "websocket", Sec-WebSocket-Version = "13", Sec-WebSocket-Key = "dGhlIHNhbXBsZSBub25jZQ==" }
+expect = { status = 101 }

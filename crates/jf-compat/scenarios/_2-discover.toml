@@ -1,0 +1,61 @@
+# Find the ids of the fixture items so client scenarios can refer to them.
+# Queries go by type and sort order, not by id, so this also works on a
+# server that was set up by hand.
+client = "setup"
+title = "Find fixture item ids"
+identity = 'MediaBrowser Client="Jellyfin Web", Device="Firefox", DeviceId="compat-setup", Version="12.4.0"'
+
+[[step]]
+req = "GET /System/Info/Public"
+save = { product = "ProductName", version = "Version", server_id = "Id" }
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+
+[[step]]
+req = "GET /UserViews?userId=${user_id}"
+save = { movies_view = "Items[CollectionType=movies].Id", tv_view = "Items[CollectionType=tvshows].Id", music_view = "Items[CollectionType=music].Id" }
+
+[[step]]
+name = "movies"
+req = "GET /Items?userId=${user_id}&Recursive=true&IncludeItemTypes=Movie&SortBy=SortName&SortOrder=Ascending"
+save = { movie_id = "Items.0.Id", movie2_id = "Items.1.Id" }
+
+[[step]]
+name = "series"
+req = "GET /Items?userId=${user_id}&Recursive=true&IncludeItemTypes=Series"
+save = { series_id = "Items.0.Id" }
+
+[[step]]
+name = "seasons"
+req = "GET /Shows/${series_id}/Seasons?userId=${user_id}"
+retry_secs = 60
+save = { season_id = "Items.0.Id" }
+
+[[step]]
+name = "episodes"
+req = "GET /Shows/${series_id}/Episodes?userId=${user_id}&seasonId=${season_id}"
+save = { episode_id = "Items.0.Id", episode2_id = "Items.1.Id" }
+
+[[step]]
+name = "albums"
+req = "GET /Items?userId=${user_id}&Recursive=true&IncludeItemTypes=MusicAlbum"
+save = { album_id = "Items.0.Id" }
+
+[[step]]
+name = "album artists"
+req = "GET /Artists/AlbumArtists?userId=${user_id}"
+save = { artist_id = "Items.0.Id" }
+
+[[step]]
+name = "tracks"
+req = "GET /Items?userId=${user_id}&ParentId=${album_id}&SortBy=ParentIndexNumber,IndexNumber,SortName"
+save = { track_id = "Items.0.Id", track2_id = "Items.1.Id" }
+expect = { equals = { "Items.0.Name" = "First Song" } }
+
+[[step]]
+name = "movie media source"
+req = "GET /Items/${movie_id}?userId=${user_id}"
+save = { movie_source_id = "MediaSources.0.Id", movie_sub_index = "MediaStreams[Type=Subtitle].Index" }

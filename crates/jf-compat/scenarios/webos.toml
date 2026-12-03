@@ -1,0 +1,55 @@
+# Jellyfin for LG webOS: jellyfin-web packaged as a TV app. The TV's media
+# pipeline plays MKV/H.264 directly and wants subtitles as separate files.
+client = "webos"
+title = "Log in and play on an LG TV"
+source = "jellyfin-webos 1.2: webOS NativeShell and device profile; jellyfin-web 12.4 for the UI"
+identity = 'MediaBrowser Client="Jellyfin for WebOS", Device="LG Smart TV", DeviceId="d2Vib3MtY29tcGF0", Version="1.2.2"'
+
+[[step]]
+req = "GET /System/Info/Public"
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+
+[[step]]
+req = "POST /Sessions/Capabilities/Full"
+json = { PlayableMediaTypes = ["Audio", "Video"], SupportedCommands = ["MoveUp", "MoveDown", "MoveLeft", "MoveRight", "Select", "Back", "GoHome", "DisplayContent", "Play", "PlayState", "PlayNext", "PlayMediaSource", "SetAudioStreamIndex", "SetSubtitleStreamIndex", "DisplayMessage"], SupportsMediaControl = true }
+
+[[step]]
+req = "GET /DisplayPreferences/usersettings?userId=${user_id}&client=emby"
+
+[[step]]
+req = "GET /UserViews?userId=${user_id}"
+
+[[step]]
+name = "latest movies"
+req = "GET /Items/Latest?userId=${user_id}&Limit=16&Fields=PrimaryImageAspectRatio,Path&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb&ParentId=${movies_view}"
+
+[[step]]
+req = "POST /Items/${movie_id}/PlaybackInfo?UserId=${user_id}&StartTimeTicks=0&IsPlayback=true&AutoOpenLiveStream=true&MaxStreamingBitrate=120000000"
+save = { play_session = "PlaySessionId", source_id = "MediaSources.0.Id" }
+expect = { equals = { "MediaSources.0.SupportsDirectPlay" = true } }
+json = { DeviceProfile = { MaxStreamingBitrate = 120000000, DirectPlayProfiles = [{ Container = "mkv,mp4,m4v,mov,ts,webm", Type = "Video", VideoCodec = "h264,hevc,vp9,av1", AudioCodec = "aac,ac3,eac3,mp3,opus,flac,vorbis" }, { Container = "mp3,flac,m4a,ogg,wav", Type = "Audio" }], TranscodingProfiles = [{ Container = "ts", Type = "Video", VideoCodec = "h264,hevc", AudioCodec = "aac,ac3", Context = "Streaming", Protocol = "hls", MinSegments = 1, BreakOnNonKeyFrames = true }], SubtitleProfiles = [{ Format = "vtt", Method = "External" }, { Format = "srt", Method = "External" }] } }
+
+[[step]]
+name = "stream"
+req = "GET /Videos/${movie_id}/stream.mkv?Static=true&mediaSourceId=${source_id}&deviceId=d2Vib3MtY29tcGF0&ApiKey=${token}"
+headers = { Range = "bytes=0-" }
+expect = { min_bytes = 1000 }
+
+[[step]]
+name = "subtitles as SRT"
+req = "GET /Videos/${movie_id}/${source_id}/Subtitles/${movie_sub_index}/0/Stream.srt?ApiKey=${token}"
+expect = { min_bytes = 20 }
+
+[[step]]
+name = "report start"
+req = "POST /Sessions/Playing"
+json = { ItemId = "${movie_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 0, CanSeek = true, IsPaused = false, PlayMethod = "DirectPlay" }
+
+[[step]]
+name = "report stopped"
+req = "POST /Sessions/Playing/Stopped"
+json = { ItemId = "${movie_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 0 }

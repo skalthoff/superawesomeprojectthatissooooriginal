@@ -37,6 +37,7 @@ client work. No libraries or playback yet.
 | `jf-service` | Background work: scan, read local metadata, probe; periodic rescans |
 | `jf-api` | axum routes matching Jellyfin's paths and JSON |
 | `jf-server` | The `jellyfin-rs` binary |
+| `jf-compat` | Client compatibility tests (not part of the server; see below) |
 
 Dependencies only point down that list: the API calls the database, never
 the other way round. All `unsafe` code is forbidden workspace-wide.
@@ -90,6 +91,29 @@ cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+## Client compatibility tests
+
+`crates/jf-compat` replays, request by request, what the apps used on
+kenmore send: Jellyfin Web (also the shell of the iOS, Android and webOS
+apps), Android TV, Jellify and Seerr. Each file in
+`crates/jf-compat/scenarios/` is one task in one app (log in and load home,
+play a movie, browse an album…). Every JSON response is also checked against
+Jellyfin 12.4's OpenAPI schema with the decoding rules of the official Kotlin
+SDK, which Android TV and the Android app use: a missing non-null field or a
+wrong type there crashes the app, so it fails the test.
+
+- `cargo test -p jf-compat` runs the scenarios against jellyfin-rs on a
+  generated fixture library (ffmpeg needed). Steps that do not work yet are
+  listed in `crates/jf-compat/known-gaps.toml`; anything else failing is a
+  regression. After implementing an endpoint, refresh the list with
+  `JF_COMPAT_BLESS=1 cargo test -p jf-compat --test clients`. The report is
+  written to `target/tmp/compat-report.md`.
+- CI also runs every scenario against real Jellyfin 12.4 (Docker), where all
+  steps must pass. That keeps the scenarios honest.
+- To check any server by hand:
+  `cargo run -p jf-compat -- --url http://host:8096 --media /tmp/jf-media --server-media /media`
+  (a fresh server: the first scenario runs the setup wizard).
 
 ## License
 
