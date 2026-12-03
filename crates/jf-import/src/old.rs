@@ -1,6 +1,6 @@
 //! Reading a Jellyfin 10.11+ server's database (EF Core schema), read-only.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -16,6 +16,12 @@ use crate::{OldItem, parse_date};
 /// An open old server.
 pub struct OldServer {
     pool: SqlitePool,
+    /// Columns of each table, so a fork or a newer release with a column
+    /// added or dropped still imports: missing columns read as NULL and
+    /// missing tables as empty.
+    schema: HashMap<String, HashSet<String>>,
+    /// The copies of the databases being read; removed on drop.
+    snapshot: tempfile::TempDir,
 }
 
 /// A library found in the old server's config.
@@ -60,6 +66,115 @@ pub(crate) struct OldPlayback {
     pub seconds: i64,
 }
 
+/// A playlist as Jellyfin stores it: a `Playlist` item whose `Data` JSON
+/// holds the entries and sharing.
+#[derive(Debug, Clone)]
+#[expect(dead_code, reason = "sharing fields are used by the playlist import")]
+pub(crate) struct OldPlaylist {
+    pub id: JfId,
+    pub name: String,
+    pub owner: Option<JfId>,
+    /// `Audio`, `Video`, or None when mixed or unknown.
+    pub media_type: Option<String>,
+    pub is_public: bool,
+    /// `(user, can_edit)`.
+    pub shares: Vec<(JfId, bool)>,
+    pub created: Option<DateTime<Utc>>,
+    /// Entries in order: the item id when stored, and the path.
+    pub entries: Vec<(Option<JfId>, Option<String>)>,
+}
+
+/// The `<Path>` values of an old `playlist.xml` or `collection.xml`, in
+/// order.
+fn xml_paths(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(i) = rest.find("<Path>") {
+        rest = &rest[i + 6..];
+        let Some(j) = rest.find("</Path>") else { break };
+        let v = rest[..j]
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&");
+        if !v.trim().is_empty() {
+            out.push(v.trim().to_owned());
+        }
+        rest = &rest[j..];
+    }
+    out
+}
+
+/// Read a playlist's `Data` JSON.
+pub(crate) fn parse_playlist(
+    id: JfId,
+    name: String,
+    created: Option<DateTime<Utc>>,
+    data: &str,
+) -> Option<OldPlaylist> {
+    let v: Value = serde_json::from_str(data).ok()?;
+    let gid = |v: &Value| v.as_str().and_then(|s| s.parse::<JfId>().ok());
+    let entries = v
+        .get("LinkedChildren")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|c| {
+                    let item = c
+                        .get("ItemId")
+                        .and_then(gid)
+                        .or_else(|| c.get("LibraryItemId").and_then(gid))
+                        .filter(|i| *i != JfId::nil());
+                    let path = c
+                        .get("Path")
+                        .and_then(Value::as_str)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_owned);
+                    (item, path)
+                })
+                .filter(|(i, p)| i.is_some() || p.is_some())
+                .collect()
+        })
+        .unwrap_or_default();
+    let shares = v
+        .get("Shares")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| {
+                    Some((
+                        s.get("UserId").and_then(gid)?,
+                        s.get("CanEdit").and_then(Value::as_bool).unwrap_or(false),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let media_type = v
+        .get("PlaylistMediaType")
+        .or_else(|| v.get("MediaType"))
+        .and_then(Value::as_str)
+        .filter(|t| matches!(*t, "Audio" | "Video"))
+        .map(str::to_owned);
+    Some(OldPlaylist {
+        id,
+        name,
+        owner: v
+            .get("OwnerUserId")
+            .and_then(gid)
+            .filter(|i| *i != JfId::nil()),
+        media_type,
+        is_public: v
+            .get("OpenAccess")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        shares,
+        created,
+        entries,
+    })
+}
+
 /// A JSON object under construction.
 type Obj = Map<String, Value>;
 /// Preferences that belong in the policy and in the configuration.
@@ -86,15 +201,128 @@ fn split(s: Option<String>) -> Vec<String> {
     .unwrap_or_default()
 }
 
-async fn open_ro(path: &Path) -> Result<Pool, sqlx::Error> {
-    let opts = SqliteConnectOptions::new()
-        .filename(path)
-        .read_only(true)
-        .immutable(true);
+/// Copy a database, with its `-wal` and `-shm` files, into `dir` and open
+/// the copy read-only.
+///
+/// Opening the original in place would either miss changes still in the
+/// WAL (immutable mode) or need write access to the folder to replay it.
+/// A copy sees exactly what the old server last committed and can't touch
+/// its files.
+async fn open_snapshot(path: &Path, dir: &Path) -> Result<Pool, sqlx::Error> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| sqlx::Error::Configuration("database path has no file name".into()))?;
+    let copy = dir.join(name);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut from = path.as_os_str().to_owned();
+        from.push(suffix);
+        let mut to = copy.as_os_str().to_owned();
+        to.push(suffix);
+        let from = std::path::PathBuf::from(from);
+        if suffix.is_empty() || from.is_file() {
+            std::fs::copy(&from, std::path::PathBuf::from(to)).map_err(|e| {
+                sqlx::Error::Configuration(format!("copying {}: {e}", from.display()).into())
+            })?;
+        }
+    }
+    // Opened read-write so SQLite can fold the copied WAL in; only the
+    // copy is touched.
+    let opts = SqliteConnectOptions::new().filename(&copy);
     SqlitePoolOptions::new()
-        .max_connections(2)
+        .max_connections(1)
         .connect_with(opts)
         .await
+}
+
+/// Every table's column names.
+async fn read_schema(pool: &Pool) -> Result<HashMap<String, HashSet<String>>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT m.name AS t, p.name AS c
+         FROM sqlite_master m JOIN pragma_table_info(m.name) p
+         WHERE m.type = 'table'",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut out: HashMap<String, HashSet<String>> = HashMap::new();
+    for r in rows {
+        out.entry(r.try_get("t")?)
+            .or_default()
+            .insert(r.try_get("c")?);
+    }
+    Ok(out)
+}
+
+/// A select list for `table` (aliased `alias` when not empty), reading
+/// missing columns as NULL.
+fn select_list(
+    schema: &HashMap<String, HashSet<String>>,
+    table: &str,
+    alias: &str,
+    cols: &[&str],
+) -> String {
+    let have = schema.get(table);
+    let prefix = if alias.is_empty() {
+        String::new()
+    } else {
+        format!("{alias}.")
+    };
+    cols.iter()
+        .map(|c| {
+            if have.is_some_and(|h| h.contains(*c)) {
+                format!("{prefix}\"{c}\" AS \"{c}\"")
+            } else {
+                tracing::warn!(
+                    table,
+                    column = c,
+                    "column missing in old database; read as empty"
+                );
+                format!("NULL AS \"{c}\"")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The `Users` columns the import reads.
+const USER_COLUMNS: &[&str] = &[
+    "Id",
+    "Username",
+    "Password",
+    "LastLoginDate",
+    "LastActivityDate",
+    "MaxParentalRatingScore",
+    "MaxParentalRatingSubScore",
+    "RemoteClientBitrateLimit",
+    "LoginAttemptsBeforeLockout",
+    "MaxActiveSessions",
+    "InvalidLoginAttemptCount",
+    "SyncPlayAccess",
+    "AuthenticationProviderId",
+    "PasswordResetProviderId",
+    "EnableUserPreferenceAccess",
+    "PlayDefaultAudioTrack",
+    "DisplayMissingEpisodes",
+    "DisplayCollectionsView",
+    "EnableLocalPassword",
+    "HidePlayedInLatest",
+    "RememberAudioSelections",
+    "RememberSubtitleSelections",
+    "EnableNextEpisodeAutoPlay",
+    "SubtitleLanguagePreference",
+    "AudioLanguagePreference",
+    "CastReceiverId",
+    "SubtitleMode",
+    "EnableAutoLogin",
+    "MustUpdatePassword",
+];
+
+/// A wall-clock time in `tz`, as UTC.
+fn local_date(s: &str, tz: chrono_tz::Tz) -> Option<DateTime<Utc>> {
+    use chrono::TimeZone;
+    let t = parse_date(s)?;
+    tz.from_local_datetime(&t.naive_utc())
+        .earliest()
+        .map(|t| t.with_timezone(&Utc))
 }
 
 /// Upstream's `PermissionKind`, in order.
@@ -202,8 +430,42 @@ impl OldServer {
     /// # Errors
     /// If the database can't be opened.
     pub async fn open(config_dir: &Path) -> Result<Self, sqlx::Error> {
-        let pool = open_ro(&config_dir.join("data").join("jellyfin.db")).await?;
-        Ok(Self { pool })
+        let snapshot = tempfile::tempdir()
+            .map_err(|e| sqlx::Error::Configuration(format!("temporary folder: {e}").into()))?;
+        let pool = open_snapshot(
+            &config_dir.join("data").join("jellyfin.db"),
+            snapshot.path(),
+        )
+        .await?;
+        let schema = read_schema(&pool).await?;
+        Ok(Self {
+            pool,
+            schema,
+            snapshot,
+        })
+    }
+
+    /// `SELECT cols FROM table tail`, tolerating a missing table (no rows)
+    /// or missing columns (NULL).
+    async fn select(
+        &self,
+        table: &str,
+        cols: &[&str],
+        tail: &str,
+    ) -> Result<Vec<sqlx::sqlite::SqliteRow>, sqlx::Error> {
+        if !self.schema.contains_key(table) {
+            tracing::warn!(table, "table missing in old database; skipped");
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {} FROM \"{table}\" {tail}",
+            select_list(&self.schema, table, "", cols)
+        );
+        sqlx::query(&sql).fetch_all(&self.pool).await
+    }
+
+    fn has_table(&self, table: &str) -> bool {
+        self.schema.contains_key(table)
     }
 
     pub async fn close(self) {
@@ -212,32 +474,41 @@ impl OldServer {
 
     pub(crate) async fn users(&self) -> Result<Vec<ImportedUser>, sqlx::Error> {
         let mut perms: HashMap<JfId, Map<String, Value>> = HashMap::new();
-        for row in
-            sqlx::query("SELECT UserId, Kind, Value FROM Permissions WHERE UserId IS NOT NULL")
-                .fetch_all(&self.pool)
-                .await?
+        for row in self
+            .select(
+                "Permissions",
+                &["UserId", "Kind", "Value"],
+                "WHERE UserId IS NOT NULL",
+            )
+            .await?
         {
             let (Some(u), Some(k)) = (
                 id(row.try_get("UserId")?),
-                named(&PERMISSIONS, row.try_get("Kind")?),
+                named(
+                    &PERMISSIONS,
+                    row.try_get::<Option<i64>, _>("Kind")?.unwrap_or(-1),
+                ),
             ) else {
                 continue;
             };
-            perms
-                .entry(u)
-                .or_default()
-                .insert(k.into(), Value::Bool(row.try_get("Value")?));
+            perms.entry(u).or_default().insert(
+                k.into(),
+                Value::Bool(row.try_get::<Option<bool>, _>("Value")?.unwrap_or(false)),
+            );
         }
         let mut prefs: HashMap<JfId, PrefMaps> = HashMap::new();
-        for row in
-            sqlx::query("SELECT UserId, Kind, Value FROM Preferences WHERE UserId IS NOT NULL")
-                .fetch_all(&self.pool)
-                .await?
+        for row in self
+            .select(
+                "Preferences",
+                &["UserId", "Kind", "Value"],
+                "WHERE UserId IS NOT NULL",
+            )
+            .await?
         {
             let Some(u) = id(row.try_get("UserId")?) else {
                 continue;
             };
-            let kind: i64 = row.try_get("Kind")?;
+            let kind: i64 = row.try_get::<Option<i64>, _>("Kind")?.unwrap_or(-1);
             let Some(&(name, in_config)) =
                 usize::try_from(kind).ok().and_then(|k| PREFERENCES.get(k))
             else {
@@ -257,9 +528,7 @@ impl OldServer {
             target.insert(name.into(), Value::Array(values));
         }
 
-        let rows = sqlx::query("SELECT * FROM Users")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = self.select("Users", USER_COLUMNS, "").await?;
         let mut out = Vec::new();
         for row in rows {
             let Some(uid) = id(row.try_get("Id")?) else {
@@ -348,13 +617,22 @@ impl OldServer {
 
     /// Logged-in devices, most recently active first.
     pub(crate) async fn sessions(&self) -> Result<Vec<ImportedSession>, sqlx::Error> {
-        let rows = sqlx::query(
-            "SELECT AccessToken, UserId, DeviceId, DeviceName, AppName, AppVersion,
-                    DateCreated, DateLastActivity
-             FROM Devices ORDER BY DateLastActivity DESC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = self
+            .select(
+                "Devices",
+                &[
+                    "AccessToken",
+                    "UserId",
+                    "DeviceId",
+                    "DeviceName",
+                    "AppName",
+                    "AppVersion",
+                    "DateCreated",
+                    "DateLastActivity",
+                ],
+                "ORDER BY DateLastActivity DESC",
+            )
+            .await?;
         let mut out = Vec::new();
         for row in rows {
             let (Some(token), Some(user)) = (
@@ -389,8 +667,8 @@ impl OldServer {
     pub(crate) async fn api_keys(
         &self,
     ) -> Result<Vec<(String, String, Option<DateTime<Utc>>)>, sqlx::Error> {
-        let rows = sqlx::query("SELECT AccessToken, Name, DateCreated FROM ApiKeys")
-            .fetch_all(&self.pool)
+        let rows = self
+            .select("ApiKeys", &["AccessToken", "Name", "DateCreated"], "")
             .await?;
         Ok(rows
             .into_iter()
@@ -414,12 +692,13 @@ impl OldServer {
         config_dir: &Path,
         prefix: &str,
     ) -> Result<Vec<OldLibrary>, sqlx::Error> {
-        let rows = sqlx::query(
-            "SELECT Id, Name, Path FROM BaseItems
-             WHERE Type = 'MediaBrowser.Controller.Entities.CollectionFolder'",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = self
+            .select(
+                "BaseItems",
+                &["Id", "Name", "Path"],
+                "WHERE Type = 'MediaBrowser.Controller.Entities.CollectionFolder'",
+            )
+            .await?;
         let mut out = Vec::new();
         for row in rows {
             let (Some(lid), Some(path)) = (
@@ -472,18 +751,38 @@ impl OldServer {
     }
 
     pub(crate) async fn items(&self) -> Result<Vec<OldItem>, sqlx::Error> {
-        let rows = sqlx::query(
-            "SELECT Id, Type, Path, Name, OriginalTitle, ForcedSortName, Overview, Tagline,
-                    OfficialRating, CommunityRating, CriticRating, ProductionYear, PremiereDate,
-                    EndDate, IndexNumber, ParentIndexNumber, Genres, Studios, Tags,
-                    ProductionLocations, IsLocked, DateCreated
-             FROM BaseItems
-             WHERE Type NOT IN ('MediaBrowser.Controller.Entities.CollectionFolder',
-                                'MediaBrowser.Controller.Entities.UserRootFolder',
-                                'MediaBrowser.Controller.Entities.AggregateFolder')",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = self
+            .select(
+                "BaseItems",
+                &[
+                    "Id",
+                    "Type",
+                    "Path",
+                    "Name",
+                    "OriginalTitle",
+                    "ForcedSortName",
+                    "Overview",
+                    "Tagline",
+                    "OfficialRating",
+                    "CommunityRating",
+                    "CriticRating",
+                    "ProductionYear",
+                    "PremiereDate",
+                    "EndDate",
+                    "IndexNumber",
+                    "ParentIndexNumber",
+                    "Genres",
+                    "Studios",
+                    "Tags",
+                    "ProductionLocations",
+                    "IsLocked",
+                    "DateCreated",
+                ],
+                "WHERE Type NOT IN ('MediaBrowser.Controller.Entities.CollectionFolder',
+                                    'MediaBrowser.Controller.Entities.UserRootFolder',
+                                    'MediaBrowser.Controller.Entities.AggregateFolder')",
+            )
+            .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let Some(iid) = id(row.try_get("Id")?) else {
@@ -543,12 +842,72 @@ impl OldServer {
         Ok(out)
     }
 
+    /// Items of `type_full_name` that hold a `LinkedChildren` list:
+    /// playlists and collections (BoxSets).
+    ///
+    /// When the database row has no entries, the list is read from the
+    /// `playlist.xml` / `collection.xml` older releases kept in the item's
+    /// folder under the config dir.
+    pub(crate) async fn linked_lists(
+        &self,
+        type_full_name: &str,
+        config_dir: &Path,
+        prefix: &str,
+    ) -> Result<Vec<OldPlaylist>, sqlx::Error> {
+        let rows = self
+            .select(
+                "BaseItems",
+                &["Id", "Name", "Data", "DateCreated", "Path"],
+                &format!("WHERE Type = '{}'", type_full_name.replace('\'', "''")),
+            )
+            .await?;
+        let mut out = Vec::new();
+        for row in rows {
+            let Some(pid) = id(row.try_get("Id")?) else {
+                continue;
+            };
+            let name: String = row
+                .try_get::<Option<String>, _>("Name")?
+                .unwrap_or_default();
+            let created = date(row.try_get("DateCreated")?);
+            let data: String = row
+                .try_get::<Option<String>, _>("Data")?
+                .unwrap_or_default();
+            match parse_playlist(pid, name, created, &data) {
+                Some(mut p) => {
+                    if p.entries.is_empty()
+                        && let Some(dir) = row.try_get::<Option<String>, _>("Path")?
+                    {
+                        let rel = dir
+                            .strip_prefix(prefix.trim_end_matches('/'))
+                            .unwrap_or(&dir)
+                            .trim_start_matches('/');
+                        for f in ["playlist.xml", "collection.xml"] {
+                            if let Ok(x) = std::fs::read_to_string(config_dir.join(rel).join(f)) {
+                                p.entries =
+                                    xml_paths(&x).into_iter().map(|p| (None, Some(p))).collect();
+                                break;
+                            }
+                        }
+                    }
+                    out.push(p);
+                }
+                None => tracing::warn!(item = %pid, "linked-children data unreadable; skipped"),
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) async fn providers(
         &self,
     ) -> Result<HashMap<JfId, Vec<(String, String)>>, sqlx::Error> {
         let mut out: HashMap<JfId, Vec<(String, String)>> = HashMap::new();
-        for row in sqlx::query("SELECT ItemId, ProviderId, ProviderValue FROM BaseItemProviders")
-            .fetch_all(&self.pool)
+        for row in self
+            .select(
+                "BaseItemProviders",
+                &["ItemId", "ProviderId", "ProviderValue"],
+                "",
+            )
             .await?
         {
             let (Some(i), Some(p), Some(v)) = (
@@ -564,11 +923,22 @@ impl OldServer {
     }
 
     pub(crate) async fn people(&self) -> Result<HashMap<JfId, Vec<Value>>, sqlx::Error> {
-        let rows = sqlx::query(
-            "SELECT m.ItemId, p.Name, p.PersonType, m.Role, m.SortOrder
-             FROM PeopleBaseItemMap m JOIN Peoples p ON p.Id = m.PeopleId
-             ORDER BY m.ItemId, COALESCE(m.ListOrder, m.SortOrder, 0)",
-        )
+        if !self.has_table("PeopleBaseItemMap") || !self.has_table("Peoples") {
+            tracing::warn!("people tables missing in old database; skipped");
+            return Ok(HashMap::new());
+        }
+        let m = select_list(
+            &self.schema,
+            "PeopleBaseItemMap",
+            "m",
+            &["ItemId", "Role", "SortOrder", "ListOrder"],
+        );
+        let p = select_list(&self.schema, "Peoples", "p", &["Name", "PersonType"]);
+        let rows = sqlx::query(&format!(
+            "SELECT * FROM (SELECT {m}, {p}
+             FROM PeopleBaseItemMap m JOIN Peoples p ON p.Id = m.PeopleId)
+             ORDER BY ItemId, COALESCE(ListOrder, SortOrder, 0)"
+        ))
         .fetch_all(&self.pool)
         .await?;
         let mut out: HashMap<JfId, Vec<Value>> = HashMap::new();
@@ -599,13 +969,16 @@ impl OldServer {
 
     pub(crate) async fn locked_fields(&self) -> Result<HashMap<JfId, Vec<String>>, sqlx::Error> {
         let mut out: HashMap<JfId, Vec<String>> = HashMap::new();
-        for row in sqlx::query("SELECT Id, ItemId FROM BaseItemMetadataFields")
-            .fetch_all(&self.pool)
+        for row in self
+            .select("BaseItemMetadataFields", &["Id", "ItemId"], "")
             .await?
         {
             if let (Some(i), Some(f)) = (
                 id(row.try_get("ItemId")?),
-                named(&METADATA_FIELDS, row.try_get("Id")?),
+                named(
+                    &METADATA_FIELDS,
+                    row.try_get::<Option<i64>, _>("Id")?.unwrap_or(-1),
+                ),
             ) {
                 out.entry(i).or_default().push(f.to_owned());
             }
@@ -614,18 +987,30 @@ impl OldServer {
     }
 
     pub(crate) async fn images(&self) -> Result<HashMap<JfId, Vec<OldImage>>, sqlx::Error> {
-        let rows = sqlx::query(
-            "SELECT ItemId, Path, ImageType, Width, Height, Blurhash, DateModified
-             FROM BaseItemImageInfos ORDER BY ItemId, ImageType, rowid",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = self
+            .select(
+                "BaseItemImageInfos",
+                &[
+                    "ItemId",
+                    "Path",
+                    "ImageType",
+                    "Width",
+                    "Height",
+                    "Blurhash",
+                    "DateModified",
+                ],
+                "ORDER BY ItemId, ImageType, rowid",
+            )
+            .await?;
         let mut out: HashMap<JfId, Vec<OldImage>> = HashMap::new();
         for row in rows {
             let (Some(i), Some(path), Some(t)) = (
                 id(row.try_get("ItemId")?),
                 row.try_get::<Option<String>, _>("Path")?,
-                named(&IMAGE_TYPES, row.try_get("ImageType")?),
+                named(
+                    &IMAGE_TYPES,
+                    row.try_get::<Option<i64>, _>("ImageType")?.unwrap_or(-1),
+                ),
             ) else {
                 continue;
             };
@@ -653,15 +1038,30 @@ impl OldServer {
         Ok(out)
     }
 
-    /// `(item, user, data)` rows.
-    pub(crate) async fn user_data(&self) -> Result<Vec<(JfId, JfId, UserData)>, sqlx::Error> {
-        let rows = sqlx::query(
-            "SELECT ItemId, UserId, Played, PlayCount, IsFavorite, PlaybackPositionTicks,
-                    LastPlayedDate, Rating, Likes, AudioStreamIndex, SubtitleStreamIndex
-             FROM UserData",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+    /// `(item, user, custom data key, data)` rows.
+    pub(crate) async fn user_data(
+        &self,
+    ) -> Result<Vec<(JfId, JfId, Option<String>, UserData)>, sqlx::Error> {
+        let rows = self
+            .select(
+                "UserData",
+                &[
+                    "ItemId",
+                    "UserId",
+                    "CustomDataKey",
+                    "Played",
+                    "PlayCount",
+                    "IsFavorite",
+                    "PlaybackPositionTicks",
+                    "LastPlayedDate",
+                    "Rating",
+                    "Likes",
+                    "AudioStreamIndex",
+                    "SubtitleStreamIndex",
+                ],
+                "",
+            )
+            .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let (Some(item), Some(user)) = (id(row.try_get("ItemId")?), id(row.try_get("UserId")?))
@@ -678,6 +1078,7 @@ impl OldServer {
             out.push((
                 item,
                 user,
+                row.try_get::<Option<String>, _>("CustomDataKey")?,
                 UserData {
                     played: row.try_get::<Option<bool>, _>("Played")?.unwrap_or(false),
                     play_count: row.try_get::<Option<i64>, _>("PlayCount")?.unwrap_or(0),
@@ -729,24 +1130,47 @@ impl OldServer {
         };
 
         let mut sections: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
-        for row in sqlx::query("SELECT DisplayPreferencesId, \"Order\", Type FROM HomeSection")
-            .fetch_all(&self.pool)
+        for row in self
+            .select(
+                "HomeSection",
+                &["DisplayPreferencesId", "Order", "Type"],
+                "",
+            )
             .await?
         {
             sections
-                .entry(row.try_get("DisplayPreferencesId")?)
+                .entry(
+                    row.try_get::<Option<i64>, _>("DisplayPreferencesId")?
+                        .unwrap_or(-1),
+                )
                 .or_default()
-                .push((row.try_get("Order")?, row.try_get("Type")?));
+                .push((
+                    row.try_get::<Option<i64>, _>("Order")?.unwrap_or(0),
+                    row.try_get::<Option<i64>, _>("Type")?.unwrap_or(0),
+                ));
         }
         let mut updates: Vec<PrefUpdate> = Vec::new();
-        for row in sqlx::query(
-            "SELECT Id, UserId, ItemId, Client, ShowSidebar, ShowBackdrop, ScrollDirection,
-                    SkipForwardLength, SkipBackwardLength, ChromecastVersion,
-                    EnableNextVideoInfoOverlay, DashboardTheme, TvHome
-             FROM DisplayPreferences",
-        )
-        .fetch_all(&self.pool)
-        .await?
+        for row in self
+            .select(
+                "DisplayPreferences",
+                &[
+                    "Id",
+                    "UserId",
+                    "ItemId",
+                    "Client",
+                    "ShowSidebar",
+                    "ShowBackdrop",
+                    "ScrollDirection",
+                    "SkipForwardLength",
+                    "SkipBackwardLength",
+                    "ChromecastVersion",
+                    "EnableNextVideoInfoOverlay",
+                    "DashboardTheme",
+                    "TvHome",
+                ],
+                "",
+            )
+            .await?
         {
             let (Some(u), Some(i)) = (id(row.try_get("UserId")?), id(row.try_get("ItemId")?))
             else {
@@ -759,13 +1183,19 @@ impl OldServer {
             let mut top = Map::new();
             top.insert(
                 "ShowSidebar".into(),
-                row.try_get::<bool, _>("ShowSidebar")?.into(),
+                row.try_get::<Option<bool>, _>("ShowSidebar")?
+                    .unwrap_or(false)
+                    .into(),
             );
             top.insert(
                 "ShowBackdrop".into(),
-                row.try_get::<bool, _>("ShowBackdrop")?.into(),
+                row.try_get::<Option<bool>, _>("ShowBackdrop")?
+                    .unwrap_or(true)
+                    .into(),
             );
-            let dir: i64 = row.try_get("ScrollDirection")?;
+            let dir: i64 = row
+                .try_get::<Option<i64>, _>("ScrollDirection")?
+                .unwrap_or(0);
             top.insert(
                 "ScrollDirection".into(),
                 if dir == 1 { "Vertical" } else { "Horizontal" }.into(),
@@ -773,24 +1203,29 @@ impl OldServer {
             let mut custom = Map::new();
             custom.insert(
                 "skipForwardLength".into(),
-                row.try_get::<i64, _>("SkipForwardLength")?
+                row.try_get::<Option<i64>, _>("SkipForwardLength")?
+                    .unwrap_or(30_000)
                     .to_string()
                     .into(),
             );
             custom.insert(
                 "skipBackLength".into(),
-                row.try_get::<i64, _>("SkipBackwardLength")?
+                row.try_get::<Option<i64>, _>("SkipBackwardLength")?
+                    .unwrap_or(10_000)
                     .to_string()
                     .into(),
             );
-            let cc: i64 = row.try_get("ChromecastVersion")?;
+            let cc: i64 = row
+                .try_get::<Option<i64>, _>("ChromecastVersion")?
+                .unwrap_or(0);
             custom.insert(
                 "chromecastVersion".into(),
                 if cc == 1 { "unstable" } else { "stable" }.into(),
             );
             custom.insert(
                 "enableNextVideoInfoOverlay".into(),
-                row.try_get::<bool, _>("EnableNextVideoInfoOverlay")?
+                row.try_get::<Option<bool>, _>("EnableNextVideoInfoOverlay")?
+                    .unwrap_or(true)
                     .to_string()
                     .into(),
             );
@@ -800,7 +1235,7 @@ impl OldServer {
             if let Some(t) = row.try_get::<Option<String>, _>("TvHome")? {
                 custom.insert("tvhome".into(), t.into());
             }
-            let pid: i64 = row.try_get("Id")?;
+            let pid: i64 = row.try_get::<Option<i64>, _>("Id")?.unwrap_or(-1);
             if let Some(mut s) = sections.remove(&pid) {
                 s.sort_unstable();
                 for (order, kind) in s {
@@ -811,11 +1246,13 @@ impl OldServer {
             }
             updates.push((k, top, custom));
         }
-        for row in sqlx::query(
-            "SELECT UserId, ItemId, Client, Key, Value FROM CustomItemDisplayPreferences",
-        )
-        .fetch_all(&self.pool)
-        .await?
+        for row in self
+            .select(
+                "CustomItemDisplayPreferences",
+                &["UserId", "ItemId", "Client", "Key", "Value"],
+                "",
+            )
+            .await?
         {
             let (Some(u), Some(i), Some(key)) = (
                 id(row.try_get("UserId")?),
@@ -850,11 +1287,20 @@ impl OldServer {
     }
 
     pub(crate) async fn segments(&self) -> Result<Vec<OldSegment>, sqlx::Error> {
-        let rows = sqlx::query(
-            "SELECT Id, ItemId, Type, StartTicks, EndTicks, SegmentProviderId FROM MediaSegments",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = self
+            .select(
+                "MediaSegments",
+                &[
+                    "Id",
+                    "ItemId",
+                    "Type",
+                    "StartTicks",
+                    "EndTicks",
+                    "SegmentProviderId",
+                ],
+                "",
+            )
+            .await?;
         Ok(rows
             .into_iter()
             .filter_map(|r| {
@@ -875,26 +1321,48 @@ impl OldServer {
     pub(crate) async fn playback_reporting(
         &self,
         config_dir: &Path,
+        tz: chrono_tz::Tz,
     ) -> Result<Vec<OldPlayback>, sqlx::Error> {
         let path = config_dir.join("data").join("playback_reporting.db");
         if !path.is_file() {
             return Ok(Vec::new());
         }
-        let pool = open_ro(&path).await?;
-        let rows = sqlx::query(
-            "SELECT DateCreated, UserId, ItemId, ItemType, ItemName, PlaybackMethod,
-                    ClientName, DeviceName, PlayDuration
-             FROM PlaybackActivity",
-        )
-        .fetch_all(&pool)
-        .await?;
+        let dir = self.snapshot.path().join("playback_reporting");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| sqlx::Error::Configuration(format!("temporary folder: {e}").into()))?;
+        let pool = open_snapshot(&path, &dir).await?;
+        let schema = read_schema(&pool).await?;
+        if !schema.contains_key("PlaybackActivity") {
+            pool.close().await;
+            return Ok(Vec::new());
+        }
+        let cols = select_list(
+            &schema,
+            "PlaybackActivity",
+            "",
+            &[
+                "DateCreated",
+                "UserId",
+                "ItemId",
+                "ItemType",
+                "ItemName",
+                "PlaybackMethod",
+                "ClientName",
+                "DeviceName",
+                "PlayDuration",
+            ],
+        );
+        let rows = sqlx::query(&format!("SELECT {cols} FROM PlaybackActivity"))
+            .fetch_all(&pool)
+            .await?;
         pool.close().await;
         Ok(rows
             .into_iter()
             .filter_map(|r| {
                 let s = |c: &str| r.try_get::<Option<String>, _>(c).ok().flatten();
                 Some(OldPlayback {
-                    at: date(s("DateCreated"))?,
+                    // The plugin writes the server's local time.
+                    at: local_date(s("DateCreated").as_deref()?, tz)?,
                     user: id(s("UserId"))?,
                     item: id(s("ItemId"))?,
                     item_type: s("ItemType"),
@@ -910,5 +1378,56 @@ impl OldServer {
                 })
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_reporting_times_are_local() {
+        let t = local_date("2026-07-01 21:00:00", chrono_tz::America::Los_Angeles).unwrap();
+        assert_eq!(t.to_rfc3339(), "2026-07-02T04:00:00+00:00");
+        let t = local_date("2026-12-01 21:00:00.1234567", chrono_tz::UTC).unwrap();
+        assert_eq!(t.to_rfc3339(), "2026-12-01T21:00:00.123456700+00:00");
+    }
+
+    #[test]
+    fn playlist_data() {
+        let data = r#"{"OwnerUserId":"11111111-2222-3333-4444-555555555555",
+            "OpenAccess":false,"PlaylistMediaType":"Audio",
+            "Shares":[{"UserId":"66666666-2222-3333-4444-555555555555","CanEdit":true}],
+            "LinkedChildren":[
+              {"Path":"/mnt/speedy/Music/a.flac","Type":"Manual","ItemId":"aaaaaaaa-0000-0000-0000-000000000001"},
+              {"Path":"/mnt/speedy/Music/b.flac","Type":"Manual"},
+              {"Type":"Manual","LibraryItemId":"bbbbbbbb000000000000000000000002"}]}"#;
+        let p = parse_playlist(JfId::new_random(), "Mix".into(), None, data).unwrap();
+        assert_eq!(p.media_type.as_deref(), Some("Audio"));
+        assert_eq!(p.shares.len(), 1);
+        assert!(p.shares[0].1);
+        assert_eq!(p.entries.len(), 3);
+        assert!(p.entries[1].0.is_none());
+        assert_eq!(
+            p.entries[2].0.unwrap().to_n(),
+            "bbbbbbbb000000000000000000000002"
+        );
+    }
+
+    #[test]
+    fn old_xml_lists() {
+        let x = "<Item><PlaylistItems><PlaylistItem><Path>/m/a &amp; b.flac</Path></PlaylistItem>\
+                 <PlaylistItem><Path>/m/c.flac</Path></PlaylistItem></PlaylistItems></Item>";
+        assert_eq!(xml_paths(x), ["/m/a & b.flac", "/m/c.flac"]);
+    }
+
+    #[test]
+    fn missing_columns_read_as_null() {
+        let mut schema = HashMap::new();
+        schema.insert("T".to_owned(), HashSet::from(["A".to_owned()]));
+        assert_eq!(
+            select_list(&schema, "T", "t", &["A", "B"]),
+            "t.\"A\" AS \"A\", NULL AS \"B\""
+        );
     }
 }
