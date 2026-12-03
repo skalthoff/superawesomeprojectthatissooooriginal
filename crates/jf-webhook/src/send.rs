@@ -63,8 +63,18 @@ fn body(o: &BaseOption, fields: &BTreeMap<String, Field>) -> Option<String> {
             fields.iter().map(|(k, v)| (k.clone(), v.json())).collect();
         serde_json::Value::Object(m).to_string()
     } else {
-        let text: BTreeMap<String, String> =
-            fields.iter().map(|(k, v)| (k.clone(), v.text())).collect();
+        // Booleans stay booleans so `{{#if IsPaused}}` works as in .NET;
+        // everything else is text, printed the way .NET prints it.
+        let text: BTreeMap<String, serde_json::Value> = fields
+            .iter()
+            .map(|(k, v)| {
+                let v = match v {
+                    Field::Bool(b) => (*b).into(),
+                    other => other.text().into(),
+                };
+                (k.clone(), v)
+            })
+            .collect();
         match template::render(&template::decode(o.template.as_deref()), &text) {
             Ok(b) => b,
             Err(e) => {

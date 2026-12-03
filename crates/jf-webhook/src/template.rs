@@ -43,7 +43,10 @@ fn registry() -> &'static Handlebars<'static> {
 ///
 /// # Errors
 /// If the template doesn't parse or a helper is misused.
-pub fn render(template: &str, data: &BTreeMap<String, String>) -> Result<String, RenderError> {
+pub fn render(
+    template: &str,
+    data: &BTreeMap<String, serde_json::Value>,
+) -> Result<String, RenderError> {
     registry().render_template(template, data)
 }
 
@@ -171,10 +174,10 @@ impl HelperDef for LinkTo {
             .hash_get("url")
             .map(|v| v.value().render())
             .unwrap_or_default();
-        let text = ctx
-            .data()
-            .get("text")
-            .map(JsonRender::render)
+        let text = h
+            .hash_get("text")
+            .map(|v| v.value().render())
+            .or_else(|| ctx.data().get("text").map(JsonRender::render))
             .unwrap_or_default();
         Ok(ScopedJson::Derived(
             format!("<a href='{url}'>{text}</a>").into(),
@@ -186,10 +189,10 @@ impl HelperDef for LinkTo {
 mod tests {
     use super::*;
 
-    fn data(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    fn data(pairs: &[(&str, &str)]) -> BTreeMap<String, serde_json::Value> {
         pairs
             .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .map(|(k, v)| ((*k).to_owned(), (*v).into()))
             .collect()
     }
 
@@ -216,6 +219,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "A+b%26c line\\nbreak");
+        let out = render(
+            "{{link_to text=Name url=ServerUrl}}",
+            &data(&[("Name", "Alien"), ("ServerUrl", "http://x")]),
+        )
+        .unwrap();
+        assert_eq!(out, "<a href='http://x'>Alien</a>");
+        let mut d = data(&[]);
+        d.insert("IsPaused".into(), false.into());
+        let out = render(
+            "{{#if IsPaused}}paused{{else}}playing{{/if}} {{#if_equals IsPaused 'False'}}f{{/if_equals}}",
+            &d,
+        )
+        .unwrap();
+        assert_eq!(out, "playing f");
     }
 
     #[test]
