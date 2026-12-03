@@ -247,6 +247,10 @@ pub struct ItemQuery {
     pub search_term: Option<String>,
     /// Names starting with this (case-insensitive).
     pub name_starts_with: Option<String>,
+    /// Sort name before this (the alphabet picker's "before S").
+    pub name_less_than: Option<String>,
+    /// Sort name from this on.
+    pub name_starts_with_or_greater: Option<String>,
     pub years: Vec<i32>,
     /// Items with any of these genres (case-insensitive).
     pub genres: Vec<String>,
@@ -382,6 +386,14 @@ impl ItemQuery {
             q.push("i.sort_name LIKE ")
                 .push_bind(format!("{}%", escape_like(&t.to_lowercase())))
                 .push(" ESCAPE '\\'");
+        }
+        if let Some(t) = &self.name_less_than {
+            push_where(q, &mut first);
+            q.push("i.sort_name < ").push_bind(t.to_lowercase());
+        }
+        if let Some(t) = &self.name_starts_with_or_greater {
+            push_where(q, &mut first);
+            q.push("i.sort_name >= ").push_bind(t.to_lowercase());
         }
         if !self.years.is_empty() {
             push_where(q, &mut first);

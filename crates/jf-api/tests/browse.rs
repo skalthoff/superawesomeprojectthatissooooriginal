@@ -194,6 +194,19 @@ async fn libraries_browse_play_resume() {
         .await;
     assert_eq!(names(&movies), ["Alien", "Heat"]);
     assert_eq!(movies["TotalRecordCount"], 2);
+    // The alphabet picker counts what comes before a letter.
+    let before_h = h
+        .get(&format!(
+            "/Items?ParentId={movies_lib}&IncludeItemTypes=Movie&Recursive=true&NameLessThan=H&Limit=0&EnableTotalRecordCount=true"
+        ))
+        .await;
+    assert_eq!(before_h["TotalRecordCount"], 1);
+    let from_h = h
+        .get(&format!(
+            "/Items?ParentId={movies_lib}&IncludeItemTypes=Movie&Recursive=true&NameStartsWithOrGreater=H"
+        ))
+        .await;
+    assert_eq!(names(&from_h), ["Heat"]);
     let alien = &movies["Items"][0];
     assert_eq!(alien["ProductionYear"], 1979);
     let tag = alien["ImageTags"]["Primary"].as_str().unwrap().to_owned();
@@ -283,8 +296,25 @@ async fn libraries_browse_play_resume() {
         )
         .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
+    // A client that reports only some capabilities still lists the rest.
+    let (st, _) = h
+        .call(
+            "POST",
+            "/Sessions/Capabilities/Full",
+            Some(json!({"PlayableMediaTypes": ["Video"], "SupportedCommands": []})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
     let live = h.get("/Sessions").await;
     assert_eq!(live[0]["NowPlayingItem"]["Id"], e1);
+    assert_eq!(
+        live[0]["Capabilities"]["PlayableMediaTypes"],
+        json!(["Video"])
+    );
+    assert_eq!(
+        live[0]["Capabilities"]["SupportsPersistentIdentifier"],
+        true
+    );
     let (st, _) = h
         .call(
             "POST",
@@ -1114,6 +1144,30 @@ async fn dashboard_keys_devices_settings_tasks_and_editing() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let id = movies["Items"][0]["Id"].as_str().unwrap().to_owned();
+
+    // Seerr signs in with an API key alone, no user.
+    let (st, _) = h.call("POST", "/Auth/Keys?App=Seerr", None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let seerr = Harness {
+        token: h.get("/Auth/Keys").await["Items"][0]["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        user: String::new(),
+        state: h.state.clone(),
+        svc: h.svc.clone(),
+        _cache: tempfile::tempdir().unwrap(),
+    };
+    assert_eq!(
+        seerr.get("/Library/MediaFolders").await["TotalRecordCount"],
+        1
+    );
+    assert_eq!(seerr.get("/Users").await[0]["Name"], "admin");
+    let found = seerr
+        .get(&format!("/Items?Ids={id}&Fields=ProviderIds,MediaSources"))
+        .await;
+    assert_eq!(found["Items"][0]["Id"], id.as_str());
+    assert!(found["Items"][0]["MediaSources"].is_array(), "{found}");
 
     // The metadata editor.
     let (st, _) = h
