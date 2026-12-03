@@ -21,6 +21,12 @@ Files in this directory:
 
 All commands run on kenmore. `$STACK` is the stack dir.
 
+> **Needs the importer.** The trial and changeover use `jellyfin-rs import`,
+> which arrives with the migration importer PR. Use an image built from
+> `main` after that merges (check: `docker run --rm
+> ghcr.io/skalthoff/jellyfin-rs:edge --help` lists `import`). Preparation
+> works with any image.
+
 ---
 
 ## Preparation (once, any time before the trial)
