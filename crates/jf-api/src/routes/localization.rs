@@ -18,9 +18,8 @@ pub fn router() -> Router<AppState> {
             "/localization/options",
             get(|| async { Json(localization::options()) }),
         )
-        // Rating systems arrive with metadata in Phase 1.
         .route(
             "/localization/parentalratings",
-            get(|| async { Json(Vec::<()>::new()) }),
+            get(|| async { Json(super::dashboard::parental_ratings()) }),
         )
 }

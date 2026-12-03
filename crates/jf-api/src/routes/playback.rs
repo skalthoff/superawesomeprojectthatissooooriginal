@@ -36,6 +36,7 @@ pub fn router() -> Router<AppState> {
         // Direct audio; `/Audio/{id}/universal` is the transcoder's.
         .route("/audio/{id}/{file}", get(video_file))
         .route("/items/{id}/download", get(download))
+        .route("/items/{id}/file", get(download))
 }
 
 async fn playback_info(

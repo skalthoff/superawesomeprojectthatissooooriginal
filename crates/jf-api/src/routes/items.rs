@@ -44,6 +44,9 @@ pub fn router() -> Router<AppState> {
         .route("/items/{id}/intros", get(empty_result))
         .route("/users/{uid}/items/{id}/intros", get(empty_result))
         .route("/items/{id}/thememedia", get(theme_media))
+        .route("/items/{id}/themesongs", get(theme_list))
+        .route("/items/{id}/themevideos", get(theme_list))
+        .route("/shows/upcoming", get(empty_result))
         .route("/items/filters", get(filters))
         .route("/items/filters2", get(filters2))
         .route("/genres", get(genres))
@@ -141,9 +144,29 @@ fn item_query(q: &Q, v: &Viewer) -> ApiResult<ItemQuery> {
         .collect();
     let has = |f: &str| filters.iter().any(|x| x == f);
     let mut include = kinds(q, "IncludeItemTypes");
-    for m in q.list("MediaTypes") {
-        if m.eq_ignore_ascii_case("video") && include.is_empty() {
-            include = vec![ItemKind::Movie, ItemKind::Episode, ItemKind::Video];
+    if include.is_empty() {
+        // Each media type stands for the item kinds that carry it; a list
+        // is their union. Jellyfin Web builds an album's play queue with
+        // `MediaTypes=Audio,Video`, which used to mean video only, so the
+        // queue came back empty and nothing played.
+        for m in q.list("MediaTypes") {
+            let add: &[ItemKind] = if m.eq_ignore_ascii_case("video") {
+                &[
+                    ItemKind::Movie,
+                    ItemKind::Episode,
+                    ItemKind::Video,
+                    ItemKind::Trailer,
+                ]
+            } else if m.eq_ignore_ascii_case("audio") {
+                &[ItemKind::Audio]
+            } else {
+                &[]
+            };
+            for k in add {
+                if !include.contains(k) {
+                    include.push(*k);
+                }
+            }
         }
     }
     let is_played = if has("isplayed") {
@@ -550,15 +573,18 @@ async fn resume_items(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Val
     }
     let mut include = kinds(q, "IncludeItemTypes");
     if include.is_empty() {
-        include = if q
-            .list("MediaTypes")
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case("audio"))
-        {
-            vec![ItemKind::Audio]
-        } else {
-            vec![ItemKind::Movie, ItemKind::Episode, ItemKind::Video]
-        };
+        let media = q.list("MediaTypes");
+        let wants = |t: &str| media.is_empty() || media.iter().any(|m| m.eq_ignore_ascii_case(t));
+        if wants("video") {
+            include.extend([ItemKind::Movie, ItemKind::Episode, ItemKind::Video]);
+        }
+        if wants("audio") && !media.is_empty() {
+            include.push(ItemKind::Audio);
+        }
+        // Books and photos: none here. An empty kind list would mean "all".
+        if include.is_empty() {
+            return Ok(result(Vec::new(), 0, 0));
+        }
     }
     let query = ItemQuery {
         parent_id: q.id("ParentId")?,
@@ -886,6 +912,12 @@ async fn theme_media() -> Json<Value> {
         "ThemeSongsResult": empty,
         "SoundtrackSongsResult": empty,
     }))
+}
+
+/// `/Items/{id}/ThemeSongs` and `ThemeVideos`: none yet. Android TV and
+/// Swiftfin ask on every details page.
+async fn theme_list(Path(id): Path<JfId>) -> Json<Value> {
+    Json(json!({"Items": [], "TotalRecordCount": 0, "StartIndex": 0, "OwnerId": id}))
 }
 
 async fn facets(
