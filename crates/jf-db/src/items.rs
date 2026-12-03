@@ -243,6 +243,10 @@ pub struct ItemQuery {
     pub years: Vec<i32>,
     /// Items with any of these genres (case-insensitive).
     pub genres: Vec<String>,
+    /// Items with any of these people (by name, case-insensitive).
+    pub people: Vec<String>,
+    /// Items from any of these studios (case-insensitive).
+    pub studios: Vec<String>,
     /// Items with any of these official ratings.
     pub official_ratings: Vec<String>,
     /// Only items added after this time.
@@ -387,6 +391,30 @@ impl ItemQuery {
             let mut sep = q.separated(", ");
             for g in &self.genres {
                 sep.push_bind(g.to_lowercase());
+            }
+            q.push("))");
+        }
+        if !self.people.is_empty() {
+            push_where(q, &mut first);
+            q.push(
+                "EXISTS (SELECT 1 FROM json_each(i.metadata, '$.People') p \
+                 WHERE lower(json_extract(p.value, '$.Name')) IN (",
+            );
+            let mut sep = q.separated(", ");
+            for p in &self.people {
+                sep.push_bind(p.to_lowercase());
+            }
+            q.push("))");
+        }
+        if !self.studios.is_empty() {
+            push_where(q, &mut first);
+            q.push(
+                "EXISTS (SELECT 1 FROM json_each(i.metadata, '$.Studios') s \
+                 WHERE lower(s.value) IN (",
+            );
+            let mut sep = q.separated(", ");
+            for s in &self.studios {
+                sep.push_bind(s.to_lowercase());
             }
             q.push("))");
         }

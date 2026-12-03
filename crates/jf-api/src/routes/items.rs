@@ -181,6 +181,8 @@ fn item_query(q: &Q, v: &Viewer) -> ApiResult<ItemQuery> {
             .filter_map(|y| y.parse().ok())
             .collect(),
         genres: q.list("Genres"),
+        people: q.list("Person"),
+        studios: q.list("Studios"),
         official_ratings: q.list("OfficialRatings"),
         min_date_created: None,
         library_ids: v.libraries.clone(),
@@ -202,6 +204,9 @@ fn item_query(q: &Q, v: &Viewer) -> ApiResult<ItemQuery> {
 
 async fn list(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Value>> {
     let mut query = item_query(q, v)?;
+    if !crate::routes::names::apply_id_filters(state, q, &mut query).await? {
+        return Ok(result(Vec::new(), 0, query.start_index));
+    }
     // Searching from the top level means the whole library.
     if query.search_term.is_some() && query.parent_id.is_none() {
         query.recursive = true;
@@ -253,7 +258,18 @@ pub async fn visible_item(state: &AppState, v: &Viewer, id: JfId) -> ApiResult<I
 }
 
 async fn single(state: &AppState, v: &Viewer, id: JfId) -> ApiResult<Json<Value>> {
-    let item = visible_item(state, v, id).await?;
+    let item = match visible_item(state, v, id).await {
+        Err(ApiError::NotFound) => {
+            // People, genres and studios are names, not stored items.
+            return match crate::routes::names::lookup(state, id).await? {
+                Some((kind, name)) => Ok(Json(
+                    crate::routes::names::name_dto(state, kind, &name).await,
+                )),
+                None => Err(ApiError::NotFound),
+            };
+        }
+        other => other?,
+    };
     let mut dtos = item_dtos(
         state,
         v.user,

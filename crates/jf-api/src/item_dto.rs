@@ -66,7 +66,7 @@ pub fn image_tag(img: &StoredImage) -> String {
 
 /// A stable id for a name-only item (genre, studio, person).
 pub fn name_id(kind: ItemKind, name: &str) -> JfId {
-    JfId::for_item(kind.type_full_name(), &name.to_lowercase(), false)
+    jf_db::name_id(kind, name)
 }
 
 fn primary_aspect(kind: ItemKind) -> Option<f64> {
