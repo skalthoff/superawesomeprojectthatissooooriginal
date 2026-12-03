@@ -151,6 +151,16 @@ pub fn resolve_file(path: &str, library_root: Option<&str>) -> Option<VideoInfo>
     resolve(path, false, true, library_root)
 }
 
+/// [`resolve_file`], optionally leaving the name exactly as on disk.
+#[must_use]
+pub fn resolve_file_with(
+    path: &str,
+    parse_name: bool,
+    library_root: Option<&str>,
+) -> Option<VideoInfo> {
+    resolve(path, false, parse_name, library_root)
+}
+
 /// Resolve a folder holding a video (a movie folder, a DVD/Blu-ray rip).
 #[must_use]
 pub fn resolve_directory(
