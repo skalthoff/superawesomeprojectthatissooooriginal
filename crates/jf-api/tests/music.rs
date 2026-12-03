@@ -1,0 +1,806 @@
+//! Music browsing as Jellyfin Web and Jellify do it: albums, tracks,
+//! artists, album artists, genres and direct audio streams.
+
+use std::path::Path;
+use std::process::Command;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use jf_api::{AppState, app, service};
+use jf_core::config::Config;
+use jf_core::item::ItemKind;
+use jf_db::{Db, NewSession};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const CLIENT: &str =
+    r#"MediaBrowser Client="Jellyfin Web", Device="Firefox", DeviceId="dev-1", Version="10.11.0""#;
+
+struct Harness {
+    state: AppState,
+    svc: jf_api::Service,
+    token: String,
+    user: String,
+    _cache: tempfile::TempDir,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        Self::with_lrclib(String::new()).await
+    }
+
+    async fn with_lrclib(lrclib_url: String) -> Self {
+        let db = Db::open_in_memory().await.unwrap();
+        let user = db
+            .create_user("admin", None, &json!({"IsAdministrator": true}), &json!({}))
+            .await
+            .unwrap();
+        let token = "t0k3n".to_owned();
+        db.create_session(
+            &token,
+            &NewSession {
+                user_id: user.id,
+                device_id: "dev-1",
+                device_name: "Firefox",
+                client: "Jellyfin Web",
+                app_version: "10.11.0",
+            },
+        )
+        .await
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let config = Config {
+            cache_dir: cache.path().to_owned(),
+            lrclib_url,
+            ..Config::default()
+        };
+        let state = AppState::new(db, config).await.unwrap();
+        Self {
+            svc: service(app(state.clone())),
+            state,
+            token,
+            user: user.id.to_string(),
+            _cache: cache,
+        }
+    }
+
+    async fn raw(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Vec<u8>, String) {
+        let req = Request::builder().method(method).uri(uri).header(
+            header::AUTHORIZATION,
+            format!(r#"{CLIENT}, Token="{}""#, self.token),
+        );
+        let req = match body {
+            Some(b) => req
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(b.to_string())),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        let resp = self.svc.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, bytes, ct)
+    }
+
+    async fn call(&self, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let (st, bytes, _) = self.raw(method, uri, body).await;
+        (st, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn get(&self, uri: &str) -> Value {
+        let (st, v) = self.call("GET", uri, None).await;
+        assert_eq!(st, StatusCode::OK, "GET {uri}: {v}");
+        v
+    }
+}
+
+/// One second of tagged silence.
+fn track(root: &Path, rel: &str, meta: &[(&str, &str)]) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=44100:cl=mono",
+    ])
+    .args(["-t", "1"]);
+    for (k, v) in meta {
+        cmd.arg("-metadata").arg(format!("{k}={v}"));
+    }
+    assert!(cmd.arg(&p).status().unwrap().success());
+}
+
+fn names(v: &Value) -> Vec<String> {
+    v["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["Name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn music_browse() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    for (n, title, artist) in [
+        (1, "First Song", "Test Artist"),
+        (2, "Second Song", "Guest"),
+    ] {
+        track(
+            m,
+            &format!("Test Artist/Test Album (2021)/0{n} - {title}.flac"),
+            &[
+                ("title", title),
+                ("artist", artist),
+                ("album_artist", "Test Artist"),
+                ("album", "Test Album"),
+                ("track", &n.to_string()),
+                ("date", "2021"),
+                ("genre", "Indie"),
+            ],
+        );
+    }
+    std::fs::write(
+        m.join("Test Artist/Test Album (2021)/01 - First Song.lrc"),
+        "[00:00.50]Hello",
+    )
+    .unwrap();
+
+    let h = Harness::new().await;
+    let (st, v) = h
+        .call(
+            "POST",
+            "/Library/VirtualFolders?collectionType=music&refreshLibrary=false&name=Music",
+            Some(json!({"LibraryOptions": {"PathInfos": [{"Path": m.to_str().unwrap()}]}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{v}");
+    let folders = h.get("/Library/VirtualFolders").await;
+    let lib = folders[0]["ItemId"].as_str().unwrap().to_owned();
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+
+    // Albums, as the music library page lists them.
+    let albums = h
+        .get(&format!(
+            "/Users/{}/Items?SortBy=SortName&SortOrder=Ascending&IncludeItemTypes=MusicAlbum&Recursive=true&Fields=PrimaryImageAspectRatio,SortName,ChildCount&ParentId={lib}",
+            h.user
+        ))
+        .await;
+    assert_eq!(names(&albums), ["Test Album"]);
+    let album = &albums["Items"][0];
+    assert_eq!(album["AlbumArtist"], "Test Artist");
+    assert_eq!(album["ProductionYear"], 2021);
+    assert_eq!(album["ChildCount"], 2);
+    assert_eq!(album["Artists"], json!(["Test Artist", "Guest"]));
+    let album_id = album["Id"].as_str().unwrap().to_owned();
+    let artist_id = album["AlbumArtists"][0]["Id"].as_str().unwrap().to_owned();
+    // The artist folder, with the id Jellyfin gives a folder.
+    let folder = h.get(&format!("/Items?ParentId={lib}")).await;
+    assert_eq!(names(&folder), ["Test Artist"]);
+    assert_eq!(folder["Items"][0]["Id"], artist_id);
+
+    // The album's tracks in order.
+    let tracks = h
+        .get(&format!(
+            "/Items?ParentId={album_id}&SortBy=ParentIndexNumber,IndexNumber,SortName&Fields=MediaSources,Genres&IncludeItemTypes=Audio"
+        ))
+        .await;
+    assert_eq!(names(&tracks), ["First Song", "Second Song"]);
+    let first = &tracks["Items"][0];
+    assert_eq!(first["Album"], "Test Album");
+    assert_eq!(first["AlbumId"], album_id);
+    assert_eq!(first["AlbumArtist"], "Test Artist");
+    assert_eq!(first["ArtistItems"][0]["Id"], artist_id);
+    assert_eq!(first["HasLyrics"], true);
+    assert_eq!(tracks["Items"][1]["HasLyrics"], false);
+    assert_eq!(first["MediaType"], "Audio");
+    assert_eq!(first["MediaSources"][0]["Container"], "flac");
+    assert!(first["MediaSources"][0].get("VideoType").is_none());
+    let genre_id = first["GenreItems"][0]["Id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        genre_id,
+        jf_db::name_id(ItemKind::MusicGenre, "Indie").to_string()
+    );
+    let guest_id = tracks["Items"][1]["ArtistItems"][0]["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        guest_id,
+        jf_db::name_id(ItemKind::MusicArtist, "Guest").to_string()
+    );
+    let first_id = first["Id"].as_str().unwrap().to_owned();
+
+    // Latest in the music library: new tracks as their album.
+    let latest = h
+        .get(&format!(
+            "/Items/Latest?ParentId={lib}&userId={}&Limit=16",
+            h.user
+        ))
+        .await;
+    assert_eq!(latest.as_array().unwrap().len(), 1, "{latest}");
+    assert_eq!(latest[0]["Id"], album_id);
+
+    // Artist pages: albums by album artist, tracks they appear on.
+    let by_artist = h
+        .get(&format!(
+            "/Items?AlbumArtistIds={artist_id}&IncludeItemTypes=MusicAlbum&Recursive=true"
+        ))
+        .await;
+    assert_eq!(names(&by_artist), ["Test Album"]);
+    let guest = h
+        .get(&format!(
+            "/Items?ContributingArtistIds={guest_id}&IncludeItemTypes=Audio,MusicAlbum&Recursive=true"
+        ))
+        .await;
+    assert_eq!(names(&guest), ["Second Song", "Test Album"]);
+    let none = h
+        .get(&format!(
+            "/Items?ContributingArtistIds={artist_id}&IncludeItemTypes=MusicAlbum&Recursive=true"
+        ))
+        .await;
+    assert_eq!(
+        none["TotalRecordCount"], 0,
+        "album artist, not contributing"
+    );
+    let of_album = h
+        .get(&format!(
+            "/Items?AlbumIds={album_id}&IncludeItemTypes=Audio&SortBy=Album,IndexNumber"
+        ))
+        .await;
+    assert_eq!(of_album["TotalRecordCount"], 2);
+    let by_genre = h
+        .get(&format!(
+            "/Items?GenreIds={genre_id}&IncludeItemTypes=MusicAlbum"
+        ))
+        .await;
+    assert_eq!(names(&by_genre), ["Test Album"]);
+
+    // Artist and genre lists.
+    let artists = h
+        .get(&format!("/Artists?ParentId={lib}&userId={}", h.user))
+        .await;
+    assert_eq!(names(&artists), ["Guest", "Test Artist"]);
+    let album_artists = h
+        .get(&format!(
+            "/Artists/AlbumArtists?ParentId={lib}&Fields=SortName"
+        ))
+        .await;
+    assert_eq!(names(&album_artists), ["Test Artist"]);
+    assert_eq!(album_artists["Items"][0]["Type"], "MusicArtist");
+    let genres = h.get(&format!("/MusicGenres?ParentId={lib}")).await;
+    assert_eq!(names(&genres), ["Indie"]);
+    assert_eq!(genres["Items"][0]["Id"], genre_id);
+    let one = h.get("/Artists/Guest").await;
+    assert_eq!(one["Id"], guest_id);
+    let one = h.get("/Artists/Test%20Artist").await;
+    assert_eq!(one["Id"], artist_id);
+    let one = h.get(&format!("/Items/{guest_id}")).await;
+    assert_eq!(one["Type"], "MusicArtist");
+    let search = h
+        .get("/Items?searchTerm=gue&IncludeItemTypes=Audio,MusicAlbum,MusicArtist,Playlist&Recursive=true")
+        .await;
+    assert_eq!(names(&search), ["Guest"]);
+
+    // Favourite artists, as Jellify's library tab asks.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/UserFavoriteItems/{guest_id}?userId={}", h.user),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let favs = h
+        .get(&format!("/Artists?IsFavorite=true&userId={}", h.user))
+        .await;
+    assert_eq!(names(&favs), ["Guest"]);
+
+    // Direct play.
+    let info = h
+        .get(&format!("/Items/{first_id}/PlaybackInfo?userId={}", h.user))
+        .await;
+    let url = info["MediaSources"][0]["DirectStreamUrl"].as_str().unwrap();
+    assert!(
+        url.starts_with(&format!("/Audio/{first_id}/stream.flac")),
+        "{url}"
+    );
+    let req = Request::builder()
+        .uri(format!("/Audio/{first_id}/stream?static=true"))
+        .header(
+            header::AUTHORIZATION,
+            format!(r#"{CLIENT}, Token="{}""#, h.token),
+        )
+        .header(header::RANGE, "bytes=0-3")
+        .body(Body::empty())
+        .unwrap();
+    let resp = h.svc.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(resp.headers()[header::CONTENT_TYPE], "audio/flac");
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"fLaC");
+}
+
+#[tokio::test]
+async fn playlists() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    for (n, title) in [(1, "Alpha"), (2, "Bravo"), (3, "Charlie")] {
+        track(
+            m,
+            &format!("Band/Record/0{n} {title}.flac"),
+            &[
+                ("title", title),
+                ("artist", "Band"),
+                ("album", "Record"),
+                ("track", &n.to_string()),
+            ],
+        );
+    }
+    let h = Harness::new().await;
+    let lib = h
+        .state
+        .db
+        .create_library(
+            "Music",
+            Some("music"),
+            &[m.to_str().unwrap().to_owned()],
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    h.state.refresher.refresh_library(lib.id).await.unwrap();
+    let tracks = h
+        .get(&format!(
+            "/Items?ParentId={}&IncludeItemTypes=Audio&Recursive=true&SortBy=IndexNumber",
+            lib.id
+        ))
+        .await;
+    let t: Vec<String> = tracks["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["Id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(t.len(), 3);
+
+    // Create with two tracks, as Jellify does.
+    let created = h
+        .call(
+            "POST",
+            "/Playlists",
+            Some(
+                json!({"Name": "Mix", "Ids": [t[0], t[1]], "UserId": h.user, "MediaType": "Audio"}),
+            ),
+        )
+        .await;
+    assert_eq!(created.0, StatusCode::OK, "{}", created.1);
+    let pl = created.1["Id"].as_str().unwrap().to_owned();
+    let mine = h
+        .get(&format!(
+            "/Items?userId={}&includeItemTypes=Playlist&recursive=true&sortBy=SortName&fields=ChildCount",
+            h.user
+        ))
+        .await;
+    assert_eq!(names(&mine), ["Mix"]);
+    assert_eq!(mine["Items"][0]["ChildCount"], 2);
+    assert_eq!(mine["Items"][0]["MediaType"], "Audio");
+    let views = h.get(&format!("/UserViews?userId={}", h.user)).await;
+    assert!(
+        views["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["CollectionType"] == "playlists"),
+        "{views}"
+    );
+
+    let entries = |v: &Value| -> Vec<(String, String)> {
+        v["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["Name"].as_str().unwrap().to_owned(),
+                    i["PlaylistItemId"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let items = h
+        .get(&format!("/Playlists/{pl}/Items?userId={}", h.user))
+        .await;
+    let e = entries(&items);
+    assert_eq!(e.len(), 2);
+    // The first occurrence's entry id is the item's.
+    assert_eq!(e[0].1, t[0]);
+
+    // Adding a track already there does nothing, unless duplicates are
+    // allowed (the fork's flag).
+    let st = h
+        .call(
+            "POST",
+            &format!("/Playlists/{pl}/Items?ids={},{}", t[0], t[2]),
+            None,
+        )
+        .await
+        .0;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    h.call(
+        "POST",
+        &format!("/Playlists/{pl}/Items?ids={}&allowDuplicates=true", t[0]),
+        None,
+    )
+    .await;
+    let e = entries(&h.get(&format!("/Playlists/{pl}/Items")).await);
+    let order: Vec<&str> = e.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(order, ["Alpha", "Bravo", "Charlie", "Alpha"]);
+    assert_ne!(e[3].1, e[0].1, "a repeat gets its own entry id");
+
+    // Move the last entry to the top, then remove it.
+    let st = h
+        .call(
+            "POST",
+            &format!("/Playlists/{pl}/Items/{}/Move/0", e[3].1),
+            None,
+        )
+        .await
+        .0;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let e = entries(&h.get(&format!("/Playlists/{pl}/Items")).await);
+    assert_eq!(e[0].0, "Alpha");
+    let repeat = e[0].1.clone();
+    h.call(
+        "DELETE",
+        &format!("/Playlists/{pl}/Items?entryIds={repeat}"),
+        None,
+    )
+    .await;
+    let e = entries(&h.get(&format!("/Playlists/{pl}/Items")).await);
+    let order: Vec<&str> = e.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(order, ["Alpha", "Bravo", "Charlie"]);
+
+    // The fork's batch move, sort and shuffle.
+    h.call(
+        "POST",
+        &format!("/Playlists/{pl}/Items/Move"),
+        Some(json!({"Items": [{"PlaylistItemId": e[2].1, "NewIndex": 0}]})),
+    )
+    .await;
+    let e = entries(&h.get(&format!("/Playlists/{pl}/Items")).await);
+    assert_eq!(e[0].0, "Charlie");
+    h.call(
+        "POST",
+        &format!("/Playlists/{pl}/Sort"),
+        Some(json!({"SortBy": "Name", "SortOrder": "Descending"})),
+    )
+    .await;
+    let e = entries(&h.get(&format!("/Playlists/{pl}/Items")).await);
+    let order: Vec<&str> = e.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(order, ["Charlie", "Bravo", "Alpha"]);
+    let st = h
+        .call("POST", &format!("/Playlists/{pl}/Shuffle"), None)
+        .await
+        .0;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let e = entries(
+        &h.get(&format!("/Playlists/{pl}/Items?StartIndex=1&Limit=1"))
+            .await,
+    );
+    assert_eq!(e.len(), 1);
+
+    // Rename, then sharing info.
+    let st = h
+        .call(
+            "POST",
+            &format!("/Playlists/{pl}"),
+            Some(json!({"Name": "Renamed"})),
+        )
+        .await
+        .0;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(h.get(&format!("/Items/{pl}")).await["Name"], "Renamed");
+    let info = h.get(&format!("/Playlists/{pl}")).await;
+    assert_eq!(info["OpenAccess"], false);
+    assert_eq!(info["ItemIds"].as_array().unwrap().len(), 3);
+
+    // Another user doesn't see it until it is shared.
+    let other = h
+        .state
+        .db
+        .create_user("guest", None, &json!({}), &json!({}))
+        .await
+        .unwrap();
+    let theirs = h
+        .get(&format!(
+            "/Items?userId={}&includeItemTypes=Playlist&recursive=true",
+            other.id
+        ))
+        .await;
+    assert_eq!(theirs["TotalRecordCount"], 0);
+    h.call(
+        "POST",
+        &format!("/Playlists/{pl}/Users/{}", other.id),
+        Some(json!({"CanEdit": false})),
+    )
+    .await;
+    let theirs = h
+        .get(&format!(
+            "/Items?userId={}&includeItemTypes=Playlist&recursive=true",
+            other.id
+        ))
+        .await;
+    assert_eq!(names(&theirs), ["Renamed"]);
+    let users = h.get(&format!("/Playlists/{pl}/Users")).await;
+    assert_eq!(users[0]["CanEdit"], false);
+
+    // An editor changes items but can't publish the playlist.
+    h.call(
+        "POST",
+        &format!("/Playlists/{pl}/Users/{}", other.id),
+        Some(json!({"CanEdit": true})),
+    )
+    .await;
+    h.state
+        .db
+        .create_session(
+            "guest-token",
+            &NewSession {
+                user_id: other.id,
+                device_id: "dev-2",
+                device_name: "Phone",
+                client: "Jellify",
+                app_version: "1",
+            },
+        )
+        .await
+        .unwrap();
+    let as_guest = |method: &str, uri: String, body: Value| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(
+                header::AUTHORIZATION,
+                format!(r#"{CLIENT}, Token="guest-token""#),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let resp = h
+        .svc
+        .clone()
+        .oneshot(as_guest(
+            "POST",
+            format!("/Playlists/{pl}"),
+            json!({"IsPublic": true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = h
+        .svc
+        .clone()
+        .oneshot(as_guest(
+            "POST",
+            format!("/Playlists/{pl}/Items?ids={}", t[0]),
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        h.get(&format!("/Playlists/{pl}")).await["OpenAccess"],
+        false
+    );
+
+    // An empty playlist lists nothing.
+    let empty = h
+        .call(
+            "POST",
+            &format!("/Playlists?Name=Empty&UserId={}", h.user),
+            None,
+        )
+        .await
+        .1["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let items = h.get(&format!("/Playlists/{empty}/Items")).await;
+    assert_eq!(items["TotalRecordCount"], 0);
+
+    // Delete.
+    let st = h.call("DELETE", &format!("/Items/{pl}"), None).await.0;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = h.call("GET", &format!("/Playlists/{pl}/Items"), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+/// A stand-in for LRCLIB: lyrics for "Band - Known", nothing else.
+async fn fake_lrclib() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::extract::Query;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let record = json!({
+        "id": 42, "trackName": "Known", "artistName": "Band", "albumName": "Record",
+        "duration": 1.0, "instrumental": false,
+        "plainLyrics": "Hello\nWorld", "syncedLyrics": "[00:00.10]Hello\n[00:00.60]World",
+    });
+    let (r1, r2, r3) = (record.clone(), record.clone(), record);
+    let app = axum::Router::new()
+        .route(
+            "/api/get",
+            axum::routing::get(move |Query(q): Query<HashMap<String, String>>| {
+                let r = r1.clone();
+                c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if q.get("track_name").map(String::as_str) == Some("Known")
+                        && q.get("artist_name").map(String::as_str) == Some("Band")
+                    {
+                        (StatusCode::OK, axum::Json(r))
+                    } else {
+                        (StatusCode::NOT_FOUND, axum::Json(json!({"code": 404})))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/search",
+            axum::routing::get(move || {
+                let r = r2.clone();
+                async move { axum::Json(json!([r])) }
+            }),
+        )
+        .route(
+            "/api/get/{id}",
+            axum::routing::get(move || {
+                let r = r3.clone();
+                async move { axum::Json(r) }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), calls)
+}
+
+#[tokio::test]
+async fn lyrics() {
+    use std::sync::atomic::Ordering;
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    for (n, title) in [(1, "Local"), (2, "Known"), (3, "Unknown")] {
+        track(
+            m,
+            &format!("Band/Record/0{n} {title}.flac"),
+            &[
+                ("title", title),
+                ("artist", "Band"),
+                ("album", "Record"),
+                ("track", &n.to_string()),
+            ],
+        );
+    }
+    std::fs::write(
+        m.join("Band/Record/01 Local.lrc"),
+        "[ar:Band]\n[00:01.00]First line\n[00:02.50]Second line\n",
+    )
+    .unwrap();
+    let (url, calls) = fake_lrclib().await;
+    let h = Harness::with_lrclib(url).await;
+    let lib = h
+        .state
+        .db
+        .create_library(
+            "Music",
+            Some("music"),
+            &[m.to_str().unwrap().to_owned()],
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    h.state.refresher.refresh_library(lib.id).await.unwrap();
+    let tracks = h
+        .get(&format!(
+            "/Items?ParentId={}&IncludeItemTypes=Audio&Recursive=true&SortBy=IndexNumber",
+            lib.id
+        ))
+        .await;
+    let id = |n: usize| tracks["Items"][n]["Id"].as_str().unwrap().to_owned();
+    assert_eq!(tracks["Items"][0]["HasLyrics"], true);
+    assert_eq!(tracks["Items"][1]["HasLyrics"], false);
+
+    // From the file next to the track; LRCLIB isn't asked.
+    let l = h.get(&format!("/Audio/{}/Lyrics", id(0))).await;
+    assert_eq!(l["Metadata"]["IsSynced"], true);
+    assert_eq!(l["Metadata"]["Artist"], "Band");
+    assert_eq!(l["Lyrics"][0]["Text"], "First line");
+    assert_eq!(l["Lyrics"][1]["Start"], 25_000_000);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // From LRCLIB, then stored: a second view doesn't ask again, and the
+    // track now says it has lyrics.
+    let l = h.get(&format!("/Audio/{}/Lyrics", id(1))).await;
+    assert_eq!(l["Lyrics"][1]["Text"], "World");
+    assert_eq!(l["Lyrics"][1]["Start"], 6_000_000);
+    h.get(&format!("/Audio/{}/Lyrics", id(1))).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let again = h.get(&format!("/Items/{}", id(1))).await;
+    assert_eq!(again["HasLyrics"], true);
+
+    // A miss is remembered too.
+    let (st, _) = h
+        .call("GET", &format!("/Audio/{}/Lyrics", id(2)), None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = h
+        .call("GET", &format!("/Audio/{}/Lyrics", id(2)), None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Search and pick remote lyrics for the missing one.
+    let found = h
+        .get(&format!("/Audio/{}/RemoteSearch/Lyrics", id(2)))
+        .await;
+    assert_eq!(found[0]["Id"], "lrclib-42");
+    assert_eq!(found[0]["ProviderName"], "LrcLib");
+    assert_eq!(found[0]["Lyrics"]["Lyrics"][0]["Text"], "Hello");
+    let preview = h.get("/Providers/Lyrics/lrclib-42").await;
+    assert_eq!(preview["Metadata"]["IsSynced"], true);
+    let (st, picked) = h
+        .call(
+            "POST",
+            &format!("/Audio/{}/RemoteSearch/Lyrics/lrclib-42", id(2)),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{picked}");
+    let l = h.get(&format!("/Audio/{}/Lyrics", id(2))).await;
+    assert_eq!(l["Lyrics"][0]["Text"], "Hello");
+
+    // Upload plain lyrics, then delete them.
+    let (st, up) = h
+        .call(
+            "POST",
+            &format!("/Audio/{}/Lyrics?fileName=a.txt", id(2)),
+            Some(json!("ignored")),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{up}");
+    let (st, _) = h
+        .call("DELETE", &format!("/Audio/{}/Lyrics", id(2)), None)
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+}

@@ -13,7 +13,7 @@ use jf_core::item::ItemKind;
 use jf_db::{EditField, EditValue, ItemEdit};
 use serde_json::{Map, Value, json};
 
-use crate::auth::{Admin, new_token};
+use crate::auth::{Admin, Authed, new_token};
 use crate::dto::jf_date;
 use crate::error::{ApiError, ApiResult};
 use crate::query::Q;
@@ -553,9 +553,16 @@ async fn edit_item(
 /// from disk, which this server never does.
 async fn delete_item(
     State(s): State<AppState>,
-    Admin(auth): Admin,
+    auth: Authed,
     Path(id): Path<JfId>,
 ) -> ApiResult<StatusCode> {
+    // Users delete their own playlists.
+    if crate::routes::playlists::is_playlist(&s, id).await? {
+        return crate::routes::playlists::delete_owned(&s, &auth, id).await;
+    }
+    if !auth.is_admin() {
+        return Err(ApiError::Forbidden);
+    }
     let v = viewer(&auth, None)?;
     let item = visible_item(&s, &v, id).await?;
     if item.kind != ItemKind::BoxSet {

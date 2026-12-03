@@ -117,7 +117,7 @@ fn sort(q: &Q) -> Vec<(ItemSort, bool)> {
         .filter_map(|(i, s)| {
             let key = match s.to_ascii_lowercase().as_str() {
                 // Jellyfin Web sorts series by "SeriesSortName,SortName".
-                "seriessortname" | "albumartist" | "album" | "artist" => ItemSort::SortName,
+                "seriessortname" => ItemSort::SortName,
                 "datelastcontentadded" => ItemSort::DateCreated,
                 "officialrating" => return None,
                 other => ItemSort::parse(other)?,
@@ -194,6 +194,11 @@ fn item_query(q: &Q, v: &Viewer) -> ApiResult<ItemQuery> {
         is_resumable: has("isresumable"),
         include_hidden: false,
         exclude_virtual: q.bool("IsMissing") != Some(true),
+        artist_ids: q.ids("ArtistIds"),
+        album_artist_ids: q.ids("AlbumArtistIds"),
+        contributing_artist_ids: q.ids("ContributingArtistIds"),
+        album_ids: q.ids("AlbumIds"),
+        linked: None,
         sort: sort(q),
         start_index: q.int("StartIndex").unwrap_or(0),
         limit: q.int("Limit"),
@@ -313,6 +318,22 @@ async fn view_items(state: &AppState, v: &Viewer, collections: bool) -> ApiResul
     {
         ids.push(folder);
     }
+    // So do playlists the user can see.
+    if collections && let Some(u) = v.user {
+        let (_, n) = state
+            .db
+            .query_items(&ItemQuery {
+                include_kinds: vec![ItemKind::Playlist],
+                user_id: Some(u),
+                include_hidden: true,
+                limit: Some(0),
+                ..ItemQuery::default()
+            })
+            .await?;
+        if n > 0 {
+            ids.push(jf_db::playlists_folder_id());
+        }
+    }
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -379,9 +400,24 @@ async fn latest_items(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Val
     let hide_played = v.user.is_some();
     let mut include = kinds(q, "IncludeItemTypes");
     if include.is_empty() {
-        include = vec![ItemKind::Movie, ItemKind::Episode, ItemKind::Video];
+        let music = match parent {
+            Some(p) => state
+                .db
+                .libraries()
+                .await?
+                .iter()
+                .any(|l| l.id == p && l.collection_type.as_deref() == Some("music")),
+            None => false,
+        };
+        include = if music {
+            vec![ItemKind::Audio]
+        } else {
+            vec![ItemKind::Movie, ItemKind::Episode, ItemKind::Video]
+        };
     }
     let mut out: Vec<Item> = Vec::new();
+    // New tracks show as their albums.
+    let mut seen_albums: std::collections::HashMap<JfId, usize> = std::collections::HashMap::new();
     let mut seen_series: std::collections::HashMap<JfId, usize> = std::collections::HashMap::new();
     let mut episodes_per_series: std::collections::HashMap<JfId, Vec<Item>> =
         std::collections::HashMap::new();
@@ -418,6 +454,14 @@ async fn latest_items(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Val
                     }
                     episodes_per_series.entry(sid).or_default().push(item);
                 }
+                (true, ItemKind::Audio, _) if item.album_id.is_some() => {
+                    if let Some(aid) = item.album_id
+                        && let std::collections::hash_map::Entry::Vacant(e) = seen_albums.entry(aid)
+                    {
+                        e.insert(out.len());
+                        out.push(item);
+                    }
+                }
                 _ => out.push(item),
             }
         }
@@ -443,6 +487,20 @@ async fn latest_items(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Val
         for s in series {
             if let Some(&pos) = seen_series.get(&s.id) {
                 out[pos] = s;
+            }
+        }
+    }
+    if !seen_albums.is_empty() {
+        let (albums, _) = state
+            .db
+            .query_items(&ItemQuery {
+                ids: seen_albums.keys().copied().collect(),
+                ..ItemQuery::default()
+            })
+            .await?;
+        for a in albums {
+            if let Some(&pos) = seen_albums.get(&a.id) {
+                out[pos] = a;
             }
         }
     }

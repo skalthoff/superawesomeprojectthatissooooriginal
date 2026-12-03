@@ -243,6 +243,11 @@ impl Refresher {
         drop(items);
 
         let is_music = collection_type == CollectionType::Music;
+        // Playlist entries follow files whose item ids changed.
+        let relinked = self.db.relink_playlist_entries().await?;
+        if relinked > 0 {
+            tracing::info!(entries = relinked, "playlist entries relinked by path");
+        }
         let mut updated = self.local_pass(record.id, is_music).await?;
         let local_updated = updated.len();
         let music = if is_music {

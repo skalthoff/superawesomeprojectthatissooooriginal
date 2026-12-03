@@ -33,7 +33,10 @@ fn is_segment(name: &str) -> bool {
     let Some((stem, ext)) = name.rsplit_once('.') else {
         return false;
     };
-    matches!(ext, "ts" | "mp4") && stem.parse::<u32>().is_ok()
+    matches!(
+        ext,
+        "ts" | "mp4" | "mp3" | "aac" | "m4a" | "ogg" | "webm" | "flac" | "wav"
+    ) && stem.parse::<u32>().is_ok()
 }
 
 /// Is `name` an fMP4 header? Headers are kept as long as any segment in

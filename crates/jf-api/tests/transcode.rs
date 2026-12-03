@@ -268,3 +268,165 @@ async fn mkv_on_ios_gets_hls_with_levels_and_seekable_segments() {
         .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
 }
+
+fn ffmpeg_audio(file: &std::path::Path, codec: &str) {
+    let ok = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=8",
+            "-ac",
+            "2",
+            "-c:a",
+            codec,
+        ])
+        .arg(file)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+}
+
+/// `/Audio/{id}/universal` as Jellify and Jellyfin Web call it: FLAC is
+/// sent as is, ALAC is transcoded for Web (AAC) and Jellify (MP3), and a
+/// replay comes from the cache with byte ranges.
+#[tokio::test(flavor = "multi_thread")]
+async fn universal_audio_direct_and_transcoded() {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    let media = tempfile::tempdir().unwrap();
+    let dir = media.path().join("music/Artist/Album");
+    std::fs::create_dir_all(&dir).unwrap();
+    ffmpeg_audio(&dir.join("01 Flac.flac"), "flac");
+    ffmpeg_audio(&dir.join("02 Alac.m4a"), "alac");
+
+    let h = H::new().await;
+    let path = media
+        .path()
+        .join("music")
+        .to_string_lossy()
+        .replace('/', "%2F");
+    let (st, _, _) = h
+        .raw(
+            "POST",
+            &format!("/Library/VirtualFolders?collectionType=music&name=Music&paths={path}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (_, b, _) = h.raw("GET", "/Library/VirtualFolders", None).await;
+    let lib: Value = serde_json::from_slice(&b).unwrap();
+    let lib = lib[0]["ItemId"].as_str().unwrap().to_owned();
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+    let (_, b, _) = h
+        .raw(
+            "GET",
+            "/Items?Recursive=true&IncludeItemTypes=Audio&SortBy=SortName",
+            None,
+        )
+        .await;
+    let items: Value = serde_json::from_slice(&b).unwrap();
+    let id_of = |name: &str| {
+        items["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["Name"].as_str().unwrap_or_default().contains(name))
+            .unwrap_or_else(|| panic!("no {name} in {items}"))["Id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let flac = id_of("Flac");
+    let alac = id_of("Alac");
+
+    let jellify = "container=mp3,aac,m4a|aac,m4b|aac,flac,alac,m4a|alac,m4b|alac,wav,opus,ogg\
+                   &transcodingContainer=mp3&transcodingProtocol=http&audioCodec=mp3\
+                   &maxStreamingBitrate=140000000";
+    // Jellify before it listed ALAC.
+    let jellify_old = "container=mp3,aac,m4a|aac,m4b|aac,flac,wav,opus,ogg\
+                       &transcodingContainer=mp3&transcodingProtocol=http&audioCodec=mp3\
+                       &maxStreamingBitrate=140000000";
+    let web = "Container=opus,webm|opus,ts|mp3,mp3,aac,m4a|aac,m4b|aac,flac,webma,webm|webma,wav,ogg\
+               &TranscodingContainer=mp4&TranscodingProtocol=hls&AudioCodec=aac\
+               &MaxStreamingBitrate=140000000";
+
+    // FLAC: the file itself.
+    let (st, b, ct) = h
+        .raw("GET", &format!("/Audio/{flac}/universal?{jellify}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ct, "audio/flac");
+    assert_eq!(&b[..4], b"fLaC");
+    assert_eq!(
+        b.len() as u64,
+        std::fs::metadata(dir.join("01 Flac.flac")).unwrap().len()
+    );
+
+    // ALAC on Web: AAC in ADTS.
+    let (st, b, ct) = h
+        .raw("GET", &format!("/Audio/{alac}/universal?{web}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ct, "audio/aac");
+    assert!(b.len() > 10_000, "{} bytes", b.len());
+    assert_eq!((b[0], b[1] & 0xF0), (0xFF, 0xF0), "ADTS sync");
+
+    // ALAC on Jellify today: the file.
+    let (st, _, ct) = h
+        .raw("GET", &format!("/Audio/{alac}/universal?{jellify}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ct, "audio/mp4");
+
+    // ALAC where it isn't listed: MP3, from a seek point too.
+    let (st, b, ct) = h
+        .raw(
+            "GET",
+            &format!("/Audio/{alac}/universal?{jellify_old}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ct, "audio/mpeg");
+    let full = b.len();
+    assert!(full > 10_000, "{full} bytes");
+    let (st, b, _) = h
+        .raw(
+            "GET",
+            &format!("/Audio/{alac}/universal?{jellify_old}&StartTimeTicks=40000000"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(b.len() < full * 3 / 4, "{} of {full}", b.len());
+
+    // The finished transcode is kept: the replay has byte ranges.
+    let mut ranged = false;
+    for _ in 0..50 {
+        let req = Request::builder()
+            .uri(format!("/Audio/{alac}/universal?{jellify_old}"))
+            .header(header::AUTHORIZATION, format!(r#"{CLIENT}, Token="tok""#))
+            .header(header::RANGE, "bytes=0-99")
+            .body(Body::empty())
+            .unwrap();
+        let resp = h.svc.clone().oneshot(req).await.unwrap();
+        if resp.status() == StatusCode::PARTIAL_CONTENT {
+            assert_eq!(resp.headers()[header::CONTENT_TYPE], "audio/mpeg");
+            let b = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(b.len(), 100);
+            ranged = true;
+            break;
+        }
+        let _ = resp.into_body().collect().await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(ranged, "replay never came from the cache");
+}

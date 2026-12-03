@@ -10,10 +10,12 @@ data_dir = "/data"
 cache_dir = "/cache"
 web_dir = "/usr/share/jellyfin/web"
 
-# nginx-proxy-manager's address(es) as seen from this container, so the real
-# client IP from X-Forwarded-For is trusted (remote-access checks, session
-# IPs). Fill in from `docker inspect npm-app-1` (RUNBOOK.md, step P4).
-known_proxies = []
+# Where nginx-proxy-manager's requests arrive from, so the real client IP
+# in X-Forwarded-For is trusted. NPM runs on the host network and forwards
+# to kenmore.skalthoff.com (kenmore's tailscale address) on the published
+# port, so the container sees this compose network's gateway, or kenmore's
+# own address if Docker's userland proxy is off. Check at T3 (RUNBOOK.md).
+known_proxies = ["10.200.1.1", "100.121.208.91"]
 
 ffmpeg = "/usr/lib/jellyfin-ffmpeg/ffmpeg"
 ffprobe = "/usr/lib/jellyfin-ffmpeg/ffprobe"

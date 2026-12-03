@@ -7,6 +7,7 @@
 
 pub mod album;
 pub mod art;
+pub mod lrclib;
 pub mod lyrics;
 pub mod names;
 pub mod tags;

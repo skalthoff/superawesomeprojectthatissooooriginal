@@ -33,6 +33,8 @@ pub fn router() -> Router<AppState> {
             get(playback_info).post(playback_info),
         )
         .route("/videos/{id}/{file}", get(video_file))
+        // Direct audio; `/Audio/{id}/universal` is the transcoder's.
+        .route("/audio/{id}/{file}", get(video_file))
         .route("/items/{id}/download", get(download))
 }
 
@@ -49,7 +51,12 @@ async fn playback_info(
     if item.kind.media_type().is_none() {
         return Err(ApiError::BadRequest("item is not playable".into()));
     }
-    let mut sources = media_sources(&s, &item).await?;
+    let is_audio = item.kind == jf_core::item::ItemKind::Audio;
+    let mut sources = if is_audio {
+        vec![crate::item_dto::audio_source(&item)]
+    } else {
+        media_sources(&s, &item).await?
+    };
     if let Some(ms) = q.str("MediaSourceId") {
         sources.retain(|src| src["Id"].as_str() == Some(ms));
     }
@@ -62,10 +69,14 @@ async fn playback_info(
     for src in &mut sources {
         let sid = src["Id"].as_str().unwrap_or_default().to_owned();
         let container = src["Container"].as_str().unwrap_or("mkv").to_owned();
+        let base = if is_audio { "Audio" } else { "Videos" };
         src["DirectStreamUrl"] = format!(
-            "/Videos/{sid}/stream.{container}?Static=true&mediaSourceId={sid}&api_key={token}"
+            "/{base}/{sid}/stream.{container}?Static=true&mediaSourceId={sid}&api_key={token}"
         )
         .into();
+        if is_audio {
+            continue;
+        }
         // Direct play, remux or transcode, from the client's profile.
         let info = match sid.parse::<JfId>() {
             Ok(source_id) => {
@@ -177,12 +188,23 @@ fn content_type(path: &std::path::Path) -> &'static str {
         Some("flac") => "audio/flac",
         Some("m4a" | "aac") => "audio/mp4",
         Some("ogg" | "oga" | "opus") => "audio/ogg",
+        Some("wav") => "audio/wav",
+        Some("aif" | "aiff") => "audio/aiff",
+        Some("wma") => "audio/x-ms-wma",
+        Some("ape") => "audio/x-ape",
+        Some("wv") => "audio/x-wavpack",
+        Some("dsf" | "dff") => "audio/dsd",
+        Some("mka") => "audio/x-matroska",
         _ => "application/octet-stream",
     }
 }
 
 /// Serve a file with range, HEAD and conditional-request support.
-async fn serve_file(path: PathBuf, req: Request, attachment: bool) -> ApiResult<Response> {
+pub(crate) async fn serve_file(
+    path: PathBuf,
+    req: Request,
+    attachment: bool,
+) -> ApiResult<Response> {
     if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
         return Err(ApiError::NotFound);
     }

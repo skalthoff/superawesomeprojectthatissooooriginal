@@ -1,4 +1,5 @@
 mod admin;
+mod audio;
 mod branding;
 mod collections;
 mod hls;
@@ -6,9 +7,12 @@ mod images;
 pub(crate) mod items;
 mod library;
 mod localization;
+mod lyrics;
 mod media_segments;
+mod music;
 mod names;
 mod playback;
+mod playlists;
 pub(crate) mod playstate;
 mod recommend;
 pub(crate) mod sessions;
@@ -42,11 +46,15 @@ pub fn router() -> Router<AppState> {
         .merge(images::router())
         .merge(playback::router())
         .merge(hls::router())
+        .merge(audio::router())
         .merge(subtitles::router())
         .merge(media_segments::router())
         .merge(socket::router())
         .merge(collections::router())
         .merge(names::router())
+        .merge(music::router())
+        .merge(lyrics::router())
+        .merge(playlists::router())
         .merge(admin::router())
         // Not implemented yet, but asked for by clients during setup and
         // login. Answer with "off" / "empty" rather than 404.
