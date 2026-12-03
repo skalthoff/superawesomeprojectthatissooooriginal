@@ -1106,6 +1106,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "jf-recommend"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "jf-core",
+ "serde_json",
+]
+
+[[package]]
 name = "jf-server"
 version = "0.1.0"
 dependencies = [
