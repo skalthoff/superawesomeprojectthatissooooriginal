@@ -10,6 +10,8 @@ jf-core.workspace = true
 jf-db.workspace = true
 jf-media.workspace = true
 jf-service.workspace = true
+image.workspace = true
+md-5.workspace = true
 argon2.workspace = true
 axum.workspace = true
 chrono.workspace = true
@@ -24,6 +26,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
+tempfile = "3"
+image.workspace = true
 
 [lints]
 workspace = true

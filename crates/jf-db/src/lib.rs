@@ -9,6 +9,7 @@ mod play_events;
 mod refresh;
 mod sessions;
 mod settings;
+mod user_data;
 mod users;
 
 use std::path::Path;
@@ -24,6 +25,10 @@ pub use play_events::{PlayEvent, PlayEventKind};
 pub use refresh::{ImageRecord, MetadataUpdate, ProbeTarget, RefreshTarget, StoredImage};
 pub use sessions::{NewSession, Session};
 pub use settings::ServerSettings;
+pub use user_data::{
+    EpisodeCounts, MAX_RESUME_PCT, MIN_RESUME_DURATION_SECONDS, MIN_RESUME_PCT, PlaybackStop,
+    UserData,
+};
 pub use users::User;
 
 /// Errors from the storage layer.

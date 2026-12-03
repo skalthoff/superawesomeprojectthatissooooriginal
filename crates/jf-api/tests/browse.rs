@@ -1,0 +1,557 @@
+//! End-to-end: add libraries, scan, browse, play, resume, as Jellyfin Web
+//! does it.
+
+use std::path::Path;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use jf_api::{AppState, app, service};
+use jf_core::config::Config;
+use jf_db::{Db, NewSession};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const CLIENT: &str =
+    r#"MediaBrowser Client="Jellyfin Web", Device="Firefox", DeviceId="dev-1", Version="10.11.0""#;
+
+struct Harness {
+    state: AppState,
+    svc: jf_api::Service,
+    token: String,
+    user: String,
+    _cache: tempfile::TempDir,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        let db = Db::open_in_memory().await.unwrap();
+        let user = db
+            .create_user("admin", None, &json!({"IsAdministrator": true}), &json!({}))
+            .await
+            .unwrap();
+        let token = "t0k3n".to_owned();
+        db.create_session(
+            &token,
+            &NewSession {
+                user_id: user.id,
+                device_id: "dev-1",
+                device_name: "Firefox",
+                client: "Jellyfin Web",
+                app_version: "10.11.0",
+            },
+        )
+        .await
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let config = Config {
+            cache_dir: cache.path().to_owned(),
+            ..Config::default()
+        };
+        let state = AppState::new(db, config).await.unwrap();
+        Self {
+            svc: service(app(state.clone())),
+            state,
+            token,
+            user: user.id.to_string(),
+            _cache: cache,
+        }
+    }
+
+    async fn raw(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Vec<u8>, String) {
+        let req = Request::builder().method(method).uri(uri).header(
+            header::AUTHORIZATION,
+            format!(r#"{CLIENT}, Token="{}""#, self.token),
+        );
+        let req = match body {
+            Some(b) => req
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(b.to_string())),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        let resp = self.svc.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, bytes, ct)
+    }
+
+    async fn call(&self, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let (st, bytes, _) = self.raw(method, uri, body).await;
+        (st, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn get(&self, uri: &str) -> Value {
+        let (st, v) = self.call("GET", uri, None).await;
+        assert_eq!(st, StatusCode::OK, "GET {uri}: {v}");
+        v
+    }
+}
+
+fn touch(root: &Path, rel: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, b"x").unwrap();
+}
+
+fn poster(root: &Path, rel: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    image::RgbImage::from_pixel(400, 600, image::Rgb([200, 30, 30]))
+        .save(p)
+        .unwrap();
+}
+
+fn names(v: &Value) -> Vec<String> {
+    v["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["Name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn libraries_browse_play_resume() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    poster(m, "movies/Alien (1979)/poster.jpg");
+    touch(m, "movies/Heat (1995)/Heat (1995).mkv");
+    touch(m, "tv/Show/Season 1/Show S01E01.mkv");
+    touch(m, "tv/Show/Season 1/Show S01E02.mkv");
+    touch(m, "tv/Show/Season 2/Show S02E01.mkv");
+    poster(m, "tv/Show/poster.jpg");
+
+    let h = Harness::new().await;
+    let movies_path = m.join("movies").to_string_lossy().into_owned();
+    let tv_path = m.join("tv").to_string_lossy().into_owned();
+
+    // Add libraries the way the dashboard does.
+    let (st, v) = h
+        .call(
+            "POST",
+            "/Library/VirtualFolders?collectionType=movies&refreshLibrary=false&name=Movies",
+            Some(json!({"LibraryOptions": {"PathInfos": [{"Path": movies_path}], "EnableRealtimeMonitor": true}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{v}");
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!(
+                "/Library/VirtualFolders?collectionType=tvshows&name=Shows&paths={}",
+                tv_path.replace('/', "%2F")
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let folders = h.get("/Library/VirtualFolders").await;
+    assert_eq!(folders.as_array().unwrap().len(), 2);
+    let movies_lib = folders[0]["ItemId"].as_str().unwrap().to_owned();
+    let tv_lib = folders[1]["ItemId"].as_str().unwrap().to_owned();
+    assert_eq!(folders[0]["LibraryOptions"]["EnableRealtimeMonitor"], true);
+    assert_eq!(folders[1]["Locations"][0], tv_path);
+
+    for lib in [&movies_lib, &tv_lib] {
+        h.state
+            .refresher
+            .refresh_library(lib.parse().unwrap())
+            .await
+            .unwrap();
+    }
+
+    // Home screen.
+    let views = h.get(&format!("/UserViews?userId={}", h.user)).await;
+    assert_eq!(names(&views), ["Movies", "Shows"]);
+    assert_eq!(views["Items"][0]["CollectionType"], "movies");
+    assert_eq!(views["Items"][1]["Type"], "CollectionFolder");
+
+    // Movie library page, as Jellyfin Web asks for it.
+    let movies = h
+        .get(&format!(
+            "/Users/{}/Items?SortBy=SortName,ProductionYear&SortOrder=Ascending&IncludeItemTypes=Movie&Recursive=true&Fields=PrimaryImageAspectRatio,MediaSourceCount&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Banner,Thumb&StartIndex=0&ParentId={movies_lib}&Limit=100",
+            h.user
+        ))
+        .await;
+    assert_eq!(names(&movies), ["Alien", "Heat"]);
+    assert_eq!(movies["TotalRecordCount"], 2);
+    let alien = &movies["Items"][0];
+    assert_eq!(alien["ProductionYear"], 1979);
+    let tag = alien["ImageTags"]["Primary"].as_str().unwrap().to_owned();
+    assert_eq!(alien["UserData"]["Played"], false);
+    let alien_id = alien["Id"].as_str().unwrap().to_owned();
+
+    // The poster, resized for a card.
+    let (st, bytes, ct) = h
+        .raw(
+            "GET",
+            &format!(
+                "/Items/{alien_id}/Images/Primary?fillHeight=300&fillWidth=200&quality=96&tag={tag}"
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ct, "image/jpeg");
+    let img = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((img.width(), img.height()), (200, 300));
+    // Again, from the cache.
+    let (st, bytes2, _) = h
+        .raw(
+            "GET",
+            &format!("/Items/{alien_id}/Images/Primary?fillHeight=300&fillWidth=200&quality=96"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bytes, bytes2);
+    let (st, _, _) = h
+        .raw("GET", &format!("/Items/{alien_id}/Images/Backdrop/0"), None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Item page.
+    let detail = h.get(&format!("/Users/{}/Items/{alien_id}", h.user)).await;
+    assert_eq!(detail["Name"], "Alien");
+    assert_eq!(detail["MediaSources"][0]["Protocol"], "File");
+    assert_eq!(detail["LocalTrailerCount"], 0);
+
+    // TV.
+    let shows = h
+        .get(&format!(
+            "/Items?ParentId={tv_lib}&IncludeItemTypes=Series&Recursive=true&userId={}",
+            h.user
+        ))
+        .await;
+    assert_eq!(names(&shows), ["Show"]);
+    let series_id = shows["Items"][0]["Id"].as_str().unwrap().to_owned();
+    assert_eq!(shows["Items"][0]["UserData"]["UnplayedItemCount"], 3);
+    assert_eq!(shows["Items"][0]["ChildCount"], 3);
+    let seasons = h
+        .get(&format!("/Shows/{series_id}/Seasons?userId={}", h.user))
+        .await;
+    assert_eq!(names(&seasons), ["Season 1", "Season 2"]);
+    let s1 = seasons["Items"][0]["Id"].as_str().unwrap().to_owned();
+    let eps = h
+        .get(&format!(
+            "/Shows/{series_id}/Episodes?seasonId={s1}&userId={}&Fields=Overview",
+            h.user
+        ))
+        .await;
+    assert_eq!(eps["TotalRecordCount"], 2);
+    let e1 = eps["Items"][0]["Id"].as_str().unwrap().to_owned();
+    let e2 = eps["Items"][1]["Id"].as_str().unwrap().to_owned();
+    assert_eq!(eps["Items"][0]["SeriesName"], "Show");
+    assert_eq!(eps["Items"][0]["SeasonName"], "Season 1");
+    assert!(eps["Items"][0]["SeriesPrimaryImageTag"].is_string());
+
+    // Recently added groups the new episodes under their series.
+    let latest = h
+        .get(&format!(
+            "/Items/Latest?ParentId={tv_lib}&userId={}",
+            h.user
+        ))
+        .await;
+    assert_eq!(latest[0]["Type"], "Series");
+    assert_eq!(latest[0]["ChildCount"], 3);
+
+    // Watch episode 1: stopping with no known runtime counts as played.
+    let (st, _) = h
+        .call(
+            "POST",
+            "/Sessions/Playing",
+            Some(json!({"ItemId": e1, "PositionTicks": 0})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let live = h.get("/Sessions").await;
+    assert_eq!(live[0]["NowPlayingItem"]["Id"], e1);
+    let (st, _) = h
+        .call(
+            "POST",
+            "/Sessions/Playing/Stopped",
+            Some(json!({"ItemId": e1, "PositionTicks": 1_000_000})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let next = h
+        .get(&format!("/Shows/NextUp?userId={}&Limit=24", h.user))
+        .await;
+    assert_eq!(next["Items"][0]["Id"], e2);
+    let shows = h
+        .get(&format!("/Items?Ids={series_id}&userId={}", h.user))
+        .await;
+    assert_eq!(shows["Items"][0]["UserData"]["UnplayedItemCount"], 2);
+
+    // Half-way through a movie: it shows under "Continue watching".
+    let (st, _) = h
+        .call(
+            "POST",
+            "/Sessions/Playing/Progress",
+            Some(json!({"ItemId": alien_id, "PositionTicks": 12_000_000_000_i64, "EventName": "timeupdate"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let resume = h
+        .get(&format!(
+            "/UserItems/Resume?userId={}&MediaTypes=Video&Limit=12",
+            h.user
+        ))
+        .await;
+    assert_eq!(names(&resume), ["Alien"]);
+    assert_eq!(
+        resume["Items"][0]["UserData"]["PlaybackPositionTicks"],
+        12_000_000_000_i64
+    );
+
+    // Favourites and played toggles.
+    let (st, d) = h
+        .call(
+            "POST",
+            &format!("/UserFavoriteItems/{alien_id}?userId={}", h.user),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(d["IsFavorite"], true);
+    let favs = h
+        .get(&format!(
+            "/Items?Recursive=true&Filters=IsFavorite&IncludeItemTypes=Movie&userId={}",
+            h.user
+        ))
+        .await;
+    assert_eq!(names(&favs), ["Alien"]);
+    let (st, d) = h
+        .call("POST", &format!("/UserPlayedItems/{series_id}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(d["Played"], true);
+    assert_eq!(d["UnplayedItemCount"], 0);
+    let (_, d) = h
+        .call("DELETE", &format!("/UserPlayedItems/{e2}"), None)
+        .await;
+    assert_eq!(d["Played"], false);
+
+    // Display preferences round-trip.
+    let prefs = h
+        .get(&format!(
+            "/DisplayPreferences/usersettings?userId={}&client=emby",
+            h.user
+        ))
+        .await;
+    assert_eq!(prefs["SortBy"], "SortName");
+    let mut p = prefs.clone();
+    p["CustomPrefs"]["homesection0"] = json!("resume");
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!(
+                "/DisplayPreferences/usersettings?userId={}&client=emby",
+                h.user
+            ),
+            Some(p),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let prefs = h
+        .get(&format!(
+            "/DisplayPreferences/usersettings?userId={}&client=emby",
+            h.user
+        ))
+        .await;
+    assert_eq!(prefs["CustomPrefs"]["homesection0"], "resume");
+
+    // Search across libraries.
+    let found = h
+        .get("/Items?searchTerm=heat&Recursive=true&IncludeItemTypes=Movie")
+        .await;
+    assert_eq!(names(&found), ["Heat"]);
+
+    // Rename and delete a library.
+    let (st, _) = h
+        .call(
+            "POST",
+            "/Library/VirtualFolders/Name?name=Shows&newName=TV",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = h
+        .call("DELETE", "/Library/VirtualFolders?name=TV", None)
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let views = h.get("/UserViews").await;
+    assert_eq!(names(&views), ["Movies"]);
+}
+
+#[tokio::test]
+async fn other_users_data_is_off_limits() {
+    let h = Harness::new().await;
+    let other = h
+        .state
+        .db
+        .create_user("kid", None, &json!({}), &json!({}))
+        .await
+        .unwrap();
+    h.state
+        .db
+        .create_session(
+            "kidtoken",
+            &NewSession {
+                user_id: other.id,
+                device_id: "dev-2",
+                device_name: "TV",
+                client: "Jellyfin Android TV",
+                app_version: "1",
+            },
+        )
+        .await
+        .unwrap();
+    let kid = Harness {
+        token: "kidtoken".into(),
+        user: other.id.to_string(),
+        state: h.state.clone(),
+        svc: h.svc.clone(),
+        _cache: tempfile::tempdir().unwrap(),
+    };
+    let (st, _) = kid
+        .call("GET", &format!("/Users/{}/Items", h.user), None)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = kid.call("GET", "/Library/VirtualFolders", None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+fn have(cmd: &str) -> bool {
+    std::process::Command::new(cmd)
+        .arg("-version")
+        .output()
+        .is_ok()
+}
+
+#[tokio::test]
+async fn playback_info_ranges_and_subtitles() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("ffmpeg not installed; skipping");
+        return;
+    }
+    let media = tempfile::tempdir().unwrap();
+    let dir = media.path().join("movies/Clip (2020)");
+    std::fs::create_dir_all(&dir).unwrap();
+    let srt = dir.join("in.srt.txt");
+    std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nHello there\n").unwrap();
+    let ok = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=320x240:rate=24",
+        ])
+        .args(["-f", "srt", "-i"])
+        .arg(&srt)
+        .args(["-map", "0", "-map", "1", "-c:v", "libx264", "-c:s", "srt"])
+        .args(["-metadata:s:s:0", "language=eng"])
+        .arg(dir.join("Clip (2020).mkv"))
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    std::fs::remove_file(&srt).unwrap();
+    // An external subtitle too.
+    std::fs::write(
+        dir.join("Clip (2020).de.srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\nHallo\n",
+    )
+    .unwrap();
+
+    let h = Harness::new().await;
+    let lib = h
+        .state
+        .db
+        .create_library(
+            "Movies",
+            Some("movies"),
+            &[media.path().join("movies").to_string_lossy().into_owned()],
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    h.state.refresher.refresh_library(lib.id).await.unwrap();
+    let movies = h.get("/Items?Recursive=true&IncludeItemTypes=Movie").await;
+    let id = movies["Items"][0]["Id"].as_str().unwrap().to_owned();
+
+    let (st, info) = h
+        .call(
+            "POST",
+            &format!(
+                "/Items/{id}/PlaybackInfo?UserId={}&StartTimeTicks=0",
+                h.user
+            ),
+            Some(json!({"DeviceProfile": {}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{info}");
+    let src = &info["MediaSources"][0];
+    assert_eq!(src["Container"], "mkv");
+    assert!(src["RunTimeTicks"].as_i64().unwrap() > 15_000_000);
+    let streams = src["MediaStreams"].as_array().unwrap();
+    let subs: Vec<&Value> = streams.iter().filter(|s| s["Type"] == "Subtitle").collect();
+    assert_eq!(subs.len(), 2, "{streams:?}");
+    assert!(info["PlaySessionId"].is_string());
+
+    // A byte range, as a browser seeking in the file asks for it.
+    let req = Request::builder()
+        .uri(format!(
+            "/Videos/{id}/stream.mkv?Static=true&mediaSourceId={id}&api_key={}",
+            h.token
+        ))
+        .header(header::RANGE, "bytes=0-99")
+        .body(Body::empty())
+        .unwrap();
+    let resp = h.svc.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(resp.headers()[header::CONTENT_TYPE], "video/x-matroska");
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.len(), 100);
+    // No token, no stream.
+    let (st, _, _) = {
+        let req = Request::builder()
+            .uri(format!("/Videos/{id}/stream.mkv?Static=true"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = h.svc.clone().oneshot(req).await.unwrap();
+        (resp.status(), (), ())
+    };
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Embedded and external subtitles as WebVTT.
+    for (sub, text) in [(subs[0], "Hello there"), (subs[1], "Hallo")] {
+        let url = sub["DeliveryUrl"].as_str().unwrap();
+        let (st, bytes, ct) = h.raw("GET", url, None).await;
+        assert_eq!(st, StatusCode::OK, "{url}");
+        assert!(ct.starts_with("text/vtt"));
+        let body = String::from_utf8(bytes).unwrap();
+        assert!(body.starts_with("WEBVTT") && body.contains(text), "{body}");
+    }
+}

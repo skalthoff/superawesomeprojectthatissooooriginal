@@ -1,0 +1,530 @@
+//! Played state, favourites, ratings, playback reports and display
+//! preferences.
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use jf_core::id::JfId;
+use jf_db::{PlayEvent, PlayEventKind, PlaybackStop, UserData};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::auth::Authed;
+use crate::error::{ApiError, ApiResult};
+use crate::item_dto::user_data_dto;
+use crate::query::Q;
+use crate::routes::items::{Viewer, viewer, visible_item};
+use crate::state::AppState;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/userplayeditems/{id}",
+            post(mark_played).delete(mark_unplayed),
+        )
+        .route(
+            "/users/{uid}/playeditems/{id}",
+            post(user_mark_played).delete(user_mark_unplayed),
+        )
+        .route("/userfavoriteitems/{id}", post(favorite).delete(unfavorite))
+        .route(
+            "/users/{uid}/favoriteitems/{id}",
+            post(user_favorite).delete(user_unfavorite),
+        )
+        .route("/useritems/{id}/rating", post(rate).delete(unrate))
+        .route(
+            "/users/{uid}/items/{id}/rating",
+            post(user_rate).delete(user_unrate),
+        )
+        .route(
+            "/useritems/{id}/userdata",
+            get(get_user_data).post(post_user_data),
+        )
+        .route(
+            "/users/{uid}/items/{id}/userdata",
+            get(user_get_user_data).post(user_post_user_data),
+        )
+        .route("/sessions/playing", post(playing))
+        .route("/sessions/playing/progress", post(progress))
+        .route("/sessions/playing/stopped", post(stopped))
+        .route(
+            "/sessions/playing/ping",
+            post(|_: Authed| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/displaypreferences/{id}",
+            get(get_display_prefs).post(post_display_prefs),
+        )
+}
+
+fn user_of(v: &Viewer) -> ApiResult<JfId> {
+    v.user
+        .ok_or_else(|| ApiError::BadRequest("a user is required".into()))
+}
+
+async fn data_dto(state: &AppState, v: &Viewer, id: JfId) -> ApiResult<Json<Value>> {
+    let user = user_of(v)?;
+    let item = visible_item(state, v, id).await?;
+    let d = state.db.user_data(user, &[id]).await?;
+    let counts = if item.kind.is_folder() {
+        let by_season = item.kind == jf_core::item::ItemKind::Season;
+        state
+            .db
+            .episode_counts(user, &[id], by_season)
+            .await?
+            .remove(&id)
+    } else {
+        None
+    };
+    Ok(Json(user_data_dto(&item, d.get(&id), counts.as_ref())))
+}
+
+async fn set_played(
+    state: &AppState,
+    v: &Viewer,
+    id: JfId,
+    played: bool,
+    q: &Q,
+) -> ApiResult<Json<Value>> {
+    let user = user_of(v)?;
+    visible_item(state, v, id).await?;
+    let at = q
+        .str("DatePlayed")
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.with_timezone(&chrono::Utc));
+    state.db.set_played(user, id, played, at).await?;
+    data_dto(state, v, id).await
+}
+
+async fn mark_played(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path(id): Path<JfId>,
+    q: Q,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, q.id("UserId")?)?;
+    set_played(&s, &v, id, true, &q).await
+}
+
+async fn mark_unplayed(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path(id): Path<JfId>,
+    q: Q,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, q.id("UserId")?)?;
+    set_played(&s, &v, id, false, &q).await
+}
+
+async fn user_mark_played(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path((uid, id)): Path<(JfId, JfId)>,
+    q: Q,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, Some(uid))?;
+    set_played(&s, &v, id, true, &q).await
+}
+
+async fn user_mark_unplayed(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path((uid, id)): Path<(JfId, JfId)>,
+    q: Q,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, Some(uid))?;
+    set_played(&s, &v, id, false, &q).await
+}
+
+async fn set_favorite(
+    state: &AppState,
+    auth: &Authed,
+    v: &Viewer,
+    id: JfId,
+    fav: bool,
+) -> ApiResult<Json<Value>> {
+    let user = user_of(v)?;
+    visible_item(state, v, id).await?;
+    state.db.set_favorite(user, id, fav).await?;
+    log_event(
+        state,
+        auth,
+        user,
+        id,
+        if fav {
+            PlayEventKind::Favorite
+        } else {
+            PlayEventKind::Unfavorite
+        },
+        None,
+    )
+    .await;
+    data_dto(state, v, id).await
+}
+
+async fn favorite(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path(id): Path<JfId>,
+    q: Q,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, q.id("UserId")?)?;
+    set_favorite(&s, &auth, &v, id, true).await
+}
+
+async fn unfavorite(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path(id): Path<JfId>,
+    q: Q,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, q.id("UserId")?)?;
+    set_favorite(&s, &auth, &v, id, false).await
+}
+
+async fn user_favorite(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path((uid, id)): Path<(JfId, JfId)>,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, Some(uid))?;
+    set_favorite(&s, &auth, &v, id, true).await
+}
+
+async fn user_unfavorite(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path((uid, id)): Path<(JfId, JfId)>,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, Some(uid))?;
+    set_favorite(&s, &auth, &v, id, false).await
+}
+
+async fn set_rating(
+    state: &AppState,
+    v: &Viewer,
+    id: JfId,
+    likes: Option<bool>,
+) -> ApiResult<Json<Value>> {
+    let user = user_of(v)?;
+    visible_item(state, v, id).await?;
+    let rating = likes.map(|l| if l { 10.0 } else { 0.0 });
+    state.db.set_rating(user, id, rating).await?;
+    data_dto(state, v, id).await
+}
+
+async fn rate(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path(id): Path<JfId>,
+    q: Q,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, q.id("UserId")?)?;
+    set_rating(&s, &v, id, q.bool("Likes")).await
+}
+
+async fn unrate(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path(id): Path<JfId>,
+    q: Q,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, q.id("UserId")?)?;
+    set_rating(&s, &v, id, None).await
+}
+
+async fn user_rate(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path((uid, id)): Path<(JfId, JfId)>,
+    q: Q,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, Some(uid))?;
+    set_rating(&s, &v, id, q.bool("Likes")).await
+}
+
+async fn user_unrate(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path((uid, id)): Path<(JfId, JfId)>,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, Some(uid))?;
+    set_rating(&s, &v, id, None).await
+}
+
+async fn get_user_data(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path(id): Path<JfId>,
+    q: Q,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, q.id("UserId")?)?;
+    data_dto(&s, &v, id).await
+}
+
+async fn user_get_user_data(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path((uid, id)): Path<(JfId, JfId)>,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, Some(uid))?;
+    data_dto(&s, &v, id).await
+}
+
+/// `UpdateUserItemDataDto`: only the fields sent change.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+struct UpdateUserData {
+    rating: Option<f64>,
+    played: Option<bool>,
+    play_count: Option<i64>,
+    is_favorite: Option<bool>,
+    likes: Option<bool>,
+    last_played_date: Option<chrono::DateTime<chrono::Utc>>,
+    playback_position_ticks: Option<i64>,
+}
+
+async fn update_user_data(
+    state: &AppState,
+    v: &Viewer,
+    id: JfId,
+    u: UpdateUserData,
+) -> ApiResult<Json<Value>> {
+    let user = user_of(v)?;
+    visible_item(state, v, id).await?;
+    let mut d: UserData = state
+        .db
+        .user_data(user, &[id])
+        .await?
+        .remove(&id)
+        .unwrap_or_default();
+    if let Some(r) = u.rating {
+        d.rating = Some(r);
+    } else if let Some(l) = u.likes {
+        d.rating = Some(if l { 10.0 } else { 0.0 });
+    }
+    if let Some(p) = u.played {
+        d.played = p;
+    }
+    if let Some(c) = u.play_count {
+        d.play_count = c;
+    }
+    if let Some(f) = u.is_favorite {
+        d.is_favorite = f;
+    }
+    if let Some(t) = u.last_played_date {
+        d.last_played_at = Some(t);
+    }
+    if let Some(p) = u.playback_position_ticks {
+        d.playback_position_ticks = p.max(0);
+    }
+    state.db.put_user_data(user, id, &d).await?;
+    data_dto(state, v, id).await
+}
+
+async fn post_user_data(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path(id): Path<JfId>,
+    q: Q,
+    Json(u): Json<UpdateUserData>,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, q.id("UserId")?)?;
+    update_user_data(&s, &v, id, u).await
+}
+
+async fn user_post_user_data(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path((uid, id)): Path<(JfId, JfId)>,
+    Json(u): Json<UpdateUserData>,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, Some(uid))?;
+    update_user_data(&s, &v, id, u).await
+}
+
+/// `PlaybackStartInfo`, `PlaybackProgressInfo` and `PlaybackStopInfo`
+/// share these fields.
+#[derive(Deserialize, Default, Debug)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct PlaybackReport {
+    pub item_id: Option<JfId>,
+    pub position_ticks: Option<i64>,
+    pub play_session_id: Option<String>,
+    pub media_source_id: Option<String>,
+    pub audio_stream_index: Option<i32>,
+    pub subtitle_stream_index: Option<i32>,
+    pub is_paused: bool,
+    pub event_name: Option<String>,
+    pub failed: bool,
+}
+
+async fn log_event(
+    state: &AppState,
+    auth: &Authed,
+    user: JfId,
+    item: JfId,
+    kind: PlayEventKind,
+    r: Option<&PlaybackReport>,
+) {
+    let duration = state
+        .db
+        .item(item)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|i| i.run_time_ticks);
+    let detail = r.map(|r| {
+        json!({
+            "MediaSourceId": r.media_source_id,
+            "AudioStreamIndex": r.audio_stream_index,
+            "SubtitleStreamIndex": r.subtitle_stream_index,
+        })
+    });
+    let e = PlayEvent {
+        user_id: user,
+        item_id: item,
+        kind,
+        play_session_id: r.and_then(|r| r.play_session_id.as_deref()),
+        device_id: auth.client.device_id.as_deref(),
+        client: auth.client.client.as_deref(),
+        position_ticks: r.and_then(|r| r.position_ticks),
+        duration_ticks: duration,
+        detail,
+    };
+    if let Err(err) = state.db.record_play_event(&e).await {
+        tracing::warn!(error = %err, "recording play event");
+    }
+}
+
+fn report_target(auth: &Authed, r: &PlaybackReport) -> ApiResult<Option<(JfId, JfId)>> {
+    let Some(user) = auth.user_id() else {
+        return Ok(None);
+    };
+    let item = r
+        .item_id
+        .or_else(|| r.media_source_id.as_deref().and_then(|m| m.parse().ok()));
+    Ok(item.map(|i| (user, i)))
+}
+
+async fn playing(
+    State(s): State<AppState>,
+    auth: Authed,
+    Json(r): Json<PlaybackReport>,
+) -> ApiResult<StatusCode> {
+    if let Some((user, item)) = report_target(&auth, &r)? {
+        log_event(&s, &auth, user, item, PlayEventKind::Start, Some(&r)).await;
+        s.sessions.started(&auth, item, &r).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn progress(
+    State(s): State<AppState>,
+    auth: Authed,
+    Json(r): Json<PlaybackReport>,
+) -> ApiResult<StatusCode> {
+    if let Some((user, item)) = report_target(&auth, &r)? {
+        if let Some(p) = r.position_ticks {
+            s.db.set_progress(user, item, p).await?;
+        }
+        let kind = match r
+            .event_name
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("pause") => Some(PlayEventKind::Pause),
+            Some("unpause") => Some(PlayEventKind::Resume),
+            _ => None,
+        };
+        if let Some(k) = kind {
+            log_event(&s, &auth, user, item, k, Some(&r)).await;
+        }
+        s.sessions.progress(&auth, item, &r).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn stopped(
+    State(s): State<AppState>,
+    auth: Authed,
+    Json(r): Json<PlaybackReport>,
+) -> ApiResult<StatusCode> {
+    if let Some((user, item)) = report_target(&auth, &r)? {
+        s.sessions.stopped(&auth).await;
+        if r.failed {
+            return Ok(StatusCode::NO_CONTENT);
+        }
+        let run_time = s.db.item(item).await?.and_then(|i| i.run_time_ticks);
+        let played =
+            s.db.playback_stopped(
+                user,
+                item,
+                PlaybackStop {
+                    position_ticks: r.position_ticks,
+                    run_time_ticks: run_time,
+                },
+            )
+            .await?;
+        let kind = if played {
+            PlayEventKind::Finish
+        } else {
+            PlayEventKind::Stop
+        };
+        log_event(&s, &auth, user, item, kind, Some(&r)).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn default_display_prefs(id: &str, client: &str) -> Value {
+    json!({
+        "Id": id,
+        "ViewType": "",
+        "SortBy": "SortName",
+        "IndexBy": "",
+        "RememberIndexing": false,
+        "PrimaryImageHeight": 250,
+        "PrimaryImageWidth": 250,
+        "CustomPrefs": {},
+        "ScrollDirection": "Horizontal",
+        "ShowBackdrop": true,
+        "RememberSorting": false,
+        "SortOrder": "Ascending",
+        "ShowSidebar": false,
+        "Client": client,
+    })
+}
+
+async fn get_display_prefs(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path(id): Path<String>,
+    q: Q,
+) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, q.id("UserId")?)?;
+    let client = q.str("Client").unwrap_or("emby").to_owned();
+    let Some(user) = v.user else {
+        return Ok(Json(default_display_prefs(&id, &client)));
+    };
+    let stored = s.db.display_preferences(user, &id, &client).await?;
+    Ok(Json(
+        stored.unwrap_or_else(|| default_display_prefs(&id, &client)),
+    ))
+}
+
+async fn post_display_prefs(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path(id): Path<String>,
+    q: Q,
+    Json(body): Json<Value>,
+) -> ApiResult<StatusCode> {
+    let v = viewer(&auth, q.id("UserId")?)?;
+    let user = user_of(&v)?;
+    let client = q.str("Client").unwrap_or("emby").to_owned();
+    s.db.set_display_preferences(user, &id, &client, &body)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
