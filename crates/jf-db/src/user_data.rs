@@ -186,7 +186,7 @@ impl Db {
         let at = at.map_or_else(now, |t| {
             t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
         });
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         for (id,) in ids {
             if played {
                 sqlx::query(

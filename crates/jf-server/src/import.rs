@@ -162,10 +162,16 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
     let db = Db::open(&staging)
         .await
         .with_context(|| format!("creating {}", staging.display()))?;
+    // Cover art taken from tracks goes where the server keeps it, so it
+    // is still there once the import's container is gone.
     let refresher = Refresher::new(
         db.clone(),
         Prober::new(&config.ffprobe, config.probe_concurrency),
-    );
+    )
+    .with_music(jf_service::MusicOptions {
+        art_dir: config.data_dir.join("metadata").join("music-art"),
+        concurrency: config.music_scan_concurrency,
+    });
     let opts = Options {
         scan: !args.no_scan,
         image_dir: config.data_dir.join("metadata").join("imported"),

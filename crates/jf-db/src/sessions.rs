@@ -59,7 +59,7 @@ impl Db {
     /// replaces that device's old token, as upstream does.
     pub async fn create_session(&self, token: &str, s: &NewSession<'_>) -> Result<Session> {
         let t = now();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         sqlx::query("DELETE FROM sessions WHERE user_id = ? AND device_id = ?")
             .bind(s.user_id.to_n())
             .bind(s.device_id)
@@ -100,6 +100,19 @@ impl Db {
              RETURNING token, user_id, device_id, device_name, client, app_version, created_at, last_used_at",
         )
         .bind(now())
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Session::from))
+    }
+
+    /// A session by token, without marking it used.
+    pub async fn session(&self, token: &str) -> Result<Option<Session>> {
+        let row: Option<SessionRow> = sqlx::query_as(
+            "SELECT token, user_id, device_id, device_name, client, app_version, created_at,
+                    last_used_at
+             FROM sessions WHERE token = ?",
+        )
         .bind(token)
         .fetch_optional(&self.pool)
         .await?;

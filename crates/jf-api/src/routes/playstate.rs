@@ -459,13 +459,40 @@ async fn log_event(
         .ok()
         .flatten()
         .and_then(|i| i.run_time_ticks);
-    let detail = r.map(|r| {
+    let mut detail = r.map(|r| {
         json!({
             "MediaSourceId": r.media_source_id,
             "AudioStreamIndex": r.audio_stream_index,
             "SubtitleStreamIndex": r.subtitle_stream_index,
+            "PlayMethod": r.play_method,
         })
     });
+    // What Playback Reporting keeps for each playback.
+    if matches!(kind, PlayEventKind::Stop | PlayEventKind::Finish)
+        && let Some(d) = detail.as_mut()
+    {
+        let so_far = state
+            .db
+            .playback_so_far(
+                user,
+                item,
+                r.and_then(|r| r.play_session_id.as_deref()),
+                auth.client.device_id.as_deref(),
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap_or_default();
+        d["PlayDuration"] = so_far.seconds.into();
+        d["PlayStarted"] = so_far.started.map(|t| t.to_rfc3339()).into();
+        // Stop reports don't say how it played; the start and progress
+        // reports did.
+        d["PlaybackMethod"] = r
+            .and_then(|r| r.play_method.clone())
+            .or(so_far.play_method)
+            .unwrap_or_else(|| "DirectPlay".into())
+            .into();
+        d["DeviceName"] = auth.client.device.clone().into();
+    }
     let e = PlayEvent {
         user_id: user,
         item_id: item,
@@ -479,6 +506,89 @@ async fn log_event(
     };
     if let Err(err) = state.db.record_play_event(&e).await {
         tracing::warn!(error = %err, "recording play event");
+    }
+}
+
+/// Close playbacks whose player stopped reporting without saying it
+/// stopped (closed tab, crash, a file the browser couldn't decode), as if
+/// it had: progress is saved and the play is logged.
+pub(crate) async fn close_stale_playbacks(state: &AppState, quiet: chrono::Duration) {
+    for (token, user, np) in state.sessions.take_stale(quiet).await {
+        let session = state.db.session(&token).await.ok().flatten();
+        let run_time = state
+            .db
+            .item(np.item_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|i| i.run_time_ticks);
+        // Without a runtime there's no telling it was finished: keep the
+        // position only.
+        let stopped = match run_time {
+            Some(_) => {
+                state
+                    .db
+                    .playback_stopped(
+                        user,
+                        np.item_id,
+                        PlaybackStop {
+                            position_ticks: Some(np.position_ticks),
+                            run_time_ticks: run_time,
+                        },
+                    )
+                    .await
+            }
+            None => state
+                .db
+                .set_progress(user, np.item_id, np.position_ticks)
+                .await
+                .map(|()| false),
+        };
+        let played = match stopped {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "closing a playback nobody stopped");
+                continue;
+            }
+        };
+        let device_id = session.as_ref().map(|s| s.device_id.as_str());
+        let so_far = state
+            .db
+            .playback_so_far(
+                user,
+                np.item_id,
+                np.play_session_id.as_deref(),
+                device_id,
+                np.updated,
+            )
+            .await
+            .unwrap_or_default();
+        let e = PlayEvent {
+            user_id: user,
+            item_id: np.item_id,
+            kind: if played {
+                PlayEventKind::Finish
+            } else {
+                PlayEventKind::Stop
+            },
+            play_session_id: np.play_session_id.as_deref(),
+            device_id,
+            client: session.as_ref().map(|s| s.client.as_str()),
+            position_ticks: Some(np.position_ticks),
+            duration_ticks: run_time,
+            detail: Some(json!({
+                "MediaSourceId": np.media_source_id,
+                "PlayDuration": so_far.seconds,
+                "PlayStarted": so_far.started.map(|t| t.to_rfc3339()),
+                "PlaybackMethod": so_far.play_method.unwrap_or_else(|| "DirectPlay".into()),
+                "DeviceName": session.as_ref().map(|s| s.device_name.clone()),
+                "StopReason": "NoReports",
+            })),
+        };
+        if let Err(err) = state.db.record_play_event(&e).await {
+            tracing::warn!(error = %err, "recording play event");
+        }
+        tracing::info!(item = %np.item_id, %user, "closed a playback whose player stopped reporting");
     }
 }
 

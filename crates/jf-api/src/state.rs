@@ -129,7 +129,25 @@ impl AppState {
             started: Instant::now(),
         };
         state.announce_added_items();
+        state.close_stale_playbacks();
         Ok(state)
+    }
+
+    /// Every minute, close playbacks whose player stopped reporting ten
+    /// minutes ago.
+    fn close_stale_playbacks(&self) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                crate::routes::playstate::close_stale_playbacks(
+                    &state,
+                    chrono::Duration::minutes(10),
+                )
+                .await;
+            }
+        });
     }
 
     /// Send "item added" webhooks when a refresh finishes, so the items

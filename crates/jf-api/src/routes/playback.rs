@@ -52,6 +52,16 @@ async fn playback_info(
         return Err(ApiError::BadRequest("item is not playable".into()));
     }
     let is_audio = item.kind == jf_core::item::ItemKind::Audio;
+    // Not probed yet (the refresh hasn't got to it): probe it now, or the
+    // client would be told to play a file it may not be able to decode.
+    let item = if !is_audio
+        && crate::item_dto::media_info(&item).is_none_or(|m| m.streams.is_empty())
+        && probe_now(&s, item.id).await
+    {
+        s.db.item(item.id).await?.unwrap_or(item)
+    } else {
+        item
+    };
     let mut sources = if is_audio {
         vec![crate::item_dto::audio_source(&item)]
     } else {
@@ -80,10 +90,20 @@ async fn playback_info(
         // Direct play, remux or transcode, from the client's profile.
         let info = match sid.parse::<JfId>() {
             Ok(source_id) => {
-                s.db.item(source_id)
-                    .await?
-                    .and_then(|i| crate::item_dto::media_info(&i))
-                    .map(|m| (source_id, m))
+                let mut info =
+                    s.db.item(source_id)
+                        .await?
+                        .and_then(|i| crate::item_dto::media_info(&i));
+                // Another version, not probed yet either.
+                if info.as_ref().is_none_or(|m| m.streams.is_empty())
+                    && probe_now(&s, source_id).await
+                {
+                    info =
+                        s.db.item(source_id)
+                            .await?
+                            .and_then(|i| crate::item_dto::media_info(&i));
+                }
+                info.map(|m| (source_id, m))
             }
             Err(_) => None,
         };
@@ -135,6 +155,19 @@ async fn playback_info(
         "MediaSources": sources,
         "PlaySessionId": play_session,
     })))
+}
+
+/// Probe an item that has no media info yet, waiting at most 30 seconds.
+/// Whether something was stored.
+async fn probe_now(s: &AppState, id: JfId) -> bool {
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            s.refresher.probe_now(id)
+        )
+        .await,
+        Ok(Ok(true))
+    )
 }
 
 /// The file behind a media source: the item, or one of its versions.

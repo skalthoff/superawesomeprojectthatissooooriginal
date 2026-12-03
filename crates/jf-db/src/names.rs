@@ -165,7 +165,7 @@ impl Db {
     pub async fn sync_names(&self) -> Result<()> {
         for kind in [ItemKind::Person, ItemKind::Genre, ItemKind::Studio] {
             let (all, _) = self.names(kind, &NameQuery::default()).await?;
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.write_tx().await?;
             for name in all {
                 sqlx::query(
                     "INSERT INTO names (id, kind, name) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",

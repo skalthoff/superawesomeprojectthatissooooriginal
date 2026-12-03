@@ -25,6 +25,7 @@ mod socket;
 mod startup;
 pub(crate) mod subtitles;
 mod system;
+mod usage_stats;
 mod user_admin;
 pub(crate) mod users;
 
@@ -61,5 +62,7 @@ pub fn router() -> Router<AppState> {
         .merge(playlists::router())
         .merge(admin::router())
         .merge(quickconnect::router())
+        .merge(usage_stats::router())
+        .merge(usage_stats::web_router())
         .fallback(|| async { StatusCode::NOT_FOUND })
 }
