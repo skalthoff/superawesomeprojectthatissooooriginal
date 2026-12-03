@@ -15,8 +15,13 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: compat-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
   # Keep in step with crates/jf-compat/spec/jellyfin-openapi-*.json.
   JELLYFIN_IMAGE: jellyfin/jellyfin:12.4
 
@@ -27,7 +32,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - uses: awalsh128/cache-apt-pkgs-action@v1
+        with:
+          packages: ffmpeg
+          version: 1
       - run: cargo build --locked -p jf-compat --bin jf-compat
       - name: Start Jellyfin
         run: |
@@ -55,7 +63,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - uses: awalsh128/cache-apt-pkgs-action@v1
+        with:
+          packages: ffmpeg
+          version: 1
       - run: cargo test --locked -p jf-compat --test clients
         env:
           JF_COMPAT_REPORT: ${{ github.workspace }}/compat-report.md

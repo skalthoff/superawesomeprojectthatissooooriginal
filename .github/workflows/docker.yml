@@ -2,6 +2,11 @@ name: Docker image
 
 # Builds the kenmore image on every PR and smoke-tests it. Pushes to GHCR
 # (ghcr.io/skalthoff/jellyfin-rs) from main and from v* tags only.
+#
+# The release binary is built on the runner, where Swatinem/rust-cache keeps
+# compiled dependencies between runs, and handed to the Dockerfile as the
+# `binary` stage. That skips the in-Docker cargo build, which rebuilt every
+# dependency whenever any Cargo.toml changed.
 on:
   push:
     branches: [main]
@@ -15,15 +20,29 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/skalthoff/jellyfin-rs
+  CARGO_TERM_COLOR: always
 
 jobs:
   image:
-    runs-on: ubuntu-latest
+    # Pinned: the binary must not need a newer glibc than the image's
+    # Debian trixie (2.41). Ubuntu 24.04 has 2.39. The smoke test would
+    # catch a mismatch.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+
+      - name: Build release binary
+        run: |
+          cargo build --release --locked --bin jellyfin-rs
+          mkdir -p dist && cp target/release/jellyfin-rs dist/
 
       - uses: docker/setup-buildx-action@v3
 
@@ -43,6 +62,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          build-contexts: binary=dist
           platforms: linux/amd64
           load: true
           tags: jellyfin-rs:ci
@@ -63,11 +83,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Same inputs as Build, so every layer comes from its cache.
       - name: Push
         if: github.event_name != 'pull_request'
         uses: docker/build-push-action@v6
         with:
           context: .
+          build-contexts: binary=dist
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
