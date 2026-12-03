@@ -121,7 +121,7 @@ fn sort(q: &Q) -> Vec<(ItemSort, bool)> {
         .filter_map(|(i, s)| {
             let key = match s.to_ascii_lowercase().as_str() {
                 // Jellyfin Web sorts series by "SeriesSortName,SortName".
-                "seriessortname" | "albumartist" | "album" | "artist" => ItemSort::SortName,
+                "seriessortname" => ItemSort::SortName,
                 "datelastcontentadded" => ItemSort::DateCreated,
                 "officialrating" => return None,
                 other => ItemSort::parse(other)?,
@@ -198,6 +198,11 @@ fn item_query(q: &Q, v: &Viewer) -> ApiResult<ItemQuery> {
         is_resumable: has("isresumable"),
         include_hidden: false,
         exclude_virtual: q.bool("IsMissing") != Some(true),
+        artist_ids: q.ids("ArtistIds"),
+        album_artist_ids: q.ids("AlbumArtistIds"),
+        contributing_artist_ids: q.ids("ContributingArtistIds"),
+        album_ids: q.ids("AlbumIds"),
+        linked: None,
         sort: sort(q),
         start_index: q.int("StartIndex").unwrap_or(0),
         limit: q.int("Limit"),
