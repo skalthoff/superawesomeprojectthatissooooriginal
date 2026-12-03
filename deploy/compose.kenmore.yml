@@ -14,6 +14,6 @@ services:
     volumes:
       - /mnt/jellyfin-ssd/jellyfin-rs/data:/data     # database (NVMe)
       - /mnt/jellyfin-ssd/jellyfin-rs/cache:/cache   # images, transcodes (NVMe)
-      - /bulk:/media:ro                              # ZFS media pool, read-only
+      - /mnt/speedy:/mnt/speedy:ro                   # ZFS pool "bulk", read-only; same path as today so imported item paths match
     environment:
       RUST_LOG: info
