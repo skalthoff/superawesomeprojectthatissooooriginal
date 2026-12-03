@@ -9,12 +9,8 @@
 [gaps]
 "jellify" = [
   "instant mix",
-  "lyrics",
   "similar artists",
-  "stream",
 ]
 "web-5-music" = [
   "GET /Items/${album_id}/InstantMix",
-  "lyrics",
-  "stream a track",
 ]

@@ -1,4 +1,5 @@
 mod admin;
+mod audio;
 mod branding;
 mod collections;
 mod hls;
@@ -43,6 +44,7 @@ pub fn router() -> Router<AppState> {
         .merge(images::router())
         .merge(playback::router())
         .merge(hls::router())
+        .merge(audio::router())
         .merge(subtitles::router())
         .merge(media_segments::router())
         .merge(socket::router())
