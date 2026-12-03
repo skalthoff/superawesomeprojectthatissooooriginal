@@ -71,3 +71,17 @@ name = "wait for tracks"
 req = "GET /Items?Recursive=true&IncludeItemTypes=Audio"
 retry_secs = 60
 expect = { min_items = { Items = 2 } }
+
+# Jellyfin adds tracks by file name first and reads their tags a moment
+# later; wait for the tags so later steps see artists, albums and titles.
+[[step]]
+name = "wait for track tags"
+req = "GET /Items?Recursive=true&IncludeItemTypes=Audio&SortBy=SortName&Fields=Genres"
+retry_secs = 60
+expect = { equals = { "Items.0.Name" = "First Song", "Items.0.Album" = "Test Album" }, present = ["Items.0.AlbumArtist", "Items.0.Genres.0"] }
+
+[[step]]
+name = "wait for album artists"
+req = "GET /Artists/AlbumArtists"
+retry_secs = 60
+expect = { min_items = { Items = 1 } }

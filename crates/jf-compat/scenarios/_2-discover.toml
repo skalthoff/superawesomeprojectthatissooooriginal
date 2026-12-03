@@ -45,6 +45,13 @@ req = "GET /Items?userId=${user_id}&Recursive=true&IncludeItemTypes=MusicAlbum"
 save = { album_id = "Items.0.Id" }
 
 [[step]]
+name = "wait for album cover"
+req = "GET /Items/${album_id}/Images/Primary"
+why = "cover.jpg is attached a moment after the album appears"
+retry_secs = 60
+expect = { content_type = "image/" }
+
+[[step]]
 name = "album artists"
 req = "GET /Artists/AlbumArtists?userId=${user_id}"
 save = { artist_id = "Items.0.Id" }
