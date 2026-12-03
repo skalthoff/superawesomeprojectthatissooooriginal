@@ -1,0 +1,657 @@
+//! `BaseItemDto`: how items look to clients.
+//!
+//! Built in batches: one query each for user data, images, related series
+//! and seasons, and episode counts, however many items are listed.
+
+use std::collections::{HashMap, HashSet};
+
+use jf_core::id::JfId;
+use jf_core::item::ItemKind;
+use jf_core::media::{MediaInfo, MediaStream};
+use jf_db::{EpisodeCounts, Item, ItemQuery, StoredImage, UserData};
+use md5::{Digest, Md5};
+use serde_json::{Map, Value, json};
+
+use crate::dto::jf_date;
+use crate::error::ApiResult;
+use crate::query::Q;
+use crate::state::AppState;
+
+/// Which optional fields to include.
+#[derive(Debug, Clone, Default)]
+pub struct DtoOptions {
+    /// Lowercased `Fields` values.
+    pub fields: HashSet<String>,
+    /// Every field (single-item requests).
+    pub all: bool,
+    pub user_data: bool,
+    pub is_admin: bool,
+}
+
+impl DtoOptions {
+    pub fn from_query(q: &Q, is_admin: bool) -> Self {
+        Self {
+            fields: q
+                .list("Fields")
+                .into_iter()
+                .map(|f| f.to_ascii_lowercase())
+                .collect(),
+            all: false,
+            user_data: q.bool("EnableUserData").unwrap_or(true),
+            is_admin,
+        }
+    }
+
+    pub fn all(is_admin: bool) -> Self {
+        Self {
+            all: true,
+            user_data: true,
+            is_admin,
+            ..Self::default()
+        }
+    }
+
+    fn has(&self, field: &str) -> bool {
+        self.all || self.fields.contains(&field.to_ascii_lowercase())
+    }
+}
+
+/// Jellyfin's image tag: changes whenever the image does.
+pub fn image_tag(img: &StoredImage) -> String {
+    let mut h = Md5::new();
+    h.update(img.path.as_bytes());
+    h.update(img.modified_at.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+/// A stable id for a name-only item (genre, studio, person).
+pub fn name_id(kind: ItemKind, name: &str) -> JfId {
+    JfId::for_item(kind.type_full_name(), &name.to_lowercase(), false)
+}
+
+fn primary_aspect(kind: ItemKind) -> Option<f64> {
+    match kind {
+        ItemKind::Movie
+        | ItemKind::Series
+        | ItemKind::Season
+        | ItemKind::BoxSet
+        | ItemKind::Person
+        | ItemKind::Folder
+        | ItemKind::Trailer => Some(2.0 / 3.0),
+        ItemKind::Episode | ItemKind::Video | ItemKind::CollectionFolder => Some(16.0 / 9.0),
+        ItemKind::MusicAlbum | ItemKind::Audio | ItemKind::MusicArtist | ItemKind::Playlist => {
+            Some(1.0)
+        }
+        _ => None,
+    }
+}
+
+fn image_tags(images: Option<&Vec<StoredImage>>) -> (Map<String, Value>, Vec<String>) {
+    let mut tags = Map::new();
+    let mut backdrops = Vec::new();
+    for img in images.into_iter().flatten() {
+        if img.image_type == "Backdrop" {
+            backdrops.push(image_tag(img));
+        } else if img.idx == 0 {
+            tags.insert(img.image_type.clone(), image_tag(img).into());
+        }
+    }
+    (tags, backdrops)
+}
+
+fn first_tag(images: Option<&Vec<StoredImage>>, kind: &str) -> Option<String> {
+    images?
+        .iter()
+        .find(|i| i.image_type == kind && i.idx == 0)
+        .map(image_tag)
+}
+
+/// `UserItemDataDto`.
+pub fn user_data_dto(item: &Item, d: Option<&UserData>, counts: Option<&EpisodeCounts>) -> Value {
+    let d = d.cloned().unwrap_or_default();
+    let mut v = json!({
+        "PlaybackPositionTicks": d.playback_position_ticks,
+        "PlayCount": d.play_count,
+        "IsFavorite": d.is_favorite,
+        "Played": d.played,
+        "Key": item.id,
+        "ItemId": item.id,
+    });
+    if let Some(t) = d.last_played_at {
+        v["LastPlayedDate"] = jf_date(t).into();
+    }
+    if let Some(r) = d.rating {
+        v["Rating"] = r.into();
+        v["Likes"] = (r >= 5.0).into();
+    }
+    if d.playback_position_ticks > 0
+        && let Some(rt) = item.run_time_ticks.filter(|&r| r > 0)
+    {
+        let pct = d.playback_position_ticks as f64 * 100.0 / rt as f64;
+        v["PlayedPercentage"] = pct.min(100.0).into();
+    }
+    if let Some(c) = counts {
+        v["UnplayedItemCount"] = c.unplayed.into();
+        v["Played"] = (c.total > 0 && c.unplayed == 0).into();
+        if let Some(t) = c.last_played_at {
+            v["LastPlayedDate"] = jf_date(t).into();
+        }
+    }
+    v
+}
+
+fn strings(meta: &Value, key: &str) -> Vec<String> {
+    meta.get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn name_pairs(kind: ItemKind, names: &[String]) -> Vec<Value> {
+    names
+        .iter()
+        .map(|n| json!({"Name": n, "Id": name_id(kind, n)}))
+        .collect()
+}
+
+fn video_type(item: &Item) -> &'static str {
+    match item.video_type.as_deref() {
+        Some("Dvd") => "Dvd",
+        Some("BluRay") => "BluRay",
+        Some("Iso") => "Iso",
+        _ => "VideoFile",
+    }
+}
+
+/// The parsed probe result of an item, if any.
+pub fn media_info(item: &Item) -> Option<MediaInfo> {
+    item.media_info
+        .as_ref()
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
+/// One `MediaSourceInfo` for a video item (or one of its versions).
+pub fn media_source(item: &Item, name: Option<&str>, external: &[MediaStream]) -> Value {
+    let info = media_info(item).unwrap_or_default();
+    let mut streams = info.streams.clone();
+    let first_external = streams.iter().map(|s| s.index + 1).max().unwrap_or(0);
+    for (i, s) in external.iter().enumerate() {
+        let mut s = s.clone();
+        s.index = first_external + i32::try_from(i).unwrap_or(0);
+        streams.push(s);
+    }
+    let default_audio = streams
+        .iter()
+        .filter(|s| s.kind == "Audio")
+        .find(|s| s.is_default)
+        .or_else(|| streams.iter().find(|s| s.kind == "Audio"))
+        .map(|s| s.index);
+    let default_sub = streams
+        .iter()
+        .filter(|s| s.kind == "Subtitle")
+        .find(|s| s.is_default || s.is_forced)
+        .map(|s| s.index);
+    let container = info.container.clone().or_else(|| item.container.clone());
+    let display_name = name.map(str::to_owned).unwrap_or_else(|| {
+        item.path
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or(&item.name)
+            .to_owned()
+    });
+    let mut v = json!({
+        "Protocol": "File",
+        "Id": item.id,
+        "Path": item.path,
+        "Type": "Default",
+        "Container": container,
+        "Size": item.size,
+        "Name": display_name,
+        "IsRemote": false,
+        "ETag": format!("{:x}", Md5::digest(item.updated_at.to_rfc3339().as_bytes())),
+        "RunTimeTicks": info.run_time_ticks.or(item.run_time_ticks),
+        "ReadAtNativeFramerate": false,
+        "IgnoreDts": false,
+        "IgnoreIndex": false,
+        "GenPtsInput": false,
+        "SupportsTranscoding": true,
+        "SupportsDirectStream": true,
+        "SupportsDirectPlay": true,
+        "IsInfiniteStream": false,
+        "UseMostCompatibleTranscodingProfile": false,
+        "RequiresOpening": false,
+        "RequiresClosing": false,
+        "RequiresLooping": false,
+        "SupportsProbing": true,
+        "VideoType": video_type(item),
+        "MediaStreams": streams,
+        "MediaAttachments": [],
+        "Formats": [],
+        "Bitrate": info.bitrate,
+        "RequiredHttpHeaders": {},
+        "TranscodingSubProtocol": "http",
+        "HasSegments": false,
+    });
+    if let Some(a) = default_audio {
+        v["DefaultAudioStreamIndex"] = a.into();
+    }
+    if let Some(s) = default_sub {
+        v["DefaultSubtitleStreamIndex"] = s.into();
+    }
+    v
+}
+
+/// External subtitle files next to a video.
+pub async fn external_streams(item: &Item) -> Vec<MediaStream> {
+    let Some(path) = item.path.clone() else {
+        return Vec::new();
+    };
+    if item.video_type.as_deref().is_some_and(|v| v != "VideoFile") {
+        return Vec::new();
+    }
+    let first = media_info(item)
+        .and_then(|m| m.streams.iter().map(|s| s.index + 1).max())
+        .unwrap_or(0);
+    tokio::task::spawn_blocking(move || {
+        jf_media::subtitles::external_subtitles(std::path::Path::new(&path), first)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Every media source of a video: itself and its alternate versions.
+pub async fn media_sources(state: &AppState, item: &Item) -> ApiResult<Vec<Value>> {
+    let mut versions = vec![item.clone()];
+    let primary = item.primary_version_id.unwrap_or(item.id);
+    if primary != item.id
+        && let Some(p) = state.db.item(primary).await?
+    {
+        versions.insert(0, p);
+    }
+    versions.extend(
+        state
+            .db
+            .alternate_versions(primary)
+            .await?
+            .into_iter()
+            .filter(|v| v.id != item.id),
+    );
+    // The requested item first, as upstream sorts it.
+    versions.sort_by_key(|v| v.id != item.id);
+    let mut out = Vec::new();
+    let many = versions.len() > 1;
+    for v in &versions {
+        let external = external_streams(v).await;
+        let name = many.then(|| version_name(v));
+        out.push(media_source(v, name.as_deref(), &external));
+    }
+    Ok(out)
+}
+
+/// A version's label: what its file name adds to the movie's name
+/// (`Movie - 2160p.mkv` gives `2160p`), else its resolution.
+fn version_name(v: &Item) -> String {
+    let stem = v
+        .path
+        .as_deref()
+        .and_then(|p| std::path::Path::new(p).file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if let Some((_, label)) = stem.rsplit_once(" - ") {
+        return label.trim().to_owned();
+    }
+    media_info(v)
+        .and_then(|m| {
+            m.streams
+                .iter()
+                .find(|s| s.kind == "Video")
+                .and_then(|s| s.display_title.clone())
+        })
+        .unwrap_or_else(|| stem.to_owned())
+}
+
+/// Builds DTOs for a batch of items.
+pub async fn item_dtos(
+    state: &AppState,
+    user: Option<JfId>,
+    items: &[Item],
+    opts: &DtoOptions,
+) -> ApiResult<Vec<Value>> {
+    let server_id = state.settings().await.server_id;
+    let ids: Vec<JfId> = items.iter().map(|i| i.id).collect();
+
+    // Related items: series and seasons of episodes, series of seasons.
+    let mut related_ids: HashSet<JfId> = HashSet::new();
+    for i in items {
+        related_ids.extend(i.series_id);
+        related_ids.extend(i.season_id);
+    }
+    related_ids.retain(|id| !ids.contains(id));
+    let related: HashMap<JfId, Item> = if related_ids.is_empty() {
+        HashMap::new()
+    } else {
+        state
+            .db
+            .query_items(&ItemQuery {
+                ids: related_ids.iter().copied().collect(),
+                include_hidden: true,
+                ..ItemQuery::default()
+            })
+            .await?
+            .0
+            .into_iter()
+            .map(|i| (i.id, i))
+            .collect()
+    };
+    let lookup = |id: JfId| -> Option<&Item> {
+        items
+            .iter()
+            .find(|i| i.id == id)
+            .or_else(|| related.get(&id))
+    };
+
+    let mut image_ids = ids.clone();
+    image_ids.extend(related.keys().copied());
+    let images = state.db.images_for(&image_ids).await?;
+
+    let user_data = match user {
+        Some(u) if opts.user_data => state.db.user_data(u, &ids).await?,
+        _ => HashMap::new(),
+    };
+    let counts_user = user.unwrap_or_default();
+    let series: Vec<JfId> = items
+        .iter()
+        .filter(|i| i.kind == ItemKind::Series)
+        .map(|i| i.id)
+        .collect();
+    let seasons: Vec<JfId> = items
+        .iter()
+        .filter(|i| i.kind == ItemKind::Season)
+        .map(|i| i.id)
+        .collect();
+    let mut counts = HashMap::new();
+    if !series.is_empty() {
+        counts.extend(state.db.episode_counts(counts_user, &series, false).await?);
+    }
+    if !seasons.is_empty() {
+        counts.extend(state.db.episode_counts(counts_user, &seasons, true).await?);
+    }
+    let libraries: HashMap<JfId, Option<String>> =
+        if items.iter().any(|i| i.kind == ItemKind::CollectionFolder) {
+            state
+                .db
+                .libraries()
+                .await?
+                .into_iter()
+                .map(|l| (l.id, l.collection_type))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let mut v = base(item, server_id, opts);
+        let own = images.get(&item.id);
+        let (tags, backdrops) = image_tags(own);
+        let has_primary = tags.contains_key("Primary");
+        v["ImageTags"] = Value::Object(tags);
+        v["BackdropImageTags"] = backdrops.clone().into();
+        v["ImageBlurHashes"] = json!({});
+        if has_primary && let Some(a) = primary_aspect(item.kind) {
+            v["PrimaryImageAspectRatio"] = a.into();
+        }
+
+        if item.kind == ItemKind::CollectionFolder {
+            v["CollectionType"] = libraries.get(&item.id).cloned().flatten().into();
+        }
+
+        // Series and season context for episodes and seasons.
+        if let Some(sid) = item.series_id
+            && let Some(s) = lookup(sid)
+        {
+            v["SeriesName"] = s.name.clone().into();
+            v["SeriesId"] = json!(sid);
+            let simg = images.get(&sid);
+            if let Some(t) = first_tag(simg, "Primary") {
+                v["SeriesPrimaryImageTag"] = t.into();
+            }
+            if backdrops.is_empty() {
+                let b: Vec<String> = simg
+                    .into_iter()
+                    .flatten()
+                    .filter(|i| i.image_type == "Backdrop")
+                    .map(image_tag)
+                    .collect();
+                if !b.is_empty() {
+                    v["ParentBackdropItemId"] = json!(sid);
+                    v["ParentBackdropImageTags"] = b.into();
+                }
+            }
+            for (kind, id_key, tag_key) in [
+                ("Logo", "ParentLogoItemId", "ParentLogoImageTag"),
+                ("Thumb", "ParentThumbItemId", "ParentThumbImageTag"),
+                ("Art", "ParentArtItemId", "ParentArtImageTag"),
+            ] {
+                if let Some(t) = first_tag(simg, kind) {
+                    v[id_key] = json!(sid);
+                    v[tag_key] = t.into();
+                }
+            }
+            if let Some(st) = s
+                .metadata
+                .get("Status")
+                .and_then(Value::as_str)
+                .filter(|_| item.kind == ItemKind::Season)
+            {
+                v["Status"] = st.into();
+            }
+        }
+        if let Some(sid) = item.season_id
+            && let Some(s) = lookup(sid)
+        {
+            v["SeasonId"] = json!(sid);
+            v["SeasonName"] = s.name.clone().into();
+            if !has_primary && let Some(t) = first_tag(images.get(&sid), "Primary") {
+                // Not upstream, but harmless: lets cards fall back to the
+                // season poster.
+                v["ParentPrimaryImageItemId"] = json!(sid);
+                v["ParentPrimaryImageTag"] = t.into();
+            }
+        }
+
+        let c = counts.get(&item.id);
+        if let Some(c) = c {
+            v["ChildCount"] = c.total.into();
+            v["RecursiveItemCount"] = c.total.into();
+        } else if matches!(
+            item.kind,
+            ItemKind::CollectionFolder | ItemKind::Folder | ItemKind::BoxSet
+        ) && (opts.has("ChildCount") || opts.all)
+        {
+            v["ChildCount"] = state.db.child_count(item.id).await?.into();
+        }
+        if user.is_some() && opts.user_data {
+            v["UserData"] = user_data_dto(item, user_data.get(&item.id), c);
+        }
+
+        if item.kind.media_type() == Some("Video")
+            && (opts.has("MediaSources") || opts.has("MediaStreams"))
+        {
+            let sources = media_sources(state, item).await?;
+            if let Some(first) = sources.first() {
+                v["MediaStreams"] = first["MediaStreams"].clone();
+                v["HasSubtitles"] = first["MediaStreams"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|s| s["Type"] == "Subtitle"))
+                    .into();
+            }
+            if opts.has("MediaSources") {
+                v["MediaSources"] = sources.into();
+            }
+        }
+        if opts.all {
+            let extras = state.db.extras(item.id).await?;
+            let trailers = extras
+                .iter()
+                .filter(|e| e.extra_type.as_deref() == Some("Trailer"))
+                .count();
+            v["LocalTrailerCount"] = trailers.into();
+            v["SpecialFeatureCount"] = (extras.len() - trailers).into();
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+/// The fields that come from the item row alone.
+fn base(item: &Item, server_id: JfId, opts: &DtoOptions) -> Value {
+    let meta = &item.metadata;
+    let mut v = json!({
+        "Name": item.name,
+        "ServerId": server_id,
+        "Id": item.id,
+        "Etag": format!("{:x}", Md5::digest(item.updated_at.to_rfc3339().as_bytes())),
+        "DateCreated": jf_date(item.created_at),
+        "CanDelete": false,
+        "CanDownload": item.kind.media_type().is_some(),
+        "SortName": item.forced_sort_name.clone().unwrap_or_else(|| item.sort_name.clone()),
+        "IsFolder": item.is_folder,
+        "Type": item.kind.as_str(),
+        "LocationType": if item.is_virtual { "Virtual" } else { "FileSystem" },
+        "MediaType": item.kind.media_type().unwrap_or("Unknown"),
+        "PlayAccess": "Full",
+    });
+    let set = |v: &mut Value, k: &str, x: Value| {
+        if !x.is_null() {
+            v[k] = x;
+        }
+    };
+    set(&mut v, "ParentId", json!(item.parent_id));
+    set(&mut v, "PremiereDate", json!(item.premiere_date.map(date)));
+    set(&mut v, "EndDate", json!(item.end_date.map(date)));
+    set(&mut v, "OfficialRating", json!(item.official_rating));
+    set(&mut v, "CommunityRating", json!(item.community_rating));
+    set(&mut v, "CriticRating", json!(item.critic_rating));
+    set(&mut v, "RunTimeTicks", json!(item.run_time_ticks));
+    set(&mut v, "ProductionYear", json!(item.production_year));
+    set(&mut v, "IndexNumber", json!(item.index_number));
+    set(&mut v, "IndexNumberEnd", json!(item.index_number_end));
+    set(&mut v, "ParentIndexNumber", json!(item.parent_index_number));
+    set(&mut v, "Container", json!(item.container));
+    set(&mut v, "OriginalTitle", json!(item.original_title));
+    if item.kind.media_type() == Some("Video") {
+        v["VideoType"] = video_type(item).into();
+        if let Some(info) = media_info(item)
+            && let Some(vs) = info.streams.iter().find(|s| s.kind == "Video")
+        {
+            set(&mut v, "Width", json!(vs.width));
+            set(&mut v, "Height", json!(vs.height));
+            v["IsHD"] = vs.width.is_some_and(|w| w >= 1200).into();
+        }
+    }
+    if item.kind == ItemKind::Series {
+        set(
+            &mut v,
+            "Status",
+            meta.get("Status").cloned().unwrap_or_default(),
+        );
+        v["AirDays"] = json!([]);
+    }
+    if let Some(e) = &item.extra_type {
+        v["ExtraType"] = e.clone().into();
+    }
+    if opts.has("Overview") {
+        set(&mut v, "Overview", json!(item.overview));
+    }
+    if opts.has("Taglines") {
+        v["Taglines"] = json!(item.tagline.iter().collect::<Vec<_>>());
+    }
+    if opts.has("Genres") {
+        let g = strings(meta, "Genres");
+        v["GenreItems"] = name_pairs(ItemKind::Genre, &g).into();
+        v["Genres"] = g.into();
+    }
+    if opts.has("Studios") {
+        v["Studios"] = name_pairs(ItemKind::Studio, &strings(meta, "Studios")).into();
+    }
+    if opts.has("Tags") {
+        v["Tags"] = strings(meta, "Tags").into();
+    }
+    if opts.has("ProductionLocations") {
+        v["ProductionLocations"] = strings(meta, "ProductionLocations").into();
+    }
+    if opts.has("ProviderIds") {
+        v["ProviderIds"] = meta.get("ProviderIds").cloned().unwrap_or(json!({}));
+    }
+    if opts.has("ExternalUrls") {
+        v["ExternalUrls"] = external_urls(item).into();
+    }
+    if opts.has("People") {
+        let people: Vec<Value> = meta
+            .get("People")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let name = p.get("Name")?.as_str()?;
+                let mut o = json!({
+                    "Name": name,
+                    "Id": name_id(ItemKind::Person, name),
+                    "Type": p.get("Type").cloned().unwrap_or("Actor".into()),
+                });
+                if let Some(r) = p.get("Role").and_then(Value::as_str) {
+                    o["Role"] = r.into();
+                }
+                Some(o)
+            })
+            .collect();
+        v["People"] = people.into();
+    }
+    if opts.has("Chapters")
+        && let Some(info) = media_info(item)
+    {
+        v["Chapters"] = serde_json::to_value(&info.chapters).unwrap_or_default();
+    }
+    if opts.is_admin && opts.has("Path") {
+        set(&mut v, "Path", json!(item.path));
+    }
+    if opts.has("DateLastMediaAdded") && item.is_folder {
+        v["DateLastMediaAdded"] = jf_date(item.updated_at).into();
+    }
+    v
+}
+
+fn date(d: chrono::NaiveDate) -> String {
+    format!("{d}T00:00:00.0000000Z")
+}
+
+fn external_urls(item: &Item) -> Vec<Value> {
+    let ids = item.metadata.get("ProviderIds");
+    let get = |k: &str| ids.and_then(|i| i.get(k)).and_then(Value::as_str);
+    let mut out = Vec::new();
+    if let Some(id) = get("Imdb") {
+        out.push(json!({"Name": "IMDb", "Url": format!("https://www.imdb.com/title/{id}")}));
+    }
+    if let Some(id) = get("Tmdb") {
+        let kind = if item.kind == ItemKind::Movie {
+            "movie"
+        } else {
+            "tv"
+        };
+        out.push(
+            json!({"Name": "TheMovieDb", "Url": format!("https://www.themoviedb.org/{kind}/{id}")}),
+        );
+    }
+    if let Some(id) = get("Tvdb") {
+        out.push(
+            json!({"Name": "TheTVDB", "Url": format!("https://thetvdb.com/?tab=series&id={id}")}),
+        );
+    }
+    out
+}

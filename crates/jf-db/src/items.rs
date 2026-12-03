@@ -241,6 +241,12 @@ pub struct ItemQuery {
     /// Names starting with this (case-insensitive).
     pub name_starts_with: Option<String>,
     pub years: Vec<i32>,
+    /// Items with any of these genres (case-insensitive).
+    pub genres: Vec<String>,
+    /// Items with any of these official ratings.
+    pub official_ratings: Vec<String>,
+    /// Only items added after this time.
+    pub min_date_created: Option<chrono::DateTime<chrono::Utc>>,
     /// Only libraries the user may see; `None` means all.
     pub library_ids: Option<Vec<JfId>>,
     /// The user whose played state, favourites and resume points filter
@@ -369,6 +375,29 @@ impl ItemQuery {
                 sep.push_bind(*y);
             }
             q.push(")");
+        }
+        if !self.genres.is_empty() {
+            push_where(q, &mut first);
+            q.push("EXISTS (SELECT 1 FROM json_each(i.metadata, '$.Genres') g WHERE lower(g.value) IN (");
+            let mut sep = q.separated(", ");
+            for g in &self.genres {
+                sep.push_bind(g.to_lowercase());
+            }
+            q.push("))");
+        }
+        if !self.official_ratings.is_empty() {
+            push_where(q, &mut first);
+            q.push("i.official_rating IN (");
+            let mut sep = q.separated(", ");
+            for r in &self.official_ratings {
+                sep.push_bind(r.as_str());
+            }
+            q.push(")");
+        }
+        if let Some(t) = self.min_date_created {
+            push_where(q, &mut first);
+            q.push("i.created_at > ")
+                .push_bind(t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
         }
         if let Some(libs) = &self.library_ids {
             push_where(q, &mut first);
