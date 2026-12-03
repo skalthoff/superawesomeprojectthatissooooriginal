@@ -54,7 +54,9 @@ Config keys (all optional): `bind` (default `0.0.0.0:8096`), `data_dir`,
 `known_proxies` (reverse proxies trusted to report the client address),
 `ffmpeg` and `ffprobe` (binaries; default from `PATH`), `probe_concurrency`
 (files probed at once during a scan, default 4), `music_scan_concurrency`
-(audio files whose tags are read at once, default 8) and `scan_interval_minutes`
+(audio files whose tags are read at once, default 8), `lrclib_url` (where
+lyrics for tracks without a lyrics file are looked up, default
+`https://lrclib.net`; empty turns it off) and `scan_interval_minutes`
 (automatic rescans of every library, default 720; 0 turns them off).
 
 `jellyfin-rs healthcheck` asks a running server's `/health` endpoint whether

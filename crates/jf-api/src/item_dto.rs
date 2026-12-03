@@ -392,10 +392,13 @@ pub async fn item_dtos(
         .filter(|i| is_music(i.kind))
         .map(|i| i.id)
         .collect();
-    let links = if music_ids.is_empty() {
-        HashMap::new()
+    let (links, stored_lyrics) = if music_ids.is_empty() {
+        (HashMap::new(), HashSet::new())
     } else {
-        state.db.links_for(&music_ids).await?
+        (
+            state.db.links_for(&music_ids).await?,
+            state.db.have_stored_lyrics(&music_ids).await?,
+        )
     };
     let libraries: HashMap<JfId, Option<String>> =
         if items.iter().any(|i| i.kind == ItemKind::CollectionFolder) {
@@ -426,6 +429,9 @@ pub async fn item_dtos(
         if item.id == jf_db::collections_folder_id() {
             v["Type"] = "ManualCollectionsFolder".into();
             v["CollectionType"] = "boxsets".into();
+        } else if item.id == jf_db::playlists_folder_id() {
+            v["Type"] = "ManualPlaylistsFolder".into();
+            v["CollectionType"] = "playlists".into();
         } else if item.kind == ItemKind::CollectionFolder {
             v["CollectionType"] = libraries.get(&item.id).cloned().flatten().into();
         }
@@ -486,6 +492,9 @@ pub async fn item_dtos(
 
         if is_music(item.kind) {
             music_fields(&mut v, item, links.get(&item.id), opts);
+            if stored_lyrics.contains(&item.id) {
+                v["HasLyrics"] = true.into();
+            }
             if let Some(aid) = item.album_id
                 && let Some(album) = lookup(aid)
             {
@@ -508,6 +517,17 @@ pub async fn item_dtos(
                     .await?;
                 v["ChildCount"] = n.into();
             }
+        }
+
+        if item.kind == ItemKind::Playlist
+            && let Some(info) = state.db.playlist_info(item.id).await?
+        {
+            let n = state.db.playlist_entries(item.id).await?.len();
+            v["ChildCount"] = n.into();
+            v["MediaType"] = info.media_type.as_deref().unwrap_or("Unknown").into();
+            v["CanDelete"] = user
+                .is_some_and(|u| info.owner_user_id == Some(u) || opts.is_admin)
+                .into();
         }
 
         let c = counts.get(&item.id);

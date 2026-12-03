@@ -10,6 +10,7 @@ jf-core.workspace = true
 jf-db.workspace = true
 jf-media.workspace = true
 jf-service.workspace = true
+jf-music.workspace = true
 jf-subtitles.workspace = true
 jf-segments.workspace = true
 jf-transcode.workspace = true

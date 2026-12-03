@@ -556,7 +556,10 @@ impl ItemQuery {
                 q.push("0");
             } else {
                 // By-name artists and genres belong to no library.
-                q.push("(i.library_id IS NULL AND i.kind IN ('MusicArtist', 'MusicGenre') OR i.library_id IN (");
+                q.push(
+                    "(i.library_id IS NULL AND i.kind IN ('MusicArtist', 'MusicGenre', 'Playlist') \
+                     OR i.library_id IN (",
+                );
                 let mut sep = q.separated(", ");
                 for l in libs {
                     sep.push_bind(l.to_n());
@@ -568,6 +571,22 @@ impl ItemQuery {
                 }
                 q.push("))");
             }
+        }
+        if let Some(u) = self.user_id {
+            // Playlists only for their owner, the users they are shared
+            // with, or everyone when public.
+            push_where(q, &mut first);
+            q.push(
+                "(i.kind != 'Playlist' OR EXISTS (SELECT 1 FROM playlists pl WHERE pl.id = i.id \
+                 AND (pl.is_public = 1 OR pl.owner_user_id = ",
+            )
+            .push_bind(u.to_n())
+            .push(
+                " OR EXISTS (SELECT 1 FROM playlist_shares ps WHERE ps.playlist_id = i.id \
+                 AND ps.user_id = ",
+            )
+            .push_bind(u.to_n())
+            .push("))))");
         }
         if self.exclude_virtual {
             push_where(q, &mut first);

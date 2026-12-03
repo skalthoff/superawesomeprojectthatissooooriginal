@@ -8,6 +8,7 @@ mod edit;
 mod import;
 mod items;
 mod libraries;
+mod lyrics;
 mod music;
 mod names;
 mod play_events;
@@ -31,13 +32,14 @@ pub use edit::{EditField, EditValue, ItemEdit};
 pub use import::{ImportedSession, ImportedUser};
 pub use items::{Item, ItemQuery, ItemSort, LinkedFilter};
 pub use libraries::{LibraryRecord, ScanStats, library_id_for_name};
+pub use lyrics::StoredLyrics;
 pub use music::{
     AlbumTrackRow, AlbumUpdate, ArtTarget, Link, LinkType, LyricRow, TagTarget, TrackTagResult,
     TrackUpdate,
 };
 pub use names::{NameQuery, name_id};
 pub use play_events::{PlayEvent, PlayEventKind};
-pub use playlists::{NewPlaylist, NewPlaylistEntry};
+pub use playlists::{NewPlaylist, NewPlaylistEntry, PlaylistInfo, playlists_folder_id};
 pub use refresh::{ImageRecord, MetadataUpdate, ProbeTarget, RefreshTarget, StoredImage};
 pub use segments::SegmentCandidate;
 pub use sessions::{NewSession, Session};

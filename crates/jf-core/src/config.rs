@@ -53,6 +53,9 @@ pub struct Config {
     /// How many audio files to read tags (and cover art) from at once
     /// while scanning music.
     pub music_scan_concurrency: usize,
+    /// Where to look up lyrics for tracks that have none (LRCLIB); empty
+    /// turns internet lyrics off.
+    pub lrclib_url: String,
     /// Minutes between automatic scans of every library; 0 turns them off.
     pub scan_interval_minutes: u64,
     /// Find intros and credits in TV episodes after each scan (audio
@@ -139,6 +142,7 @@ impl Default for Config {
             ffprobe: PathBuf::from("ffprobe"),
             probe_concurrency: 4,
             music_scan_concurrency: 8,
+            lrclib_url: "https://lrclib.net".to_owned(),
             scan_interval_minutes: 12 * 60,
             detect_segments: true,
             transcoding: Transcoding::default(),

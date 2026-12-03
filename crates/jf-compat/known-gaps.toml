@@ -8,22 +8,9 @@
 
 [gaps]
 "jellify" = [
-  "create playlist",
-  "delete playlist",
   "instant mix",
-  "lyrics",
-  "playlist tracks",
-  "remove from playlist",
-  "rename playlist",
-  "reorder playlist",
   "similar artists",
-  "user playlists",
 ]
 "web-5-music" = [
   "GET /Items/${album_id}/InstantMix",
-  "add to playlist",
-  "create playlist",
-  "delete playlist",
-  "lyrics",
-  "playlist items",
 ]
