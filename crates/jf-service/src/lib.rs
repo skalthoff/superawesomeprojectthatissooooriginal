@@ -27,6 +27,7 @@ use jf_db::{Db, DbError, LibraryRecord, ScanStats};
 use jf_library::{CollectionType, Library, ScanError};
 use jf_media::Prober;
 use jf_providers::Providers;
+use tokio::sync::broadcast;
 
 /// Why a refresh did not run or stopped.
 #[derive(Debug, thiserror::Error)]
@@ -64,6 +65,25 @@ pub struct RefreshReport {
     pub probe_failed: usize,
     /// Internet metadata lookups.
     pub remote: RemoteCounts,
+    /// Items whose metadata or streams changed (not counting added ones).
+    pub updated_ids: Vec<JfId>,
+}
+
+/// What other parts of the server hear about refreshes, through
+/// [`Refresher::subscribe`].
+#[derive(Debug, Clone)]
+pub enum RefreshEvent {
+    /// A library refresh began.
+    Started { library: JfId },
+    /// A library refresh finished; the ids say what changed.
+    Finished {
+        library: JfId,
+        added: Vec<JfId>,
+        updated: Vec<JfId>,
+        removed: Vec<JfId>,
+    },
+    /// A library refresh failed; nothing was removed.
+    Failed { library: JfId },
 }
 
 /// Runs library refreshes, one at a time per library. Cheap to clone.
@@ -73,6 +93,7 @@ pub struct Refresher {
     prober: Prober,
     providers: Option<Providers>,
     running: Arc<Mutex<HashSet<JfId>>>,
+    events: broadcast::Sender<RefreshEvent>,
 }
 
 /// Removes a library from the running set when its refresh ends.
@@ -97,6 +118,7 @@ impl Refresher {
             prober,
             providers: None,
             running: Arc::new(Mutex::new(HashSet::new())),
+            events: broadcast::channel(64).0,
         }
     }
 
@@ -185,6 +207,13 @@ impl Refresher {
         }
     }
 
+    /// Hear about refreshes as they start and finish. A slow listener
+    /// misses events rather than holding refreshes up.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<RefreshEvent> {
+        self.events.subscribe()
+    }
+
     /// Whether a library is being refreshed now.
     #[must_use]
     pub fn is_running(&self, id: JfId) -> bool {
@@ -254,7 +283,17 @@ impl Refresher {
             .library(id)
             .await?
             .ok_or(RefreshError::NotFound(id))?;
+        let _ = self.events.send(RefreshEvent::Started { library: id });
         let result = self.run(&record, probe).await;
+        let _ = self.events.send(match &result {
+            Ok(r) => RefreshEvent::Finished {
+                library: id,
+                added: r.scan.added_ids.clone(),
+                updated: r.updated_ids.clone(),
+                removed: r.scan.removed_ids.clone(),
+            },
+            Err(_) => RefreshEvent::Failed { library: id },
+        });
         match &result {
             Ok(r) => tracing::info!(
                 library = %record.name,
@@ -296,29 +335,39 @@ impl Refresher {
         let scan = self.db.apply_scan(record.id, &items).await?;
         drop(items);
 
-        let local_updated = self.local_pass(record.id).await?;
+        let mut updated = self.local_pass(record.id).await?;
+        let local_updated = updated.len();
         let (probed, probe_failed) = if probe {
-            self.probe_pass(record.id).await?
+            let (ids, failed) = self.probe_pass(record.id).await?;
+            let n = ids.len();
+            updated.extend(ids);
+            (n, failed)
         } else {
             (0, 0)
         };
         // Internet lookups wait for a full refresh: the importer scans first
         // and only then marks the items it brought metadata for.
         let remote = if probe {
-            self.remote_pass(record.id, ct).await?
+            let r = self.remote_pass(record.id, ct).await?;
+            updated.extend(r.updated_ids.iter().copied());
+            r
         } else {
             RemoteCounts::default()
         };
+        let added: HashSet<JfId> = scan.added_ids.iter().copied().collect();
+        let mut seen = HashSet::new();
+        updated.retain(|id| !added.contains(id) && seen.insert(*id));
         Ok(RefreshReport {
             scan,
             local_updated,
             probed,
             probe_failed,
             remote,
+            updated_ids: updated,
         })
     }
 
-    async fn local_pass(&self, library_id: JfId) -> Result<usize, RefreshError> {
+    async fn local_pass(&self, library_id: JfId) -> Result<Vec<JfId>, RefreshError> {
         let targets = self.db.refresh_targets(library_id).await?;
         let found = tokio::task::spawn_blocking(move || local::local_pass(&targets))
             .await
@@ -334,10 +383,10 @@ impl Refresher {
             }
             self.db.replace_images(r.id, "local", &r.images).await?;
         }
-        Ok(found.len())
+        Ok(found.iter().map(|r| r.id).collect())
     }
 
-    async fn probe_pass(&self, library_id: JfId) -> Result<(usize, usize), RefreshError> {
+    async fn probe_pass(&self, library_id: JfId) -> Result<(Vec<JfId>, usize), RefreshError> {
         let targets = self.db.items_needing_probe(library_id).await?;
         let mut set = tokio::task::JoinSet::new();
         for t in targets {
@@ -347,7 +396,7 @@ impl Refresher {
                 (t, r)
             });
         }
-        let (mut ok, mut failed) = (0, 0);
+        let (mut ok, mut failed) = (Vec::new(), 0);
         while let Some(joined) = set.join_next().await {
             let (t, r) = joined.map_err(|e| RefreshError::Task(e.to_string()))?;
             let Ok(id) = t.id.parse::<JfId>() else {
@@ -358,7 +407,7 @@ impl Refresher {
                     self.db
                         .set_media_info(id, &info, t.file_modified_at.as_deref())
                         .await?;
-                    ok += 1;
+                    ok.push(id);
                 }
                 Err(e) => {
                     tracing::warn!(path = %t.path, error = %e, "probe failed");

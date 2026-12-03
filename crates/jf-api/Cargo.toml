@@ -30,6 +30,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
+tokio-tungstenite = "0.29"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tempfile = "3"
 image.workspace = true
 

@@ -19,6 +19,8 @@ pub struct AppState {
     pub refresher: Refresher,
     /// What each device is playing now.
     pub sessions: crate::live::LiveSessions,
+    /// Open `/socket` connections.
+    pub hub: crate::hub::Hub,
 }
 
 impl AppState {
@@ -39,8 +41,12 @@ impl AppState {
                      new movies and series get no internet metadata"
             );
         }
+        let refresher = Refresher::new(db.clone(), prober).with_providers(providers);
+        let hub = crate::hub::Hub::default();
+        hub.follow_refreshes(&refresher);
         Ok(Self {
-            refresher: Refresher::new(db.clone(), prober).with_providers(providers),
+            refresher,
+            hub,
             sessions: crate::live::LiveSessions::default(),
             db,
             config: Arc::new(config),

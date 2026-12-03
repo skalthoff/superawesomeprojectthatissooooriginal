@@ -48,11 +48,15 @@ impl TryFrom<LibraryRow> for LibraryRecord {
 }
 
 /// What applying a scan changed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanStats {
     pub added: usize,
     pub updated: usize,
     pub removed: usize,
+    /// The items the scan added.
+    pub added_ids: Vec<JfId>,
+    /// The items the scan removed.
+    pub removed_ids: Vec<JfId>,
 }
 
 /// The id Jellyfin gives a library's CollectionFolder. Its folder lives at
@@ -315,6 +319,7 @@ impl Db {
             .await?;
             if is_new {
                 stats.added += 1;
+                stats.added_ids.push(item.id);
             } else {
                 stats.updated += 1;
             }
@@ -329,6 +334,9 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
             stats.removed += 1;
+            if let Ok(id) = id.parse() {
+                stats.removed_ids.push(id);
+            }
         }
         sqlx::query("UPDATE libraries SET last_scan_at = ? WHERE id = ?")
             .bind(&ts)
