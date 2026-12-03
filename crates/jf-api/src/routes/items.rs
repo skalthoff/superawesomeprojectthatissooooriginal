@@ -322,6 +322,22 @@ async fn view_items(state: &AppState, v: &Viewer, collections: bool) -> ApiResul
     {
         ids.push(folder);
     }
+    // So do playlists the user can see.
+    if collections && let Some(u) = v.user {
+        let (_, n) = state
+            .db
+            .query_items(&ItemQuery {
+                include_kinds: vec![ItemKind::Playlist],
+                user_id: Some(u),
+                include_hidden: true,
+                limit: Some(0),
+                ..ItemQuery::default()
+            })
+            .await?;
+        if n > 0 {
+            ids.push(jf_db::playlists_folder_id());
+        }
+    }
     if ids.is_empty() {
         return Ok(Vec::new());
     }

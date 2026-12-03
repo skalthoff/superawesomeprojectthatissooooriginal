@@ -426,6 +426,9 @@ pub async fn item_dtos(
         if item.id == jf_db::collections_folder_id() {
             v["Type"] = "ManualCollectionsFolder".into();
             v["CollectionType"] = "boxsets".into();
+        } else if item.id == jf_db::playlists_folder_id() {
+            v["Type"] = "ManualPlaylistsFolder".into();
+            v["CollectionType"] = "playlists".into();
         } else if item.kind == ItemKind::CollectionFolder {
             v["CollectionType"] = libraries.get(&item.id).cloned().flatten().into();
         }
@@ -508,6 +511,17 @@ pub async fn item_dtos(
                     .await?;
                 v["ChildCount"] = n.into();
             }
+        }
+
+        if item.kind == ItemKind::Playlist
+            && let Some(info) = state.db.playlist_info(item.id).await?
+        {
+            let n = state.db.playlist_entries(item.id).await?.len();
+            v["ChildCount"] = n.into();
+            v["MediaType"] = info.media_type.as_deref().unwrap_or("Unknown").into();
+            v["CanDelete"] = user
+                .is_some_and(|u| info.owner_user_id == Some(u) || opts.is_admin)
+                .into();
         }
 
         let c = counts.get(&item.id);

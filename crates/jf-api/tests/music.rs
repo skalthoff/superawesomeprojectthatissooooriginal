@@ -343,3 +343,224 @@ async fn music_browse() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body[..], b"fLaC");
 }
+
+#[tokio::test]
+async fn playlists() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    for (n, title) in [(1, "Alpha"), (2, "Bravo"), (3, "Charlie")] {
+        track(
+            m,
+            &format!("Band/Record/0{n} {title}.flac"),
+            &[
+                ("title", title),
+                ("artist", "Band"),
+                ("album", "Record"),
+                ("track", &n.to_string()),
+            ],
+        );
+    }
+    let h = Harness::new().await;
+    let lib = h
+        .state
+        .db
+        .create_library(
+            "Music",
+            Some("music"),
+            &[m.to_str().unwrap().to_owned()],
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    h.state.refresher.refresh_library(lib.id).await.unwrap();
+    let tracks = h
+        .get(&format!(
+            "/Items?ParentId={}&IncludeItemTypes=Audio&Recursive=true&SortBy=IndexNumber",
+            lib.id
+        ))
+        .await;
+    let t: Vec<String> = tracks["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["Id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(t.len(), 3);
+
+    // Create with two tracks, as Jellify does.
+    let created = h
+        .call(
+            "POST",
+            "/Playlists",
+            Some(
+                json!({"Name": "Mix", "Ids": [t[0], t[1]], "UserId": h.user, "MediaType": "Audio"}),
+            ),
+        )
+        .await;
+    assert_eq!(created.0, StatusCode::OK, "{}", created.1);
+    let pl = created.1["Id"].as_str().unwrap().to_owned();
+    let mine = h
+        .get(&format!(
+            "/Items?userId={}&includeItemTypes=Playlist&recursive=true&sortBy=SortName&fields=ChildCount",
+            h.user
+        ))
+        .await;
+    assert_eq!(names(&mine), ["Mix"]);
+    assert_eq!(mine["Items"][0]["ChildCount"], 2);
+    assert_eq!(mine["Items"][0]["MediaType"], "Audio");
+    let views = h.get(&format!("/UserViews?userId={}", h.user)).await;
+    assert!(
+        views["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["CollectionType"] == "playlists"),
+        "{views}"
+    );
+
+    let entries = |v: &Value| -> Vec<(String, String)> {
+        v["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["Name"].as_str().unwrap().to_owned(),
+                    i["PlaylistItemId"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let items = h
+        .get(&format!("/Playlists/{pl}/Items?userId={}", h.user))
+        .await;
+    let e = entries(&items);
+    assert_eq!(e.len(), 2);
+    // The first occurrence's entry id is the item's.
+    assert_eq!(e[0].1, t[0]);
+
+    // Adding a track already there does nothing, unless duplicates are
+    // allowed (the fork's flag).
+    let st = h
+        .call(
+            "POST",
+            &format!("/Playlists/{pl}/Items?ids={},{}", t[0], t[2]),
+            None,
+        )
+        .await
+        .0;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    h.call(
+        "POST",
+        &format!("/Playlists/{pl}/Items?ids={}&allowDuplicates=true", t[0]),
+        None,
+    )
+    .await;
+    let e = entries(&h.get(&format!("/Playlists/{pl}/Items")).await);
+    let order: Vec<&str> = e.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(order, ["Alpha", "Bravo", "Charlie", "Alpha"]);
+    assert_ne!(e[3].1, e[0].1, "a repeat gets its own entry id");
+
+    // Move the last entry to the top, then remove it.
+    let st = h
+        .call(
+            "POST",
+            &format!("/Playlists/{pl}/Items/{}/Move/0", e[3].1),
+            None,
+        )
+        .await
+        .0;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let e = entries(&h.get(&format!("/Playlists/{pl}/Items")).await);
+    assert_eq!(e[0].0, "Alpha");
+    let repeat = e[0].1.clone();
+    h.call(
+        "DELETE",
+        &format!("/Playlists/{pl}/Items?entryIds={repeat}"),
+        None,
+    )
+    .await;
+    let e = entries(&h.get(&format!("/Playlists/{pl}/Items")).await);
+    let order: Vec<&str> = e.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(order, ["Alpha", "Bravo", "Charlie"]);
+
+    // The fork's batch move, sort and shuffle.
+    h.call(
+        "POST",
+        &format!("/Playlists/{pl}/Items/Move"),
+        Some(json!({"Items": [{"PlaylistItemId": e[2].1, "NewIndex": 0}]})),
+    )
+    .await;
+    let e = entries(&h.get(&format!("/Playlists/{pl}/Items")).await);
+    assert_eq!(e[0].0, "Charlie");
+    h.call(
+        "POST",
+        &format!("/Playlists/{pl}/Sort"),
+        Some(json!({"SortBy": "Name", "SortOrder": "Descending"})),
+    )
+    .await;
+    let e = entries(&h.get(&format!("/Playlists/{pl}/Items")).await);
+    let order: Vec<&str> = e.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(order, ["Charlie", "Bravo", "Alpha"]);
+    let st = h
+        .call("POST", &format!("/Playlists/{pl}/Shuffle"), None)
+        .await
+        .0;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let e = entries(
+        &h.get(&format!("/Playlists/{pl}/Items?StartIndex=1&Limit=1"))
+            .await,
+    );
+    assert_eq!(e.len(), 1);
+
+    // Rename, then sharing info.
+    let st = h
+        .call(
+            "POST",
+            &format!("/Playlists/{pl}"),
+            Some(json!({"Name": "Renamed"})),
+        )
+        .await
+        .0;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(h.get(&format!("/Items/{pl}")).await["Name"], "Renamed");
+    let info = h.get(&format!("/Playlists/{pl}")).await;
+    assert_eq!(info["OpenAccess"], false);
+    assert_eq!(info["ItemIds"].as_array().unwrap().len(), 3);
+
+    // Another user doesn't see it until it is shared.
+    let other = h
+        .state
+        .db
+        .create_user("guest", None, &json!({}), &json!({}))
+        .await
+        .unwrap();
+    let theirs = h
+        .get(&format!(
+            "/Items?userId={}&includeItemTypes=Playlist&recursive=true",
+            other.id
+        ))
+        .await;
+    assert_eq!(theirs["TotalRecordCount"], 0);
+    h.call(
+        "POST",
+        &format!("/Playlists/{pl}/Users/{}", other.id),
+        Some(json!({"CanEdit": false})),
+    )
+    .await;
+    let theirs = h
+        .get(&format!(
+            "/Items?userId={}&includeItemTypes=Playlist&recursive=true",
+            other.id
+        ))
+        .await;
+    assert_eq!(names(&theirs), ["Renamed"]);
+    let users = h.get(&format!("/Playlists/{pl}/Users")).await;
+    assert_eq!(users[0]["CanEdit"], false);
+
+    // Delete.
+    let st = h.call("DELETE", &format!("/Items/{pl}"), None).await.0;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = h.call("GET", &format!("/Playlists/{pl}/Items"), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}

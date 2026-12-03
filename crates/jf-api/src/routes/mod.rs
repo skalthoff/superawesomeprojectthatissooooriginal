@@ -10,6 +10,7 @@ mod media_segments;
 mod music;
 mod names;
 mod playback;
+mod playlists;
 pub(crate) mod playstate;
 pub(crate) mod sessions;
 mod socket;
@@ -47,6 +48,7 @@ pub fn router() -> Router<AppState> {
         .merge(collections::router())
         .merge(names::router())
         .merge(music::router())
+        .merge(playlists::router())
         .merge(admin::router())
         // Not implemented yet, but asked for by clients during setup and
         // login. Answer with "off" / "empty" rather than 404.
