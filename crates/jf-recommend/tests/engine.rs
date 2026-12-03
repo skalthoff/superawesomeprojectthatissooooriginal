@@ -614,3 +614,52 @@ fn musicbrainz_ids_join_differently_spelled_artists() {
     let mix = m.instant_mix(&MixSeed::Item(id("artist")), &Scope::default(), 5, 1);
     assert_eq!(mix, vec![id("t1")]);
 }
+
+#[test]
+fn rows_are_never_built_around_a_movie_the_viewer_cannot_see() {
+    let mut items = movie_library();
+    items[0].library_id = Some(id("hidden")); // Arrival
+    let me = id("me");
+    let m = Model::build(
+        Snapshot {
+            items: items.clone(),
+            events: vec![watched(me, "Arrival", 1), watched(me, "Notting Hill", 3)],
+            ..Snapshot::default()
+        },
+        Params::default(),
+        now(),
+    );
+    let libs = [id("movies")];
+    let scope = Scope {
+        user: Some(me),
+        libraries: Some(&libs),
+    };
+    let rows = m.movie_recommendations(&scope, 10, 4);
+    assert!(!rows.is_empty());
+    assert!(
+        rows.iter()
+            .all(|r| r.baseline_name != "Arrival" && r.baseline_name != "Denis Villeneuve")
+    );
+}
+
+#[test]
+fn suggestions_report_how_many_were_eligible() {
+    let items = movie_library();
+    let me = id("me");
+    let m = Model::build(
+        Snapshot {
+            items,
+            events: vec![watched(me, "Arrival", 1)],
+            ..Snapshot::default()
+        },
+        Params::default(),
+        now(),
+    );
+    let scope = Scope {
+        user: Some(me),
+        libraries: None,
+    };
+    let (ids, total) = m.suggestions_counted(&[ItemKind::Movie], &scope, 3);
+    assert_eq!(ids.len(), 3);
+    assert_eq!(total, 9);
+}

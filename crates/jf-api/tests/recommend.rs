@@ -245,6 +245,17 @@ async fn similar_suggestions_rows_and_mixes() {
     let s = names(&sugg);
     assert!(!s.contains(&"Arrival".to_owned()), "{s:?}");
     assert_eq!(s[0], "Dune", "{s:?}");
+    let page = h
+        .get(&format!(
+            "/Items/Suggestions?userId={}&type=Movie&limit=1",
+            h.user
+        ))
+        .await;
+    assert_eq!(page["Items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        page["TotalRecordCount"], 4,
+        "every unwatched movie is eligible"
+    );
 
     let rows = h
         .get(&format!(

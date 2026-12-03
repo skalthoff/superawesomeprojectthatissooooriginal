@@ -84,9 +84,14 @@ async fn render(state: &AppState, v: &Viewer, q: &Q, ids: &[JfId]) -> ApiResult<
 }
 
 fn result(items: Vec<Value>, start: usize) -> Json<Value> {
+    let total = items.len() + start;
+    paged(items, start, total)
+}
+
+fn paged(items: Vec<Value>, start: usize, total: usize) -> Json<Value> {
     Json(json!({
         "Items": items,
-        "TotalRecordCount": items.len() + start,
+        "TotalRecordCount": total,
         "StartIndex": start,
     }))
 }
@@ -133,9 +138,10 @@ async fn suggestions(State(state): State<AppState>, auth: Authed, q: Q) -> ApiRe
     let start = q.int::<usize>("StartIndex").unwrap_or(0).min(MAX_LIMIT);
     let n = limit(&q, 10);
     let m = model(&state).await?;
-    let ids = m.suggestions(&kinds, &scope(&v), start + n);
+    let (ids, eligible) = m.suggestions_counted(&kinds, &scope(&v), start + n);
     let page: Vec<JfId> = ids.into_iter().skip(start).take(n).collect();
-    Ok(result(render(&state, &v, &q, &page).await?, start))
+    let dtos = render(&state, &v, &q, &page).await?;
+    Ok(paged(dtos, start, eligible.max(start)))
 }
 
 /// `/Movies/Recommendations`: the rows of the movie library's

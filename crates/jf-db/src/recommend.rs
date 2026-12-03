@@ -212,13 +212,37 @@ impl Db {
                 (SELECT COALESCE(MAX(id), 0) FROM play_events),
                 (SELECT COUNT(*) FROM items),
                 (SELECT COALESCE(MAX(updated_at), '') FROM items),
-                (SELECT COUNT(*) || ':' || COALESCE(SUM(play_count), 0) || ':'
-                        || COALESCE(SUM(is_favorite), 0) || ':' || COALESCE(SUM(rating), 0)
-                        || ':' || COALESCE(MAX(last_played_at), '')
+                -- Weighted by rowid so moving a favourite or rating from one
+                -- row to another changes the sum, not just the totals.
+                (SELECT COUNT(*) || ':' || COALESCE(MAX(last_played_at), '') || ':'
+                        || TOTAL(rowid * (play_count * 7 + is_favorite * 13 + played * 3
+                                          + COALESCE(rating, -1) * 17 + 1))
                  FROM user_item_data)",
         )
         .fetch_one(&self.pool)
         .await?;
         Ok(format!("{a}/{b}/{c}/{d}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn fingerprint_sees_a_favourite_move_between_items() {
+        let db = Db::open_in_memory().await.unwrap();
+        let u = db
+            .create_user("a", None, &json!({}), &json!({}))
+            .await
+            .unwrap();
+        let (a, b) = (JfId::new_random(), JfId::new_random());
+        db.set_favorite(u.id, a, true).await.unwrap();
+        db.set_favorite(u.id, b, false).await.unwrap();
+        let before = db.rec_fingerprint().await.unwrap();
+        db.set_favorite(u.id, a, false).await.unwrap();
+        db.set_favorite(u.id, b, true).await.unwrap();
+        assert_ne!(db.rec_fingerprint().await.unwrap(), before);
     }
 }

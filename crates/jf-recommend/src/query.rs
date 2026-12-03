@@ -271,6 +271,18 @@ impl Model {
     /// `MusicAlbum`, `MusicArtist` and `Audio`; empty means movies and series.
     #[must_use]
     pub fn suggestions(&self, kinds: &[ItemKind], scope: &Scope<'_>, limit: usize) -> Vec<JfId> {
+        self.suggestions_counted(kinds, scope, limit).0
+    }
+
+    /// [`Self::suggestions`], plus how many items were eligible in all, for
+    /// paging.
+    #[must_use]
+    pub fn suggestions_counted(
+        &self,
+        kinds: &[ItemKind],
+        scope: &Scope<'_>,
+        limit: usize,
+    ) -> (Vec<JfId>, usize) {
         let kinds: Vec<ItemKind> = if kinds.is_empty() {
             vec![ItemKind::Movie, ItemKind::Series]
         } else {
@@ -311,11 +323,14 @@ impl Model {
                 pool.push((c, s));
             }
         }
+        let eligible = pool.len();
         let pool = top_k(pool, limit.saturating_mul(4).max(40));
-        self.mmr(pool, limit, 0.35)
+        let ids = self
+            .mmr(pool, limit, 0.35)
             .into_iter()
             .map(|i| self.nodes[i as usize].id)
-            .collect()
+            .collect();
+        (ids, eligible)
     }
 
     fn suggest_artists(&self, taste: Option<&Taste>, scope: &Scope<'_>) -> Vec<(Ix, f32)> {
@@ -416,7 +431,8 @@ impl Model {
         let mut recent: Vec<(Ix, chrono::DateTime<chrono::Utc>)> = t
             .last_played
             .iter()
-            .filter(|&(&i, _)| movie(i) && t.affinity.get(&i).is_none_or(|&a| a > 0.0))
+            .filter(|&(&i, _)| movie(i) && self.visible(i, scope))
+            .filter(|&(&i, _)| t.affinity.get(&i).is_none_or(|&a| a > 0.0))
             .map(|(&i, &at)| (i, at))
             .collect();
         recent.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -425,7 +441,8 @@ impl Model {
         let mut liked: Vec<(Ix, f32)> = t
             .affinity
             .iter()
-            .filter(|&(&i, _)| movie(i))
+            // A baseline is shown by name, so it must be one the viewer may see.
+            .filter(|&(&i, _)| movie(i) && self.visible(i, scope))
             .filter(|&(i, _)| {
                 t.favorites.contains(i) || t.ratings.get(i).is_some_and(|&r| r >= 7.5)
             })
