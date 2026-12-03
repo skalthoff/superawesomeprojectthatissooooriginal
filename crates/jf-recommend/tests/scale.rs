@@ -14,7 +14,10 @@ const MIN: i64 = 60 * 10_000_000;
 struct Lcg(u64);
 impl Lcg {
     fn next(&mut self, n: usize) -> usize {
-        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
         ((self.0 >> 33) as usize) % n
     }
 }
@@ -31,7 +34,11 @@ fn kenmore_sized_library() {
     for a in 0..5662 {
         let artist = format!("artist {a}");
         let g = format!("genre {}", r.next(genres));
-        items.push(ItemInput::new(JfId::new_random(), ItemKind::MusicArtist, &artist));
+        items.push(ItemInput::new(
+            JfId::new_random(),
+            ItemKind::MusicArtist,
+            &artist,
+        ));
         for al in 0..(1 + r.next(6)) {
             let album = JfId::new_random();
             items.push(ItemInput {
@@ -84,7 +91,11 @@ fn kenmore_sized_library() {
                     user_id: user,
                     item_id: t,
                     play_session_id: None,
-                    kind: if played == 0 { EventKind::Skip } else { EventKind::Stop },
+                    kind: if played == 0 {
+                        EventKind::Skip
+                    } else {
+                        EventKind::Stop
+                    },
                     position_ticks: Some(played * MIN + 1),
                     duration_ticks: None,
                     at,

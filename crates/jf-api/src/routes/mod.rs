@@ -5,6 +5,7 @@ mod library;
 mod localization;
 mod playback;
 pub(crate) mod playstate;
+mod recommend;
 mod sessions;
 mod startup;
 mod system;
@@ -25,6 +26,7 @@ pub fn router() -> Router<AppState> {
         .merge(users::router())
         .merge(branding::router())
         .merge(items::router())
+        .merge(recommend::router())
         .merge(library::router())
         .merge(playstate::router())
         .merge(sessions::router())

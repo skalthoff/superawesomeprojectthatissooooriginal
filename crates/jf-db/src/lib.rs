@@ -6,6 +6,7 @@
 mod items;
 mod libraries;
 mod play_events;
+mod recommend;
 mod refresh;
 mod sessions;
 mod settings;
@@ -22,6 +23,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 pub use items::{Item, ItemQuery, ItemSort};
 pub use libraries::{LibraryRecord, ScanStats, library_id_for_name};
 pub use play_events::{PlayEvent, PlayEventKind};
+pub use recommend::{RecEvent, RecItem, RecUserData};
 pub use refresh::{ImageRecord, MetadataUpdate, ProbeTarget, RefreshTarget, StoredImage};
 pub use sessions::{NewSession, Session};
 pub use settings::ServerSettings;

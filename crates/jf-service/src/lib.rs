@@ -10,6 +10,9 @@
 //!    chapters and runtime.
 
 mod local;
+mod recommend;
+
+pub use recommend::{RecommendError, Recommender};
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};

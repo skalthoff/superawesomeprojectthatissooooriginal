@@ -89,6 +89,8 @@ pub struct Model {
     pub(crate) content: Vec<SparseVec>,
     pub(crate) collab: Vec<Vec<(Ix, f32)>>,
     pub(crate) artists: Vec<Artist>,
+    /// Every spelling of an artist's name seen, keyed by [`key`].
+    pub(crate) artist_by_name: HashMap<String, u32>,
     pub(crate) artist_content: Vec<SparseVec>,
     pub(crate) artist_collab: Vec<Vec<(u32, f32)>>,
     pub(crate) genre_tracks: HashMap<String, Vec<Ix>>,
@@ -132,6 +134,22 @@ impl Model {
         self.nodes.is_empty()
     }
 
+    /// Music genre names known to the model, lowercased.
+    pub fn music_genres(&self) -> impl Iterator<Item = &str> {
+        self.genre_tracks.keys().map(String::as_str)
+    }
+
+    /// Every spelling of every artist name known to the model, lowercased.
+    pub fn artist_names(&self) -> impl Iterator<Item = &str> {
+        self.artist_by_name.keys().map(String::as_str)
+    }
+
+    /// Whether the model knows the item.
+    #[must_use]
+    pub fn contains(&self, id: JfId) -> bool {
+        self.index.contains_key(&id)
+    }
+
     /// When the model was built.
     #[must_use]
     pub fn built_at(&self) -> DateTime<Utc> {
@@ -154,22 +172,30 @@ impl Model {
             .collect();
         let ix = |id: Option<JfId>| id.and_then(|id| index.get(&id).copied());
 
-        // Artists come from track and album tags as well as artist items,
-        // keyed by name so the three line up.
+        // Artists come from track and album tags as well as artist items.
+        // They line up by MusicBrainz id where one is known for the name
+        // (so "Beyoncé" and "Beyonce" are one artist), else by name.
+        let mbids = artist_mbids(&items);
         let mut artists: Vec<Artist> = Vec::new();
         let mut artist_index: HashMap<String, u32> = HashMap::new();
+        let mut artist_by_name: HashMap<String, u32> = HashMap::new();
         let mut artist_id = |name: &str| -> Option<u32> {
-            let k = key(name);
-            if k.is_empty() {
+            let name_key = key(name);
+            if name_key.is_empty() {
                 return None;
             }
-            Some(*artist_index.entry(k).or_insert_with(|| {
+            let k = mbids
+                .get(&name_key)
+                .map_or_else(|| name_key.clone(), |m| format!("mb:{m}"));
+            let a = *artist_index.entry(k).or_insert_with(|| {
                 artists.push(Artist {
                     name: name.trim().to_owned(),
                     ..Artist::default()
                 });
                 (artists.len() - 1) as u32
-            }))
+            });
+            artist_by_name.entry(name_key).or_insert(a);
+            Some(a)
         };
 
         let mut nodes: Vec<Node> = Vec::with_capacity(items.len());
@@ -301,6 +327,7 @@ impl Model {
             content,
             collab,
             artists,
+            artist_by_name,
             artist_content,
             artist_collab,
             genre_tracks,
@@ -309,6 +336,52 @@ impl Model {
             users,
         }
     }
+}
+
+/// Artist name to MusicBrainz artist id, from artist items, tracks and
+/// albums. Jellyfin joins several ids with `/` for several artists.
+fn artist_mbids(items: &[ItemInput]) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    let provider = |it: &ItemInput, p: &str| -> Option<Vec<String>> {
+        it.provider_ids
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(p))
+            .map(|(_, v)| {
+                v.split('/')
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+    };
+    let mut add = |names: &[String], ids: Option<Vec<String>>| {
+        if let Some(ids) = ids
+            && ids.len() == names.len()
+        {
+            for (n, m) in names.iter().zip(ids) {
+                out.entry(key(n)).or_insert(m);
+            }
+        }
+    };
+    // Artist items first: their id is the most trustworthy.
+    for it in items.iter().filter(|i| i.kind == ItemKind::MusicArtist) {
+        add(
+            std::slice::from_ref(&it.name),
+            provider(it, "MusicBrainzArtist"),
+        );
+    }
+    for it in items {
+        match it.kind {
+            ItemKind::Audio => {
+                add(&it.artists, provider(it, "MusicBrainzArtist"));
+                add(&it.album_artists, provider(it, "MusicBrainzAlbumArtist"));
+            }
+            ItemKind::MusicAlbum => {
+                add(&it.album_artists, provider(it, "MusicBrainzAlbumArtist"));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// TF-IDF vectors over metadata, one group per kind of thing compared.

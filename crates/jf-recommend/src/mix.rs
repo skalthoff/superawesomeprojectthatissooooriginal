@@ -23,6 +23,8 @@ pub enum MixSeed {
     Item(JfId),
     /// A genre by name.
     Genre(String),
+    /// An artist by name, for artists that have no item of their own.
+    Artist(String),
 }
 
 /// A small, fast, seedable random source (SplitMix64).
@@ -98,8 +100,25 @@ impl Model {
                 genre: Some(g),
             })
         };
+        let artist_seeds = |a: u32| -> Seeds {
+            let mut own: Vec<(Ix, f32)> = self.artists[a as usize]
+                .tracks
+                .iter()
+                .map(|&t| (t, self.popularity[t as usize]))
+                .collect();
+            own.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
+            Seeds {
+                tracks: own.into_iter().take(8).map(|(t, _)| t).collect(),
+                artists: vec![a],
+                genre: None,
+            }
+        };
         match seed {
             MixSeed::Genre(g) => genre_seeds(g),
+            MixSeed::Artist(name) => self
+                .artist_by_name
+                .get(&key(name))
+                .map(|&a| artist_seeds(a)),
             MixSeed::Item(id) => {
                 let &i = self.index.get(id)?;
                 let n = &self.nodes[i as usize];
@@ -109,20 +128,7 @@ impl Model {
                         artists: n.artists.iter().take(2).copied().collect(),
                         genre: None,
                     }),
-                    ItemKind::MusicArtist => {
-                        let &a = n.artists.first()?;
-                        let mut own: Vec<(Ix, f32)> = self.artists[a as usize]
-                            .tracks
-                            .iter()
-                            .map(|&t| (t, self.popularity[t as usize]))
-                            .collect();
-                        own.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
-                        Some(Seeds {
-                            tracks: own.into_iter().take(8).map(|(t, _)| t).collect(),
-                            artists: vec![a],
-                            genre: None,
-                        })
-                    }
+                    ItemKind::MusicArtist => n.artists.first().map(|&a| artist_seeds(a)),
                     ItemKind::MusicGenre | ItemKind::Genre => genre_seeds(&n.name),
                     _ => {
                         let mut tracks = Vec::new();

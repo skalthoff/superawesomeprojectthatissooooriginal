@@ -58,6 +58,11 @@ async fn main() -> anyhow::Result<()> {
             ))
     });
 
+    // Rebuilds only when plays or the library changed since the last build.
+    let recommend = state
+        .recommender
+        .spawn_periodic(std::time::Duration::from_secs(5 * 60));
+
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding {bind}"))?;
@@ -71,6 +76,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(p) = periodic {
         p.abort();
     }
+    recommend.abort();
     db.close().await;
     tracing::info!("stopped");
     Ok(())

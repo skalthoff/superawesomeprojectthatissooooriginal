@@ -584,3 +584,33 @@ fn imported_history_counts() {
     assert!(s.contains(&"About Time".to_owned()), "{s:?}");
     assert!(!s.contains(&"Love Actually".to_owned()));
 }
+
+#[test]
+fn musicbrainz_ids_join_differently_spelled_artists() {
+    let mbid = (
+        "MusicBrainzArtist".to_owned(),
+        "859d0860-d480-4efd-970c-c05d5f1776b8".to_owned(),
+    );
+    let items = vec![
+        ItemInput {
+            provider_ids: vec![mbid.clone()],
+            ..ItemInput::new(id("artist"), ItemKind::MusicArtist, "Beyoncé")
+        },
+        ItemInput {
+            artists: vec!["Beyonce".into()],
+            provider_ids: vec![mbid],
+            run_time_ticks: Some(4 * MIN),
+            ..ItemInput::new(id("t1"), ItemKind::Audio, "Halo")
+        },
+    ];
+    let m = Model::build(
+        Snapshot {
+            items,
+            ..Snapshot::default()
+        },
+        Params::default(),
+        now(),
+    );
+    let mix = m.instant_mix(&MixSeed::Item(id("artist")), &Scope::default(), 5, 1);
+    assert_eq!(mix, vec![id("t1")]);
+}

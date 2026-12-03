@@ -1,0 +1,222 @@
+//! Read-only snapshots for the recommendation engine.
+//!
+//! The engine rebuilds from scratch, so these are plain full-table reads,
+//! kept narrow: only the columns it uses, and only the play events that say
+//! something about taste.
+
+use chrono::{DateTime, Utc};
+use jf_core::id::JfId;
+use jf_core::item::ItemKind;
+
+use crate::{Db, Result, parse_time};
+
+/// An item as the recommender sees it.
+#[derive(Debug, Clone)]
+pub struct RecItem {
+    pub id: JfId,
+    pub kind: ItemKind,
+    pub parent_id: Option<JfId>,
+    pub series_id: Option<JfId>,
+    pub library_id: Option<JfId>,
+    pub name: String,
+    pub production_year: Option<i32>,
+    pub community_rating: Option<f64>,
+    pub run_time_ticks: Option<i64>,
+    pub created_at: DateTime<Utc>,
+    pub metadata: serde_json::Value,
+}
+
+/// Per-user state for one item.
+#[derive(Debug, Clone)]
+pub struct RecUserData {
+    pub user_id: JfId,
+    pub item_id: JfId,
+    pub played: bool,
+    pub play_count: i64,
+    pub last_played_at: Option<DateTime<Utc>>,
+    pub is_favorite: bool,
+    pub rating: Option<f64>,
+}
+
+/// A play-log row.
+#[derive(Debug, Clone)]
+pub struct RecEvent {
+    pub user_id: JfId,
+    pub item_id: JfId,
+    pub play_session_id: Option<String>,
+    /// `start`, `skip`, `stop` or `finish`.
+    pub event: String,
+    pub position_ticks: Option<i64>,
+    pub duration_ticks: Option<i64>,
+    pub occurred_at: DateTime<Utc>,
+}
+
+fn id(s: Option<String>) -> Option<JfId> {
+    s.and_then(|s| s.parse().ok())
+}
+
+/// The kinds the recommender builds on.
+const KINDS: &str = "('Movie', 'Series', 'Season', 'Episode', 'Trailer', 'MusicAlbum', \
+                     'MusicArtist', 'Audio', 'Playlist', 'MusicGenre', 'Genre', 'Folder', \
+                     'BoxSet')";
+
+type ItemRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<i64>,
+    Option<f64>,
+    Option<i64>,
+    String,
+    Option<String>,
+);
+
+impl Db {
+    /// Every item worth recommending or recommending from: no extras and no
+    /// alternate versions.
+    pub async fn rec_items(&self) -> Result<Vec<RecItem>> {
+        let sql = format!(
+            "SELECT id, kind, parent_id, series_id, library_id, name, production_year,
+                    community_rating, run_time_ticks, created_at, metadata
+             FROM items
+             WHERE owner_id IS NULL AND primary_version_id IS NULL AND kind IN {KINDS}"
+        );
+        let rows: Vec<ItemRow> = sqlx::query_as(&sql).fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| {
+                Some(RecItem {
+                    id: r.0.parse().ok()?,
+                    kind: r.1.parse().ok()?,
+                    parent_id: id(r.2),
+                    series_id: id(r.3),
+                    library_id: id(r.4),
+                    name: r.5,
+                    production_year: r.6.and_then(|y| i32::try_from(y).ok()),
+                    community_rating: r.7,
+                    run_time_ticks: r.8,
+                    created_at: parse_time(&r.9),
+                    metadata: r
+                        .10
+                        .and_then(|m| serde_json::from_str(&m).ok())
+                        .unwrap_or(serde_json::Value::Null),
+                })
+            })
+            .collect())
+    }
+
+    /// Outside ids (`MusicBrainzArtist`, `Tmdb`, ...) of every item.
+    pub async fn rec_external_ids(&self) -> Result<Vec<(JfId, String, String)>> {
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT item_id, provider, value FROM item_external_ids")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(i, p, v)| Some((i.parse().ok()?, p, v)))
+            .collect())
+    }
+
+    /// Computed embeddings (`item_features` rows named `embedding`), as
+    /// little-endian f32 vectors.
+    pub async fn rec_embeddings(&self) -> Result<Vec<(JfId, Vec<f32>)>> {
+        let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            "SELECT item_id, vector FROM item_features
+             WHERE feature = 'embedding' AND vector IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(i, b)| {
+                let v: Vec<f32> = b
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                Some((i.parse().ok()?, v))
+            })
+            .collect())
+    }
+
+    /// Played state, favourites and ratings that say anything.
+    pub async fn rec_user_data(&self) -> Result<Vec<RecUserData>> {
+        type Row = (String, String, i64, i64, Option<String>, i64, Option<f64>);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT user_id, item_id, played, play_count, last_played_at, is_favorite, rating
+             FROM user_item_data
+             WHERE played <> 0 OR play_count > 0 OR is_favorite <> 0 OR rating IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| {
+                Some(RecUserData {
+                    user_id: r.0.parse().ok()?,
+                    item_id: r.1.parse().ok()?,
+                    played: r.2 != 0,
+                    play_count: r.3,
+                    last_played_at: r.4.as_deref().map(parse_time),
+                    is_favorite: r.5 != 0,
+                    rating: r.6,
+                })
+            })
+            .collect())
+    }
+
+    /// Start, skip, stop and finish events: what was played and how far.
+    pub async fn rec_events(&self) -> Result<Vec<RecEvent>> {
+        type Row = (
+            String,
+            String,
+            Option<String>,
+            String,
+            Option<i64>,
+            Option<i64>,
+            String,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT user_id, item_id, play_session_id, event, position_ticks, duration_ticks,
+                    occurred_at
+             FROM play_events
+             WHERE event IN ('start', 'skip', 'stop', 'finish')",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| {
+                Some(RecEvent {
+                    user_id: r.0.parse().ok()?,
+                    item_id: r.1.parse().ok()?,
+                    play_session_id: r.2,
+                    event: r.3,
+                    position_ticks: r.4,
+                    duration_ticks: r.5,
+                    occurred_at: parse_time(&r.6),
+                })
+            })
+            .collect())
+    }
+
+    /// A cheap fingerprint of everything the recommender reads; it changes
+    /// whenever a rebuild would give a different model.
+    pub async fn rec_fingerprint(&self) -> Result<String> {
+        let (a, b, c, d): (i64, i64, String, String) = sqlx::query_as(
+            "SELECT
+                (SELECT COALESCE(MAX(id), 0) FROM play_events),
+                (SELECT COUNT(*) FROM items),
+                (SELECT COALESCE(MAX(updated_at), '') FROM items),
+                (SELECT COUNT(*) || ':' || COALESCE(SUM(play_count), 0) || ':'
+                        || COALESCE(SUM(is_favorite), 0) || ':' || COALESCE(SUM(rating), 0)
+                        || ':' || COALESCE(MAX(last_played_at), '')
+                 FROM user_item_data)",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(format!("{a}/{b}/{c}/{d}"))
+    }
+}

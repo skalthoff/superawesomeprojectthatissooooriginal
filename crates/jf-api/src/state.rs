@@ -4,7 +4,7 @@ use std::time::Instant;
 use jf_core::config::Config;
 use jf_db::{Db, ServerSettings};
 use jf_media::Prober;
-use jf_service::Refresher;
+use jf_service::{Recommender, Refresher};
 use tokio::sync::RwLock;
 
 /// Shared state for request handlers. Cheap to clone.
@@ -19,6 +19,8 @@ pub struct AppState {
     pub refresher: Refresher,
     /// What each device is playing now.
     pub sessions: crate::live::LiveSessions,
+    /// The recommendation model, rebuilt as plays come in.
+    pub recommender: Recommender,
 }
 
 impl AppState {
@@ -29,6 +31,7 @@ impl AppState {
         let prober = Prober::new(&config.ffprobe, config.probe_concurrency);
         Ok(Self {
             refresher: Refresher::new(db.clone(), prober),
+            recommender: Recommender::new(db.clone()),
             sessions: crate::live::LiveSessions::default(),
             db,
             config: Arc::new(config),
