@@ -27,11 +27,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      # The media tests probe real files. Cached .debs instead of apt-get.
-      - uses: awalsh128/cache-apt-pkgs-action@v1
-        with:
-          packages: ffmpeg
-          version: 1
+      # The media tests probe real files.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       # nextest runs test binaries in parallel, so the slow transcode
