@@ -96,9 +96,13 @@ async fn universal(
             Ok(resp)
         }
         AudioStream::Live(rx) => {
-            let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
-                rx.recv().await.map(|chunk| (chunk, rx))
-            }));
+            // Fused: the body is polled again after it ends (behind the
+            // compression layer), and a bare `unfold` panics on that.
+            let body = Body::from_stream(futures_util::StreamExt::fuse(
+                futures_util::stream::unfold(rx, |mut rx| async move {
+                    rx.recv().await.map(|chunk| (chunk, rx))
+                }),
+            ));
             let mut resp = Response::new(body);
             let h = resp.headers_mut();
             h.insert(header::CONTENT_TYPE, mime);

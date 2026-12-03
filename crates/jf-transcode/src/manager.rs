@@ -177,6 +177,8 @@ struct Inner {
     audio: Arc<Semaphore>,
     state: Mutex<State>,
     ids: AtomicU64,
+    /// Serialises starting encodes per output directory.
+    starting: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     /// Keyframe indexes by file (path, size, modification time).
     keyframes: Mutex<HashMap<FileKey, Option<Arc<[f64]>>>>,
 }
@@ -209,6 +211,7 @@ impl Transcoder {
                 state: Mutex::new(State::default()),
                 ids: AtomicU64::new(1),
                 keyframes: Mutex::new(HashMap::new()),
+                starting: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -574,6 +577,22 @@ impl Transcoder {
         n: u32,
     ) -> Result<Arc<Job>, TranscodeError> {
         let dir = self.dir(stream, family);
+        // One start at a time per stream: a player asks for the header
+        // and the first segment (or retries) at once, and both requests
+        // would otherwise start the same encode, the second killing the
+        // first.
+        let gate = self
+            .inner
+            .starting
+            .lock()
+            .unwrap()
+            .entry(dir.clone())
+            .or_default()
+            .clone();
+        let _starting = gate.lock().await;
+        if let Some(j) = self.joinable(&dir, n) {
+            return Ok(j);
+        }
         let mine: Vec<Arc<Job>> = {
             let st = self.inner.state.lock().unwrap();
             st.jobs
@@ -614,10 +633,22 @@ impl Transcoder {
             None
         };
         let args = command::build(&stream.spec, tier, &self.inner.hw.toolbox, n, &dir);
+        let (out, hdr) = match &stream.spec.video_out {
+            VideoOut::Copy => ("copy".to_owned(), String::new()),
+            VideoOut::Encode { codec, hdr, .. } => (format!("{codec:?}"), format!("{hdr:?}")),
+        };
+        let vin = &stream.spec.video_in;
+        // Enough to tell from the log why this tier was picked.
         tracing::info!(
             input = %stream.spec.input.display(),
             tier = tier.name(),
             segment = n,
+            source = %format!("{} {}", vin.codec, vin.pix_fmt.as_deref().unwrap_or("?")),
+            gpu_decodable = gpu_decodes(vin),
+            output = %out,
+            hdr = %hdr,
+            qsv_map = ?self.inner.hw.toolbox.qsv_map,
+            vaapi_sdr = ?self.inner.hw.toolbox.vaapi_sdr,
             "starting transcode"
         );
         tracing::debug!(args = ?args, "ffmpeg");
@@ -644,6 +675,11 @@ impl Transcoder {
             exit: Mutex::new(None),
         });
         self.inner.state.lock().unwrap().jobs.push(job.clone());
+        {
+            // Forget gates nobody is waiting on.
+            let mut gates = self.inner.starting.lock().unwrap();
+            gates.retain(|d, g| d == &dir || Arc::strong_count(g) > 1);
+        }
         let me = self.clone();
         let count = stream.spec.layout.count();
         tokio::spawn({
