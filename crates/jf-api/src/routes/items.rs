@@ -315,8 +315,11 @@ async fn user_item(
 /// The user's libraries as `CollectionFolder` items.
 async fn view_items(state: &AppState, v: &Viewer, collections: bool) -> ApiResult<Vec<Item>> {
     let libs = state.db.libraries().await?;
+    // A "boxsets" library (from Jellyfin) is only the collections' folder,
+    // which shows as its own view below.
     let mut ids: Vec<JfId> = libs
         .iter()
+        .filter(|l| l.collection_type.as_deref() != Some("boxsets"))
         .map(|l| l.id)
         .filter(|id| v.libraries.as_ref().is_none_or(|a| a.contains(id)))
         .collect();

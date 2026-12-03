@@ -168,6 +168,85 @@ async fn wizard_then_login() {
         .await;
     assert_eq!(st, StatusCode::OK);
 
+    // Quick Connect: the TV asks for a code, the signed-in browser approves
+    // it, and the TV signs in with its secret, once.
+    let (st, enabled) = h.call("GET", "/QuickConnect/Enabled", None, None).await;
+    assert_eq!((st, enabled), (StatusCode::OK, json!(true)));
+    let (st, qc) = h.call("POST", "/QuickConnect/Initiate", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let code = qc["Code"].as_str().unwrap().to_owned();
+    let secret = qc["Secret"].as_str().unwrap().to_owned();
+    assert_eq!(code.len(), 6);
+    let poll = format!("/QuickConnect/Connect?Secret={secret}");
+    assert_eq!(
+        h.call("GET", &poll, None, None).await.1["Authenticated"],
+        false
+    );
+    let tv_login = json!({ "Secret": secret });
+    let (st, _) = h
+        .call(
+            "POST",
+            "/Users/AuthenticateWithQuickConnect",
+            None,
+            Some(tv_login.clone()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _) = h
+        .call(
+            "POST",
+            "/QuickConnect/Authorize?Code=000000x",
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, ok) = h
+        .call(
+            "POST",
+            &format!("/QuickConnect/Authorize?Code={code}"),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!((st, ok), (StatusCode::OK, json!(true)));
+    assert_eq!(
+        h.call("GET", &poll, None, None).await.1["Authenticated"],
+        true
+    );
+    let (st, tv) = h
+        .call(
+            "POST",
+            "/Users/AuthenticateWithQuickConnect",
+            None,
+            Some(tv_login.clone()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let tv_token = tv["AccessToken"].as_str().unwrap().to_owned();
+    assert_ne!(tv_token, token);
+    assert_eq!(
+        h.call("GET", "/Users/Me", Some(&tv_token), None).await.0,
+        StatusCode::OK
+    );
+    let (st, _) = h
+        .call(
+            "POST",
+            "/Users/AuthenticateWithQuickConnect",
+            None,
+            Some(tv_login),
+        )
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // The harness sends one device id, so that sign-in replaced the
+    // browser's session, as a second sign-in on one device does.
+    assert_eq!(
+        h.call("GET", "/Users/Me", Some(&token), None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let token = tv_token;
+
     // Logout invalidates the token.
     let (st, _) = h.call("POST", "/Sessions/Logout", Some(&token), None).await;
     assert_eq!(st, StatusCode::NO_CONTENT);

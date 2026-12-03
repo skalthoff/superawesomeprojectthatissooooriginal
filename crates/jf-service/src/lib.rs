@@ -165,6 +165,32 @@ impl Refresher {
         remote.one(&target).await.map(Some).map_err(pass_error)
     }
 
+    /// [`Self::refresh_item_remote`] for several items at once, so a
+    /// series' seasons and episodes share each season lookup. Returns
+    /// `None` when no providers are configured.
+    ///
+    /// # Errors
+    /// If the database fails or a provider refuses its credentials.
+    pub async fn refresh_items_remote(
+        &self,
+        ids: &[JfId],
+        mode: RemoteMode,
+    ) -> Result<Option<RemoteCounts>, RefreshError> {
+        let Some(providers) = &self.providers else {
+            return Ok(None);
+        };
+        let mut targets = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(t) = self.db.remote_target(*id).await? {
+                targets.push(t);
+            }
+        }
+        let remote = self.remote(providers, mode).await?;
+        let mut counts = RemoteCounts::default();
+        remote.run(targets, &mut counts).await.map_err(pass_error)?;
+        Ok(Some(counts))
+    }
+
     async fn remote<'a>(
         &'a self,
         providers: &'a Providers,
@@ -344,6 +370,11 @@ impl Refresher {
         probe: bool,
     ) -> Result<RefreshReport, RefreshError> {
         let ct = record.collection_type.as_deref().unwrap_or("");
+        // Jellyfin's Collections library holds no files of its own: its
+        // collections are kept in the database, so there is nothing to scan.
+        if ct == "boxsets" {
+            return Ok(RefreshReport::default());
+        }
         let collection_type =
             CollectionType::parse(ct).ok_or_else(|| RefreshError::Unsupported(ct.to_owned()))?;
         let library = Library {

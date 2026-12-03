@@ -3,7 +3,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use jf_core::id::JfId;
-use jf_db::NewSession;
+use jf_db::{NewSession, User};
 use serde_json::{Value, json};
 
 use crate::auth::{Admin, Authed, ClientInfo, new_token, verify_password};
@@ -54,6 +54,16 @@ async fn authenticate_by_name(
         return Err(ApiError::Forbidden);
     }
 
+    Ok(Json(sign_in(&state, &user, &client).await?))
+}
+
+/// Start a session for a user who proved who they are; the
+/// `AuthenticationResult` clients expect.
+pub(crate) async fn sign_in(
+    state: &AppState,
+    user: &User,
+    client: &ClientInfo,
+) -> ApiResult<Value> {
     let token = new_token();
     let session = state
         .db
@@ -77,12 +87,12 @@ async fn authenticate_by_name(
 
     let s = state.settings().await;
     tracing::info!(user = %user.name, client = %session.client, device = %session.device_name, "login");
-    Ok(Json(json!({
+    Ok(json!({
         "User": user_dto(&user, &s),
         "SessionInfo": session_dto(&session, &user, &s),
         "AccessToken": token,
         "ServerId": s.server_id,
-    })))
+    }))
 }
 
 /// Users shown on the login screen: those whose policy is not hidden.
