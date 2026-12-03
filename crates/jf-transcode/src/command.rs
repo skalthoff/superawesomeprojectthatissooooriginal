@@ -79,12 +79,40 @@ pub enum CpuTonemap {
     None,
 }
 
+/// How VA-API frames reach the QSV encoder when nothing else in the
+/// chain (OpenCL tone mapping) has already moved them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QsvMap {
+    /// Map the VA-API surfaces as they are (upstream's chain).
+    Derive,
+    /// Have the last VA-API filter write into a QSV-allocated pool, as
+    /// the OpenCL tone-mapping chain does.
+    Reverse,
+}
+
+impl QsvMap {
+    /// The filters, ending in `format=qsv`.
+    #[must_use]
+    pub fn filters(self) -> &'static [&'static str] {
+        match self {
+            Self::Derive => &["hwmap=derive_device=qsv", "format=qsv"],
+            Self::Reverse => &[
+                "hwmap=derive_device=qsv:mode=write:reverse=1:extra_hw_frames=16",
+                "format=qsv",
+            ],
+        }
+    }
+}
+
 /// What the machine offers; filled in by the hardware self-test.
 #[derive(Debug, Clone)]
 pub struct Toolbox {
     pub render_node: PathBuf,
     pub gpu_tonemap: Option<GpuTonemap>,
     pub cpu_tonemap: CpuTonemap,
+    /// How decoded frames reach a QSV encoder; `None` when no way works
+    /// on this machine, and frames are decoded on the CPU instead.
+    pub qsv_map: Option<QsvMap>,
 }
 
 /// The video stream being read.
@@ -557,8 +585,8 @@ fn video_chain(
                     );
                 }
                 if accel == Accel::Qsv {
-                    f.push("hwmap=derive_device=qsv".to_owned());
-                    f.push("format=qsv".to_owned());
+                    let map = tb.qsv_map.unwrap_or(QsvMap::Derive);
+                    f.extend(map.filters().iter().map(|x| (*x).to_owned()));
                 }
             }
             let up = match accel {
@@ -766,6 +794,7 @@ mod tests {
             render_node: PathBuf::from("/dev/dri/renderD128"),
             gpu_tonemap: t,
             cpu_tonemap: CpuTonemap::Tonemapx,
+            qsv_map: Some(QsvMap::Derive),
         }
     }
 
@@ -903,6 +932,22 @@ mod tests {
         assert!(a.contains("-color_trc smpte2084"));
         assert!(a.contains("-hls_segment_type fmp4 -hls_fmp4_init_filename init-3.mp4"));
         assert!(!a.contains("-init_hw_device opencl"));
+    }
+
+    #[test]
+    fn reverse_qsv_map_when_derive_fails() {
+        let mut t = tb(None);
+        t.qsv_map = Some(QsvMap::Reverse);
+        let a = joined(&build(
+            &spec(),
+            Tier::Gpu(Accel::Qsv),
+            &t,
+            0,
+            Path::new("/c"),
+        ));
+        assert!(a.contains(
+            "format=nv12:out_range=tv:extra_hw_frames=24,hwmap=derive_device=qsv:mode=write:reverse=1:extra_hw_frames=16,format=qsv"
+        ), "{a}");
     }
 
     #[test]
