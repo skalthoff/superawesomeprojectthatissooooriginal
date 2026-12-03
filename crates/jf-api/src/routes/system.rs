@@ -74,6 +74,8 @@ async fn bitrate_test(_auth: Authed, q: crate::query::Q) -> axum::response::Resp
             Some((Ok::<_, std::io::Error>(buf), (left - n as u64, x)))
         },
     );
+    // Fused: a body may be polled again after it ended.
+    let chunks = futures_util::StreamExt::fuse(chunks);
     let mut resp = axum::response::Response::new(axum::body::Body::from_stream(chunks));
     let h = resp.headers_mut();
     h.insert(

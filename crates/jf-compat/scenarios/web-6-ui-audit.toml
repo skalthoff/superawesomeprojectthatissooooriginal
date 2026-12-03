@@ -1,0 +1,38 @@
+# Requests found by driving the real Jellyfin Web client (10.11.5, the build
+# the jellyfin-rs image serves) through every screen against jellyfin-rs and
+# against real Jellyfin, and diffing what the page asked for. Each step here
+# broke something visible in the browser.
+client = "jellyfin-web"
+title = "Jellyfin Web UI audit regressions"
+source = "jellyfin-web 10.11.5 driven headlessly (Playwright) through home, libraries, details, playback, dashboard"
+identity = 'MediaBrowser Client="Jellyfin Web", Device="Chrome", DeviceId="TW96aWxsYS81LjAgYXVkaXQ", Version="10.11.5"'
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+
+[[step]]
+name = "home: on now row"
+req = "GET /LiveTv/Programs/Recommended?userId=${user_id}&IsAiring=true&limit=1&ImageTypeLimit=1&EnableImageTypes=Primary,Thumb,Backdrop&EnableTotalRecordCount=false&Fields=ChannelInfo,PrimaryImageAspectRatio"
+why = "the home page asks for this before drawing any row; a 404 left only My Media"
+expect = { present = ["Items"] }
+
+[[step]]
+name = "series: upcoming airings"
+req = "GET /LiveTv/Programs?UserId=${user_id}&HasAired=false&Limit=50&SortBy=StartDate&EnableTotalRecordCount=false&EnableUserData=false&ImageTypeLimit=1&Fields=ChannelInfo,ChannelImage&LibrarySeriesId=${series_id}"
+why = "series details page; a 404 threw a page error"
+expect = { present = ["Items"] }
+
+[[step]]
+name = "dashboard: channels for user editor"
+req = "GET /Channels?SupportsMediaDeletion=true"
+why = "dashboard user profile and new-user pages fail to load without it"
+expect = { present = ["Items"] }
+
+[[step]]
+name = "speed test with compression"
+req = "GET /Playback/BitrateTest?Size=500000"
+headers = { Accept-Encoding = "gzip, deflate, br" }
+why = "browsers send Accept-Encoding; the compressed body was cut off, so every page load threw and Auto quality never resolved"
+expect = { min_bytes = 500000 }

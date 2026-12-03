@@ -6,6 +6,7 @@ mod hls;
 mod images;
 pub(crate) mod items;
 mod library;
+mod livetv;
 mod localization;
 mod lyrics;
 mod media_segments;
@@ -46,6 +47,7 @@ pub fn router() -> Router<AppState> {
         .merge(items::router())
         .merge(recommend::router())
         .merge(library::router())
+        .merge(livetv::router())
         .merge(playstate::router())
         .merge(sessions::router())
         .merge(images::router())
