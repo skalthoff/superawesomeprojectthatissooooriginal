@@ -23,6 +23,8 @@ pub struct AppState {
     pub sessions: crate::live::LiveSessions,
     /// Open `/socket` connections.
     pub hub: crate::hub::Hub,
+    /// When people/genre/studio names were last re-read (epoch seconds).
+    pub names_synced: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl AppState {
@@ -34,9 +36,27 @@ impl AppState {
         let refresher = Refresher::new(db.clone(), prober);
         let hub = crate::hub::Hub::default();
         hub.follow_refreshes(&refresher);
+        // Keep the name table current so new people resolve at once.
+        let mut events = refresher.subscribe();
+        let names_db = db.clone();
+        tokio::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                match events.recv().await {
+                    Ok(jf_service::RefreshEvent::Finished { .. }) | Err(RecvError::Lagged(_)) => {
+                        if let Err(e) = names_db.sync_names().await {
+                            tracing::warn!(error = %e, "recording names");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        });
         Ok(Self {
             refresher,
             hub,
+            names_synced: Arc::default(),
             sessions: crate::live::LiveSessions::default(),
             subtitles: jf_subtitles::extract::Extractor::new(&config.ffmpeg, &config.cache_dir),
             db,
