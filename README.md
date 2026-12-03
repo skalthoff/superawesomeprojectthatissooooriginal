@@ -30,6 +30,7 @@ client work. No libraries or playback yet.
 | `jf-naming` | File and folder name parsing, ported from Jellyfin with its test cases |
 | `jf-library` | Library scanning: folders into movies, series, seasons, episodes and extras, with Jellyfin's item ids; NFO files and local images |
 | `jf-media` | ffprobe now, ffmpeg transcoding later |
+| `jf-subtitles` | Subtitle parsing and conversion (SRT, WebVTT, ASS/SSA, TTML, JSON), one-pass extraction of embedded tracks and fonts, the delivery choice per client |
 | `jf-db` | SQLite schema and queries (sqlx): users, libraries, the item tree, the play-event log |
 | `jf-service` | Background work: scan, read local metadata, probe; periodic rescans |
 | `jf-api` | axum routes matching Jellyfin's paths and JSON |
@@ -51,12 +52,24 @@ Config keys (all optional): `bind` (default `0.0.0.0:8096`), `data_dir`,
 (files probed at once during a scan, default 4) and `scan_interval_minutes`
 (automatic rescans of every library, default 720; 0 turns them off).
 
-With Docker, the image bundles the official web client:
+`jellyfin-rs healthcheck` asks a running server's `/health` endpoint whether
+it is up (exit 0 or 1); the Docker image uses it as its HEALTHCHECK.
+
+### Docker
+
+CI builds the image on every PR and publishes it from `main` as
+`ghcr.io/skalthoff/jellyfin-rs:edge` (plus `sha-<commit>`, and version tags
+from `v*` git tags). It bundles the official web client, jellyfin-ffmpeg
+(with Intel's iHD VAAPI driver and libvpl for QSV) and Intel's OpenCL
+runtime for HDR tone mapping on Arc GPUs, and runs as an unprivileged user.
 
 ```sh
 docker build -t jellyfin-rs .
-docker compose -f deploy/compose.kenmore.yml up -d   # serves on :8097
+deploy/smoke-test.sh jellyfin-rs      # what CI checks, no GPU needed
 ```
+
+The kenmore deployment (compose file, config, and the trial, changeover and
+rollback runbook) is in [`deploy/kenmore/`](deploy/kenmore/RUNBOOK.md).
 
 ## Recommendations-ready data
 

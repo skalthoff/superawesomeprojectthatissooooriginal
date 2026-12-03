@@ -554,6 +554,146 @@ async fn playback_info_ranges_and_subtitles() {
         let body = String::from_utf8(bytes).unwrap();
         assert!(body.starts_with("WEBVTT") && body.contains(text), "{body}");
     }
+
+    // Other formats, a window, and the HLS playlist.
+    let embedded = subs[0]["Index"].as_i64().unwrap();
+    let external = subs[1]["Index"].as_i64().unwrap();
+    let base = format!("/Videos/{id}/{id}/Subtitles");
+    let tok = &h.token;
+    let (st, bytes, ct) = h
+        .raw(
+            "GET",
+            &format!("{base}/{embedded}/Stream.srt?api_key={tok}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ct.starts_with("application/x-subrip"));
+    assert!(
+        String::from_utf8(bytes)
+            .unwrap()
+            .contains("00:00:00,000 --> 00:00:01,000\nHello there")
+    );
+    let (_, bytes, _) = h
+        .raw(
+            "GET",
+            &format!("{base}/{external}/0/Stream.js?api_key={tok}"),
+            None,
+        )
+        .await;
+    let j: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(j["TrackEvents"][0]["Text"], "Hallo");
+    let (_, bytes, _) = h
+        .raw(
+            "GET",
+            &format!("{base}/{external}/5000000/Stream.vtt?api_key={tok}"),
+            None,
+        )
+        .await;
+    // Started half a second in: the cue is clipped to the new zero.
+    assert!(
+        String::from_utf8(bytes)
+            .unwrap()
+            .contains("00:00:00.000 --> 00:00:00.500")
+    );
+    let (st, bytes, _) = h
+        .raw(
+            "GET",
+            &format!("{base}/{embedded}/subtitles.m3u8?SegmentLength=1&api_key={tok}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let m3u8 = String::from_utf8(bytes).unwrap();
+    let seg = m3u8.lines().find(|l| l.starts_with("stream.vtt")).unwrap();
+    let (st, bytes, _) = h
+        .raw("GET", &format!("{base}/{embedded}/{seg}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{seg}");
+    let first = String::from_utf8(bytes).unwrap();
+    assert!(
+        first.contains("X-TIMESTAMP-MAP=MPEGTS:900000") && first.contains("Hello there"),
+        "{first}"
+    );
+
+    // A client that only takes SRT, embedded in mkv, gets it embedded.
+    let (_, info) = h
+        .call(
+            "POST",
+            &format!("/Items/{id}/PlaybackInfo?UserId={}", h.user),
+            Some(json!({"DeviceProfile": {"SubtitleProfiles": [
+                {"Format": "subrip", "Method": "Embed"},
+                {"Format": "srt", "Method": "External"}
+            ]}})),
+        )
+        .await;
+    let subs: Vec<Value> = info["MediaSources"][0]["MediaStreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["Type"] == "Subtitle")
+        .cloned()
+        .collect();
+    assert_eq!(subs[0]["DeliveryMethod"], "Embed");
+    assert_eq!(subs[1]["DeliveryMethod"], "External");
+    assert!(
+        subs[1]["DeliveryUrl"]
+            .as_str()
+            .unwrap()
+            .contains("/Stream.srt?")
+    );
+
+    // Upload a subtitle, see it listed, delete it.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Videos/{id}/Subtitles"),
+            Some(json!({
+                "Language": "fre", "Format": "srt", "IsForced": true,
+                "IsHearingImpaired": false,
+                // "1\n00:00:00,000 --> 00:00:01,000\nBonjour\n"
+                "Data": "MQowMDowMDowMCwwMDAgLS0+IDAwOjAwOjAxLDAwMApCb25qb3VyCg=="
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(dir.join("Clip (2020).fre.forced.srt").exists());
+    let (_, info) = h
+        .call(
+            "POST",
+            &format!("/Items/{id}/PlaybackInfo?UserId={}", h.user),
+            None,
+        )
+        .await;
+    let fre = info["MediaSources"][0]["MediaStreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["IsForced"] == true)
+        .cloned()
+        .unwrap();
+    assert!(
+        fre["DisplayTitle"].as_str().unwrap().starts_with("French"),
+        "{fre}"
+    );
+    let (st, _) = h
+        .call(
+            "DELETE",
+            &format!("/Videos/{id}/Subtitles/{}", fre["Index"]),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert!(!dir.join("Clip (2020).fre.forced.srt").exists());
+    // Embedded tracks can't be deleted.
+    let (st, _) = h
+        .call(
+            "DELETE",
+            &format!("/Videos/{id}/Subtitles/{embedded}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

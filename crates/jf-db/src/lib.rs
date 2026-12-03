@@ -92,6 +92,12 @@ impl Db {
         Ok(Self { pool })
     }
 
+    /// Run a trivial query, to tell whether the database answers.
+    pub async fn ping(&self) -> Result<()> {
+        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        Ok(())
+    }
+
     /// Close all connections, flushing the WAL.
     pub async fn close(&self) {
         self.pool.close().await;

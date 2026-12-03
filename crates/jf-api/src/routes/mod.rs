@@ -10,6 +10,7 @@ pub(crate) mod playstate;
 pub(crate) mod sessions;
 mod socket;
 mod startup;
+pub(crate) mod subtitles;
 mod system;
 mod user_admin;
 mod users;
@@ -35,6 +36,7 @@ pub fn router() -> Router<AppState> {
         .merge(sessions::router())
         .merge(images::router())
         .merge(playback::router())
+        .merge(subtitles::router())
         .merge(socket::router())
         .merge(collections::router())
         .merge(names::router())

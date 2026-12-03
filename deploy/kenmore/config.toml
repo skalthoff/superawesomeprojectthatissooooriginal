@@ -1,0 +1,24 @@
+# jellyfin-rs config for kenmore. Copy to
+# /mnt/jellyfin-ssd/jellyfin-rs/config.toml; the compose file mounts it
+# read-only over the image's default. Runtime settings (server name, users,
+# libraries) live in the database, not here. Keys not listed in the README
+# are rejected at startup, so add new keys only once the running image knows
+# them.
+
+bind = "0.0.0.0:8096"
+data_dir = "/data"
+cache_dir = "/cache"
+web_dir = "/usr/share/jellyfin/web"
+
+# nginx-proxy-manager's address(es) as seen from this container, so the real
+# client IP from X-Forwarded-For is trusted (remote-access checks, session
+# IPs). Fill in from `docker inspect npm-app-1` (RUNBOOK.md, step P4).
+known_proxies = []
+
+ffmpeg = "/usr/lib/jellyfin-ffmpeg/ffmpeg"
+ffprobe = "/usr/lib/jellyfin-ffmpeg/ffprobe"
+
+# The Ryzen 7 3700X has 8 cores and media sits on raidz1 HDDs; 4 probes at
+# once keeps the pool responsive for playback during a full scan.
+probe_concurrency = 4
+scan_interval_minutes = 720
