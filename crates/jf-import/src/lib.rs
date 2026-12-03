@@ -83,6 +83,9 @@ pub struct Options {
     /// The time zone the old servers ran in. Playback Reporting stores
     /// local times; UTC when not given (the official image's default).
     pub timezone: Option<chrono_tz::Tz>,
+    /// Signed-in devices not used for this many days aren't carried over
+    /// (test and dev clients pile up). `None` keeps them all.
+    pub session_max_age_days: Option<u32>,
 }
 
 /// What an import did, per source.
@@ -125,6 +128,12 @@ pub struct Report {
     pub playlist_entries_already: usize,
     pub collection_entries_read: usize,
     pub entries_unresolved: usize,
+    /// Signed-in devices left behind as unused for too long.
+    pub sessions_stale: usize,
+    /// Items whose stream info and chapters came from the old server, and
+    /// items whose file changed since it probed them (probed again).
+    pub media_info: usize,
+    pub media_info_stale: usize,
 }
 
 /// Import every source, in order. The first source's users keep their ids;
@@ -335,10 +344,17 @@ async fn import_one(
         }
     }
 
+    let cutoff = opts
+        .session_max_age_days
+        .map(|d| Utc::now() - chrono::Duration::days(i64::from(d)));
     for s in old.sessions().await? {
         let Some(&user) = user_map.get(&s.user_id) else {
             continue;
         };
+        if cutoff.is_some_and(|c| s.last_used_at < c) {
+            r.sessions_stale += 1;
+            continue;
+        }
         if db
             .import_session(&ImportedSession { user_id: user, ..s })
             .await?
@@ -508,6 +524,31 @@ async fn import_one(
             }
         }
     }
+
+    // Stream info and chapters from the old server's probes, for files
+    // unchanged since (same size), so they needn't be probed again.
+    let facts = db.media_file_facts().await?;
+    let mut batch = Vec::new();
+    for (old_id, m) in old.media_info().await? {
+        let Some(id) = id_map.get(&old_id) else {
+            continue;
+        };
+        let Some((size, modified)) = facts.get(id) else {
+            continue;
+        };
+        if m.size.is_none() || *size != m.size {
+            r.media_info_stale += 1;
+            continue;
+        }
+        batch.push((*id, m.info, modified.clone()));
+        if batch.len() >= 1000 {
+            r.media_info += batch.len();
+            db.set_media_info_batch(&batch).await?;
+            batch.clear();
+        }
+    }
+    r.media_info += batch.len();
+    db.set_media_info_batch(&batch).await?;
 
     // Collection members, in order: by old id, then by path. Members not
     // found keep their old id and attach when they appear.
