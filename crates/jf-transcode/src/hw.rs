@@ -177,7 +177,17 @@ async fn try_tonemap(ffmpeg: &Path, render: &str, method: GpuTonemap) -> Result<
 /// reach the encoder is what the full-GPU chain depends on.
 async fn trial_clip(ffmpeg: &Path) -> Option<PathBuf> {
     let path = std::env::temp_dir().join(format!("jf-hw-trial-{}.mkv", std::process::id()));
-    let mut a = s(TEST_INPUT);
+    // 1080 lines: not a multiple of 16, which is what tells the ways
+    // of handing frames to QSV apart (a 720-line trial passes with a map
+    // that fails on real 1080p video).
+    let mut a = s(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=1920x1080:rate=24000/1001",
+        "-t",
+        "1",
+    ]);
     a.extend(s(&[
         "-c:v",
         "libx264",
@@ -215,7 +225,7 @@ async fn try_full_gpu(
         "-i",
     ]));
     a.push(clip.to_string_lossy().into_owned());
-    let mut vf = vec!["scale_vaapi=w=1280:h=720:format=nv12:out_range=tv:extra_hw_frames=24"];
+    let mut vf = vec!["scale_vaapi=w=1920:h=1080:format=nv12:out_range=tv:extra_hw_frames=24"];
     if let Some(m) = map {
         vf.extend(m.filters());
     }
@@ -225,6 +235,57 @@ async fn try_full_gpu(
     }
     a.extend(s(&["-b:v", "3000000", "-f", "null", "-"]));
     trial(ffmpeg, &a).await
+}
+
+/// Run the real segment command, full GPU at 1080p, on `clip`: the
+/// same arguments a transcode would use, so a pass here is a pass there.
+async fn try_transcode(ffmpeg: &Path, clip: &Path, tb: &Toolbox) -> Result<(), String> {
+    use crate::command::{EncodeSpec, Tier, VideoIn, VideoOut};
+    use crate::ladder::Level;
+    use crate::segments::Layout;
+    use crate::types::{HdrHandling, SegmentContainer, VideoCodec};
+    let spec = EncodeSpec {
+        input: clip.to_owned(),
+        video_in: VideoIn {
+            index: 0,
+            codec: "h264".into(),
+            pix_fmt: Some("yuv420p".into()),
+            width: 1920,
+            height: 1080,
+            interlaced: false,
+            range_type: None,
+            color_transfer: None,
+        },
+        audio_index: None,
+        layout: Layout::new(1.0, Some(23.976), 3.0),
+        container: SegmentContainer::Ts,
+        video_out: VideoOut::Encode {
+            codec: VideoCodec::H264,
+            hdr: HdrHandling::Sdr,
+            level: Level {
+                width: 1920,
+                height: 1080,
+                video_bitrate: 8_000_000,
+            },
+        },
+        audio_out: None,
+        burn_in: None,
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "jf-hw-trial-{}-{:?}",
+        std::process::id(),
+        tb.qsv_map
+    ));
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    let args: Vec<String> = crate::command::build(&spec, Tier::Gpu(Accel::Qsv), tb, 0, &dir)
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let r = trial(ffmpeg, &args).await;
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    r
 }
 
 /// Probe the machine. Takes a few seconds with a GPU, less without.
@@ -306,9 +367,9 @@ pub async fn detect(ffmpeg: &Path, cfg: &Transcoding) -> Hardware {
         match trial_clip(ffmpeg).await {
             Some(clip) => {
                 for m in [QsvMap::Derive, QsvMap::Reverse] {
-                    match try_full_gpu(ffmpeg, &render, &clip, Accel::Qsv, Some(m), "h264_qsv")
-                        .await
-                    {
+                    let mut tb = hw.toolbox.clone();
+                    tb.qsv_map = Some(m);
+                    match try_transcode(ffmpeg, &clip, &tb).await {
                         Ok(()) => {
                             hw.notes.push(format!(
                                 "full GPU (VA-API decode, QSV encode, {m:?} map): ok"
