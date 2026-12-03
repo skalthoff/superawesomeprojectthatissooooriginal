@@ -517,6 +517,11 @@ async fn imports_users_libraries_metadata_and_history() {
     assert_eq!(pre[0], ("video".to_owned(), 2));
     assert!(db.item(movie).await.unwrap().is_some(), "scanned ahead");
     assert_eq!(db.user_count().await.unwrap(), 0);
+    // Folders changed since the prescan: the import uses the current ones.
+    let lib = db.library(movies_lib).await.unwrap().unwrap();
+    db.update_library_paths(movies_lib, &["/nowhere".to_owned()])
+        .await
+        .unwrap();
     // Added after the prescan: the import's rescan finds it.
     touch(&media, "movies/Late (2026)/Late (2026).mkv", b"x");
     let late = JfId::for_item(
@@ -563,6 +568,11 @@ async fn imports_users_libraries_metadata_and_history() {
     assert!(
         db.item(late).await.unwrap().is_some(),
         "rescanned at import"
+    );
+    assert_eq!(
+        db.library(movies_lib).await.unwrap().unwrap().paths,
+        lib.paths,
+        "library folders follow the source"
     );
     assert_eq!(video.images, 1);
     assert_eq!(video.segments, 1);

@@ -258,6 +258,10 @@ async fn import_libraries(
         }
         let existing = db.libraries().await?;
         let name = if let Some(l) = existing.iter().find(|l| l.id == lib.id) {
+            // From a prescan: follow folder or --map-path changes since.
+            if l.paths != lib.paths {
+                db.update_library_paths(lib.id, &lib.paths).await?;
+            }
             l.name.clone()
         } else {
             let name = if existing
