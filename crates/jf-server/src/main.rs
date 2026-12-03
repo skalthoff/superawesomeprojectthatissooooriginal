@@ -1,6 +1,7 @@
 //! jellyfin-rs: a Jellyfin-compatible media server.
 
 mod healthcheck;
+mod import;
 
 use std::path::PathBuf;
 
@@ -38,6 +39,10 @@ enum Command {
     /// mappers work, and whether segments line up across seeks and
     /// quality levels on every pipeline. Exits 1 if anything fails.
     TranscodeSelftest,
+    /// Carry users, signed-in devices, history, favourites, playlists and
+    /// metadata over from the old Jellyfin servers into a fresh data folder.
+    /// Run with this server and the old ones stopped.
+    Import(import::ImportArgs),
 }
 
 #[tokio::main]
@@ -46,6 +51,10 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::load(args.config.as_deref())?;
     match args.command.unwrap_or(Command::Serve) {
         Command::Serve => serve(config).await,
+        Command::Import(a) => {
+            init_tracing();
+            import::run(config, a).await
+        }
         Command::Healthcheck { timeout } => {
             match healthcheck::check(&config, std::time::Duration::from_secs(timeout)).await {
                 Ok(()) => Ok(()),
@@ -84,13 +93,17 @@ async fn transcode_selftest(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn serve(config: Config) -> anyhow::Result<()> {
+fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn,tower_http=info")),
         )
         .init();
+}
+
+async fn serve(config: Config) -> anyhow::Result<()> {
+    init_tracing();
 
     std::fs::create_dir_all(&config.cache_dir)
         .with_context(|| format!("creating cache dir {}", config.cache_dir.display()))?;
