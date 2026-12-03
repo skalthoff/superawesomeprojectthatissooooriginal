@@ -1,0 +1,241 @@
+# Lyrebird Desktop: native macOS music player with a Rust core
+# (github.com/skalthoff/lyrebird). Every request goes through core/src/client.rs
+# and core/src/query.rs. Most library queries use the legacy
+# /Users/{userId}/Items route, which Jellyfin 12.4 still serves but no
+# longer documents, so those responses are not schema-checked.
+client = "lyrebird"
+title = "Music: sign in, home, library, artist, album, play, favourites, playlists"
+source = "lyrebird a9cd0e1: core/src/client.rs, core/src/query.rs, macos/Sources/LyrebirdAudio/AudioEngine.swift"
+identity = 'MediaBrowser Client="Lyrebird Desktop", Device="MacBook Pro", DeviceId="lyrebird-compat-1", Version="2.0.0"'
+
+[[step]]
+name = "probe server"
+req = "GET /System/Info/Public"
+anonymous = true
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+
+[[step]]
+name = "libraries"
+req = "GET /UserViews?userId=${user_id}"
+save = { library = "Items[CollectionType=music].Id" }
+
+[[step]]
+name = "capabilities"
+req = "POST /Sessions/Capabilities/Full"
+json = { PlayableMediaTypes = ["Audio"], SupportedCommands = ["PlayState", "Play", "SetVolume"], SupportsMediaControl = true, SupportsPersistentIdentifier = true, DeviceProfile = { Name = "Lyrebird Desktop", MaxStreamingBitrate = 320000000, DirectPlayProfiles = [{ Type = "Audio", Container = "mp3,aac,m4a,flac,alac,wav,ogg,opus" }], TranscodingProfiles = [{ Type = "Audio", Container = "mp3", AudioCodec = "mp3", Protocol = "http", Context = "Streaming" }] } }
+expect = { status = 204 }
+
+[[step]]
+name = "home: recently added albums"
+req = "GET /Items/Latest?UserId=${user_id}&ParentId=${library}&IncludeItemTypes=MusicAlbum&Limit=20&GroupItems=true&Fields=Genres,ProductionYear,ChildCount,PrimaryImageAspectRatio&EnableUserData=true&EnableImages=true&ImageTypeLimit=1"
+expect = { min_items = { "" = 1 } }
+
+[[step]]
+name = "home: recently added artists"
+req = "GET /Artists/AlbumArtists?userId=${user_id}&Recursive=true&Limit=20&StartIndex=0&SortBy=DateCreated&SortOrder=Descending&Fields=Genres,ItemCounts,PrimaryImageAspectRatio&EnableUserData=true&EnableImages=true&ImageTypeLimit=1"
+expect = { min_items = { Items = 1 } }
+
+[[step]]
+name = "home: suggestions"
+req = "GET /Items/Suggestions?UserId=${user_id}&IncludeItemTypes=Audio&Limit=20&EnableUserData=true"
+
+[[step]]
+name = "library: artists"
+req = "GET /Artists/AlbumArtists?userId=${user_id}&Recursive=true&Limit=100&StartIndex=0&SortBy=SortName&SortOrder=Ascending&Fields=Genres,ItemCounts,PrimaryImageAspectRatio&EnableUserData=true&EnableImages=true&ImageTypeLimit=1"
+expect = { min_items = { Items = 1 }, present = ["TotalRecordCount"] }
+
+[[step]]
+name = "library: albums"
+req = "GET /Users/${user_id}/Items?Limit=100&StartIndex=0&Recursive=true&IncludeItemTypes=MusicAlbum&SortBy=SortName&SortOrder=Ascending&Fields=Genres,ProductionYear,ChildCount,PrimaryImageAspectRatio&EnableUserData=true&EnableImages=true&ImageTypeLimit=1"
+expect = { min_items = { Items = 1 }, present = ["TotalRecordCount", "Items.0.ChildCount"] }
+
+[[step]]
+name = "library: tracks"
+req = "GET /Users/${user_id}/Items?Limit=100&StartIndex=0&ParentId=${library}&Recursive=true&IncludeItemTypes=Audio&SortBy=SortName&SortOrder=Ascending&Fields=ParentId,AlbumId,AlbumArtist,Artists,ProductionYear,RunTimeTicks&EnableUserData=true&EnableImages=true&ImageTypeLimit=1"
+expect = { min_items = { Items = 2 }, present = ["Items.0.AlbumId", "Items.0.RunTimeTicks"] }
+
+[[step]]
+name = "library: genres"
+req = "GET /Genres?userId=${user_id}&IncludeItemTypes=Audio,MusicAlbum,MusicArtist&Limit=100&StartIndex=0&SortBy=SortName&SortOrder=Ascending&Fields=ItemCounts,PrimaryImageAspectRatio"
+why = "Jellyfin 12.4 returns no music genres here without a ParentId; 10.11 on a music-only server returned them all"
+
+[[step]]
+name = "genre id for the next step"
+req = "GET /Genres?userId=${user_id}&ParentId=${library}"
+why = "not a Lyrebird request: stands in for the genre list above, which is empty on 12.4"
+expect = { min_items = { Items = 1 } }
+save = { genre_id = "Items.0.Id" }
+
+[[step]]
+name = "genre tracks"
+req = "GET /Users/${user_id}/Items?GenreIds=${genre_id}&Recursive=true&IncludeItemTypes=Audio&Limit=100&StartIndex=0&SortBy=Album,ParentIndexNumber,IndexNumber&SortOrder=Ascending,Ascending,Ascending&EnableUserData=true&EnableImages=true&ImageTypeLimit=1&Fields=MediaSources,UserData,ParentId,AlbumId,AlbumArtist,Artists,ProductionYear,PrimaryImageAspectRatio,RunTimeTicks"
+expect = { min_items = { Items = 1 } }
+
+[[step]]
+name = "artist detail"
+req = "GET /Items?Ids=${artist_id}&userId=${user_id}&Fields=Overview,Genres,Tags,ProviderIds,ExternalUrls,BackdropImageTags,PrimaryImageAspectRatio"
+expect = { equals = { "Items.0.Id" = "${artist_id}" } }
+
+[[step]]
+name = "artist discography"
+req = "GET /Users/${user_id}/Items?Limit=50&StartIndex=0&Recursive=true&IncludeItemTypes=MusicAlbum&SortBy=SortName&SortOrder=Ascending&AlbumArtistIds=${artist_id}&Fields=Genres,ProductionYear,ChildCount,PrimaryImageAspectRatio&EnableUserData=true&EnableImages=true&ImageTypeLimit=1"
+expect = { equals = { "Items.0.Id" = "${album_id}" } }
+
+[[step]]
+name = "artist top tracks"
+req = "GET /Users/${user_id}/Items?Limit=10&StartIndex=0&Recursive=true&IncludeItemTypes=Audio&SortBy=PlayCount,SortName&SortOrder=Descending,Ascending&ArtistIds=${artist_id}&Fields=MediaSources,UserData,ParentId,ProductionYear,PrimaryImageAspectRatio&EnableUserData=true&EnableImages=true&ImageTypeLimit=1"
+expect = { min_items = { Items = 2 } }
+
+[[step]]
+name = "similar artists"
+req = "GET /Artists/${artist_id}/Similar?UserId=${user_id}&Limit=12&Fields=Genres,PrimaryImageAspectRatio"
+
+[[step]]
+name = "album tracks"
+req = "GET /Users/${user_id}/Items?ParentId=${album_id}&IncludeItemTypes=Audio&SortBy=ParentIndexNumber,IndexNumber,SortName&SortOrder=Ascending,Ascending,Ascending&Fields=UserData,ProductionYear,PrimaryImageAspectRatio"
+expect = { min_items = { Items = 2 }, equals = { "Items.0.Id" = "${track_id}" } }
+
+[[step]]
+name = "album art"
+req = "GET /Items/${album_id}/Images/Primary?maxWidth=600&quality=90"
+anonymous = true
+expect = { content_type = "image/" }
+
+[[step]]
+name = "playback info"
+req = "POST /Items/${track_id}/PlaybackInfo"
+json = { UserId = "${user_id}", MaxStreamingBitrate = 320000000 }
+save = { play_session = "PlaySessionId", source_id = "MediaSources.0.Id" }
+
+[[step]]
+name = "stream"
+req = "GET /Audio/${track_id}/universal?UserId=${user_id}&DeviceId=lyrebird-compat-1&Container=mp3,aac,m4a,flac,alac,wav,ogg,opus&AudioCodec=mp3,aac,flac,alac,pcm,vorbis,opus&TranscodingContainer=mp3&TranscodingProtocol=http&MediaSourceId=${source_id}&PlaySessionId=${play_session}&api_key=${token}"
+why = "AVPlayer sends the Authorization header too; 12.4 ignores the api_key"
+headers = { Range = "bytes=0-" }
+expect = { content_type = "audio/", min_bytes = 1000 }
+
+[[step]]
+name = "lyrics"
+req = "GET /Audio/${track_id}/Lyrics"
+expect = { min_items = { Lyrics = 2 } }
+
+[[step]]
+name = "report start"
+req = "POST /Sessions/Playing"
+json = { ItemId = "${track_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PlayMethod = "DirectPlay", PositionTicks = 0, CanSeek = true, IsPaused = false }
+expect = { status = 204 }
+
+[[step]]
+name = "report progress"
+req = "POST /Sessions/Playing/Progress"
+json = { ItemId = "${track_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PlayMethod = "DirectPlay", PositionTicks = 20000000, CanSeek = true, IsPaused = false, EventName = "TimeUpdate" }
+expect = { status = 204 }
+
+[[step]]
+name = "report stopped"
+req = "POST /Sessions/Playing/Stopped"
+json = { ItemId = "${track_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 49000000 }
+expect = { status = 204 }
+
+[[step]]
+name = "recently played"
+req = "GET /Users/${user_id}/Items?Limit=20&StartIndex=0&ParentId=${library}&Recursive=true&IncludeItemTypes=Audio&SortBy=DatePlayed&SortOrder=Descending&Fields=ParentId,MediaSources,UserData,ProductionYear,PrimaryImageAspectRatio&EnableUserData=true&EnableImages=true&ImageTypeLimit=1"
+expect = { min_items = { Items = 1 } }
+
+[[step]]
+name = "instant mix"
+req = "GET /Items/${track_id}/InstantMix?UserId=${user_id}&Limit=50&Fields=MediaSources,UserData,ParentId,ProductionYear,PrimaryImageAspectRatio&EnableUserData=true"
+
+[[step]]
+name = "favourite"
+req = "POST /UserFavoriteItems/${track_id}"
+expect = { equals = { IsFavorite = true } }
+
+[[step]]
+name = "unfavourite"
+req = "DELETE /UserFavoriteItems/${track_id}"
+expect = { equals = { IsFavorite = false } }
+
+[[step]]
+name = "mark played"
+req = "POST /UserPlayedItems/${track2_id}"
+expect = { equals = { Played = true } }
+
+[[step]]
+name = "mark unplayed"
+req = "DELETE /UserPlayedItems/${track2_id}"
+expect = { equals = { Played = false } }
+
+[[step]]
+name = "search"
+req = "GET /Users/${user_id}/Items?Limit=50&StartIndex=0&Recursive=true&IncludeItemTypes=MusicArtist,MusicAlbum,Audio&SearchTerm=song&Fields=Genres,ProductionYear,PrimaryImageAspectRatio,UserData,MediaSources,AlbumId&EnableUserData=true&EnableImages=true&ImageTypeLimit=1"
+expect = { min_items = { Items = 2 } }
+
+[[step]]
+name = "create playlist"
+req = "POST /Playlists"
+json = { Name = "Lyrebird test", Ids = ["${track_id}"], UserId = "${user_id}", MediaType = "Audio", IsPublic = false }
+save = { playlist_id = "Id" }
+
+[[step]]
+name = "add to playlist"
+req = "POST /Playlists/${playlist_id}/Items?Ids=${track2_id}&UserId=${user_id}"
+expect = { status = 204 }
+
+[[step]]
+name = "user playlists"
+req = "GET /Users/${user_id}/Items?Limit=100&StartIndex=0&Recursive=true&IncludeItemTypes=Playlist&SortBy=SortName&SortOrder=Ascending&Fields=ChildCount,PrimaryImageAspectRatio&EnableUserData=true&EnableImages=true&ImageTypeLimit=1"
+expect = { present = ["Items[Id=${playlist_id}].Name"] }
+
+[[step]]
+name = "playlist tracks"
+req = "GET /Items?ParentId=${playlist_id}&UserId=${user_id}&IncludeItemTypes=Audio&Limit=100&StartIndex=0&Fields=MediaSources,ParentId,Path,PlaylistItemId,SortName,UserData&EnableUserData=true"
+expect = { min_items = { Items = 2 } }
+
+[[step]]
+name = "playlist entry ids"
+req = "GET /Playlists/${playlist_id}/Items?userId=${user_id}"
+why = "not a Lyrebird request: Lyrebird reads PlaylistItemId from the request above, which 12.4 leaves empty"
+expect = { min_items = { Items = 2 } }
+save = { entry_id = "Items.1.PlaylistItemId" }
+
+[[step]]
+name = "reorder playlist"
+req = "POST /Playlists/${playlist_id}/Items/${entry_id}/Move/0"
+expect = { status = 204 }
+
+[[step]]
+name = "playlist visibility"
+req = "POST /Playlists/${playlist_id}?userId=${user_id}"
+json = { IsPublic = true }
+expect = { status = 204 }
+
+[[step]]
+name = "rename playlist: read"
+req = "GET /Items?Ids=${playlist_id}&Fields=Genres,Tags,Overview,SortName,ProviderIds,DateCreated,ProductionYear,OfficialRating&userId=${user_id}"
+save = { playlist_sort = "Items.0.SortName" }
+
+[[step]]
+name = "rename playlist"
+req = "POST /Items/${playlist_id}?UserId=${user_id}"
+json = { Id = "${playlist_id}", Name = "Lyrebird renamed", ForcedSortName = "${playlist_sort}", Genres = [], Tags = [], ProviderIds = {} }
+expect = { status = 204 }
+
+[[step]]
+name = "remove from playlist"
+req = "DELETE /Playlists/${playlist_id}/Items?entryIds=${entry_id}"
+expect = { status = 204 }
+
+[[step]]
+name = "delete playlist"
+req = "DELETE /Items/${playlist_id}"
+expect = { status = 204 }
+
+[[step]]
+name = "sign out"
+req = "POST /Sessions/Logout"
+expect = { status = 204 }
