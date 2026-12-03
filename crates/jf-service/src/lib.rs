@@ -344,6 +344,11 @@ impl Refresher {
         probe: bool,
     ) -> Result<RefreshReport, RefreshError> {
         let ct = record.collection_type.as_deref().unwrap_or("");
+        // Jellyfin's Collections library holds no files of its own: its
+        // collections are kept in the database, so there is nothing to scan.
+        if ct == "boxsets" {
+            return Ok(RefreshReport::default());
+        }
         let collection_type =
             CollectionType::parse(ct).ok_or_else(|| RefreshError::Unsupported(ct.to_owned()))?;
         let library = Library {
