@@ -55,7 +55,12 @@ CREATE TABLE BaseItems (Id TEXT PRIMARY KEY, Type TEXT, Path TEXT, Name TEXT, Or
   ForcedSortName TEXT, Overview TEXT, Tagline TEXT, OfficialRating TEXT, CommunityRating REAL,
   CriticRating REAL, ProductionYear INTEGER, PremiereDate TEXT, EndDate TEXT, IndexNumber INTEGER,
   ParentIndexNumber INTEGER, Genres TEXT, Studios TEXT, Tags TEXT, ProductionLocations TEXT,
-  IsLocked INTEGER, DateCreated TEXT);
+  IsLocked INTEGER, DateCreated TEXT, Size INTEGER, RunTimeTicks INTEGER, TotalBitrate INTEGER);
+CREATE TABLE MediaStreamInfos (ItemId TEXT, StreamIndex INTEGER, StreamType INTEGER, Codec TEXT,
+  Language TEXT, ChannelLayout TEXT, Width INTEGER, Height INTEGER, BitDepth INTEGER,
+  AverageFrameRate REAL, ColorTransfer TEXT, IsDefault INTEGER, Channels INTEGER,
+  IsExternal INTEGER);
+CREATE TABLE Chapters (ItemId TEXT, ChapterIndex INTEGER, StartPositionTicks INTEGER, Name TEXT);
 CREATE TABLE BaseItemProviders (ItemId TEXT, ProviderId TEXT, ProviderValue TEXT);
 CREATE TABLE Peoples (Id TEXT PRIMARY KEY, Name TEXT, PersonType TEXT);
 CREATE TABLE PeopleBaseItemMap (ItemId TEXT, PeopleId TEXT, Role TEXT, SortOrder INTEGER,
@@ -187,7 +192,8 @@ async fn imports_users_libraries_metadata_and_history() {
             "INSERT INTO Devices (AccessToken, AppName, AppVersion, DateCreated, DateLastActivity,
                 DeviceId, DeviceName, UserId)
              VALUES ('oldtoken', 'Jellyfin Android TV', '0.18', '2025-01-01 00:00:00',
-                     '2026-12-01 10:00:00', 'tv-1', 'Living room', '{}')",
+                     '{}', 'tv-1', 'Living room', '{}')",
+            (chrono::Utc::now() - chrono::Duration::days(2)).format("%Y-%m-%d %H:%M:%S"),
             g(alice)
         )),
         q("INSERT INTO ApiKeys (AccessToken, Name, DateCreated)
@@ -344,6 +350,38 @@ async fn imports_users_libraries_metadata_and_history() {
         )
         .as_bytes(),
     );
+    // What the old server's probes found: the movie's file is unchanged
+    // (same size), the episode's has changed since.
+    conn.execute(
+        format!(
+            "UPDATE BaseItems SET Size = 1, RunTimeTicks = 70260000000, TotalBitrate = 8000000
+               WHERE Id = '{m}';
+             UPDATE BaseItems SET Size = 999 WHERE Id = '{e}';
+             INSERT INTO MediaStreamInfos VALUES
+               ('{m}', 0, 1, 'hevc', NULL, NULL, 1920, 1080, 10, 23.976, 'smpte2084', 1, NULL, 0),
+               ('{m}', 1, 0, 'eac3', 'eng', '5.1', NULL, NULL, NULL, NULL, NULL, 1, 6, 0),
+               ('{m}', 2, 2, 'srt', 'eng', NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, 1),
+               ('{e}', 0, 1, 'h264', NULL, NULL, 1280, 720, 8, 25.0, NULL, 1, NULL, 0);
+             INSERT INTO Chapters VALUES ('{m}', 0, 0, 'Opening'), ('{m}', 1, 6000000000, 'Nostromo');",
+            m = g(movie),
+            e = g(episode)
+        )
+        .as_str(),
+    )
+    .await
+    .unwrap();
+    // A test client nobody has used for a year.
+    conn.execute(
+        format!(
+            "INSERT INTO Devices (AccessToken, AppName, DateCreated, DateLastActivity, DeviceId, UserId)
+             VALUES ('staletoken', 'Lyrebird dev', '2025-01-01 00:00:00', '2025-06-01 00:00:00',
+                     'dev-1', '{}')",
+            g(alice)
+        )
+        .as_str(),
+    )
+    .await
+    .unwrap();
     conn.close().await.unwrap();
     let server_id = JfId::new_random();
     // Jellyfin writes device.txt with a byte-order mark.
@@ -489,6 +527,7 @@ async fn imports_users_libraries_metadata_and_history() {
             scan: true,
             image_dir: image_dir.clone(),
             timezone: None,
+            session_max_age_days: Some(90),
         },
     )
     .await;
@@ -553,6 +592,7 @@ async fn imports_users_libraries_metadata_and_history() {
             scan: true,
             image_dir: image_dir.clone(),
             timezone: Some(chrono_tz::America::Los_Angeles),
+            session_max_age_days: Some(90),
         },
     )
     .await
@@ -575,6 +615,31 @@ async fn imports_users_libraries_metadata_and_history() {
         "library folders follow the source"
     );
     assert_eq!(video.images, 1);
+    assert_eq!(
+        video.sessions_stale, 1,
+        "the unused dev client stays behind"
+    );
+    assert!(db.touch_session("staletoken").await.unwrap().is_none());
+    assert_eq!(
+        (video.media_info, video.media_info_stale),
+        (1, 1),
+        "the changed episode is left for the prober"
+    );
+    let m = db.item(movie).await.unwrap().unwrap();
+    let info: jf_core::media::MediaInfo =
+        serde_json::from_value(m.media_info.clone().unwrap()).unwrap();
+    assert_eq!(info.streams.len(), 2, "the sidecar subtitle isn't stored");
+    assert_eq!(info.streams[0].video_range_type.as_deref(), Some("HDR10"));
+    assert_eq!(info.streams[1].channels, Some(6));
+    assert_eq!(info.chapters[1].name.as_deref(), Some("Nostromo"));
+    assert_eq!(m.container.as_deref(), Some("mkv"));
+    let movies_needing_probe = db.items_needing_probe(movies_lib).await.unwrap();
+    assert!(
+        movies_needing_probe.iter().all(|t| t.id != movie.to_n()),
+        "imported stream info isn't probed again"
+    );
+    let shows_needing_probe = db.items_needing_probe(shows_lib).await.unwrap();
+    assert!(shows_needing_probe.iter().any(|t| t.id == episode.to_n()));
     assert_eq!(video.segments, 1);
     assert_eq!(video.play_events, 1);
     assert_eq!(

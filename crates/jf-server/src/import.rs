@@ -53,6 +53,11 @@ pub struct ImportArgs {
     #[arg(long)]
     no_scan: bool,
 
+    /// Signed-in devices unused for longer than this many days aren't
+    /// carried over (old test and dev clients). 0 keeps them all.
+    #[arg(long, default_value_t = 90, value_name = "DAYS")]
+    keep_sessions_days: u32,
+
     /// Only create and scan the libraries, into `import-prescan.db` in the
     /// data folder, while the old servers keep running. A later import
     /// starts from it and only scans what changed, so the changeover takes
@@ -165,6 +170,7 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
         scan: !args.no_scan,
         image_dir: config.data_dir.join("metadata").join("imported"),
         timezone,
+        session_max_age_days: (args.keep_sessions_days > 0).then_some(args.keep_sessions_days),
     };
     tracing::info!(
         sources = sources.len(),
@@ -250,8 +256,8 @@ fn print_report(label: &str, r: &Report) {
         r.users, r.users_merged
     );
     println!(
-        "signed-in devices: {}, API keys: {}",
-        r.sessions, r.api_keys
+        "signed-in devices: {} ({} unused for too long, left behind), API keys: {}",
+        r.sessions, r.sessions_stale, r.api_keys
     );
     println!("libraries: {}", r.libraries);
     println!(
@@ -267,8 +273,8 @@ fn print_report(label: &str, r: &Report) {
         r.entries_unresolved
     );
     println!(
-        "items: {} matched, {} not found on disk; images: {}",
-        r.items_matched, r.items_unmatched, r.images
+        "items: {} matched, {} not found on disk; images: {}; stream info carried over for {} ({} changed since, probed again)",
+        r.items_matched, r.items_unmatched, r.images, r.media_info, r.media_info_stale
     );
     println!(
         "watch state: {} rows read, merged into {} ({} played, {} favourites); {} for items not found yet (kept); {} detached rows recovered, {} unmatched and dropped",

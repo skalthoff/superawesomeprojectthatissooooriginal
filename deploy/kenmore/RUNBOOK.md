@@ -164,7 +164,10 @@ users (some merge), and on the video server about 40,000 watch-state rows
 merged into ~13,300 (~12,700 played, ~120 favourites): Jellyfin keeps about
 three rows per user and item, one per data key. The collections and
 playlists lines show entries imported out of entries read; "entries naming
-no item" should be 0. Anything else reported as unmatched is worth a look
+no item" should be 0. Signed-in devices unused for more than 90 days (old
+Lyrebird test clients) are left behind; `--keep-sessions-days 0` keeps them
+all. "stream info carried over" should cover nearly every movie, episode and
+track; only files changed since the old server probed them get probed again. Anything else reported as unmatched is worth a look
 before the real day.
 
 **T2. Real trial import and start.**

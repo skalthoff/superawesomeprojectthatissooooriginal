@@ -94,6 +94,52 @@ impl Db {
         Ok(())
     }
 
+    /// Store media facts carried over from another server, many at once.
+    /// Each entry's `probed_at` is the file modification time the facts
+    /// belong to; an item stored with the time it has now isn't probed
+    /// again until its file changes.
+    pub async fn set_media_info_batch(
+        &self,
+        batch: &[(JfId, MediaInfo, Option<String>)],
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for (id, info, probed_at) in batch {
+            sqlx::query(
+                "UPDATE items SET media_info = ?, media_probed_at = ?,
+                    run_time_ticks = COALESCE(?, run_time_ticks),
+                    container = COALESCE(?, container)
+                 WHERE id = ?",
+            )
+            .bind(serde_json::to_string(info)?)
+            .bind(probed_at.as_deref().unwrap_or("imported"))
+            .bind(info.run_time_ticks)
+            .bind(&info.container)
+            .bind(id.to_n())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Size and modification time of every media file item, as the last
+    /// scan saw them.
+    pub async fn media_file_facts(
+        &self,
+    ) -> Result<std::collections::HashMap<JfId, (Option<i64>, Option<String>)>> {
+        let rows: Vec<(String, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT id, size, file_modified_at FROM items
+             WHERE path IS NOT NULL
+               AND kind IN ('Movie', 'Episode', 'Video', 'Trailer', 'Audio')",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, size, m)| Some((id.parse().ok()?, (size, m))))
+            .collect())
+    }
+
     /// Mark a file as probed without a result (ffprobe failed), so it is
     /// retried only when the file changes.
     pub async fn mark_probe_failed(&self, id: JfId, probed_at: Option<&str>) -> Result<()> {
