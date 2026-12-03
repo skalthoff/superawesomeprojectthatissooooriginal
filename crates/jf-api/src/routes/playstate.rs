@@ -398,14 +398,29 @@ async fn log_event(
     }
 }
 
-fn report_target(auth: &Authed, r: &PlaybackReport) -> ApiResult<Option<(JfId, JfId)>> {
+/// The user and item a report is about. Items the user can't see are
+/// ignored, so a report can't reveal a hidden library's item through the
+/// session list.
+async fn report_target(
+    s: &AppState,
+    auth: &Authed,
+    r: &PlaybackReport,
+) -> ApiResult<Option<(JfId, JfId)>> {
     let Some(user) = auth.user_id() else {
         return Ok(None);
     };
-    let item = r
+    let Some(item) = r
         .item_id
-        .or_else(|| r.media_source_id.as_deref().and_then(|m| m.parse().ok()));
-    Ok(item.map(|i| (user, i)))
+        .or_else(|| r.media_source_id.as_deref().and_then(|m| m.parse().ok()))
+    else {
+        return Ok(None);
+    };
+    let v = viewer(auth, None)?;
+    match visible_item(s, &v, item).await {
+        Ok(_) => Ok(Some((user, item))),
+        Err(ApiError::NotFound | ApiError::Forbidden) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 async fn playing(
@@ -413,7 +428,7 @@ async fn playing(
     auth: Authed,
     Json(r): Json<PlaybackReport>,
 ) -> ApiResult<StatusCode> {
-    if let Some((user, item)) = report_target(&auth, &r)? {
+    if let Some((user, item)) = report_target(&s, &auth, &r).await? {
         log_event(&s, &auth, user, item, PlayEventKind::Start, Some(&r)).await;
         s.sessions.started(&auth, item, &r).await;
     }
@@ -425,7 +440,7 @@ async fn progress(
     auth: Authed,
     Json(r): Json<PlaybackReport>,
 ) -> ApiResult<StatusCode> {
-    if let Some((user, item)) = report_target(&auth, &r)? {
+    if let Some((user, item)) = report_target(&s, &auth, &r).await? {
         if let Some(p) = r.position_ticks {
             s.db.set_progress(user, item, p).await?;
         }
@@ -452,7 +467,7 @@ async fn stopped(
     auth: Authed,
     Json(r): Json<PlaybackReport>,
 ) -> ApiResult<StatusCode> {
-    if let Some((user, item)) = report_target(&auth, &r)? {
+    if let Some((user, item)) = report_target(&s, &auth, &r).await? {
         s.sessions.stopped(&auth).await;
         if r.failed {
             return Ok(StatusCode::NO_CONTENT);

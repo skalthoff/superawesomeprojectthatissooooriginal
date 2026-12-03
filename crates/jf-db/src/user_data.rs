@@ -79,9 +79,13 @@ pub struct PlaybackStop {
 /// Which items a played/favourite change applies to.
 fn playable_under(id: &str) -> (&'static str, Vec<String>) {
     (
-        "SELECT id FROM items
-         WHERE (id = ?1 OR series_id = ?1 OR season_id = ?1 OR library_id = ?1
-                OR parent_id = ?1)
+        "WITH RECURSIVE tree(id) AS (
+             SELECT ?1
+             UNION SELECT i.id FROM items i JOIN tree t ON i.parent_id = t.id
+         )
+         SELECT id FROM items
+         WHERE (id IN (SELECT id FROM tree) OR series_id = ?1 OR season_id = ?1
+                OR library_id = ?1)
            AND kind IN ('Movie', 'Episode', 'Video', 'Audio', 'Trailer')
            AND is_virtual = 0",
         vec![id.to_owned()],

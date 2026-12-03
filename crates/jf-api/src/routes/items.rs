@@ -509,7 +509,8 @@ async fn next_up(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult
         .str("NextUpDateCutoff")
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|t| t.with_timezone(&chrono::Utc));
-    let series: Vec<JfId> = match q.id("SeriesId")? {
+    let asked = q.id("SeriesId")?;
+    let mut series: Vec<JfId> = match asked {
         Some(s) => vec![s],
         None => state
             .db
@@ -520,13 +521,39 @@ async fn next_up(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult
             .map(|(s, _)| s)
             .collect(),
     };
-    let only_one = series.len() == 1 && q.id("SeriesId")?.is_some();
+    // Drop series the user can't see or that sit outside the asked-for
+    // parent before paging, so they don't use up the limit.
+    let (visible, _) = state
+        .db
+        .query_items(&ItemQuery {
+            ids: series.clone(),
+            library_ids: v.libraries.clone(),
+            ..ItemQuery::default()
+        })
+        .await?;
+    let allowed: std::collections::HashSet<JfId> = visible
+        .iter()
+        .filter(|i| {
+            parent.is_none_or(|p| i.id == p || i.library_id == Some(p) || i.parent_id == Some(p))
+        })
+        .map(|i| i.id)
+        .collect();
+    series.retain(|s| allowed.contains(s));
     let mut next = Vec::new();
     for s in series {
         let ep = match state.db.next_up_in_series(user, s).await? {
             Some(e) => Some(e),
-            // Asking about one series: an unwatched show starts at the top.
-            None if only_one => state.db.first_episode(s).await?,
+            // Asking about one series that hasn't been started: begin at
+            // the top. A finished series has nothing next.
+            None if asked.is_some() => {
+                let counts = state.db.episode_counts(user, &[s], false).await?;
+                let untouched = counts.get(&s).is_none_or(|c| c.unplayed == c.total);
+                if untouched {
+                    state.db.first_episode(s).await?
+                } else {
+                    None
+                }
+            }
             None => None,
         };
         if let Some(e) = ep {
@@ -548,9 +575,6 @@ async fn next_up(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult
             ..ItemQuery::default()
         })
         .await?;
-    if let Some(p) = parent {
-        items.retain(|i| i.library_id == Some(p) || i.series_id == Some(p));
-    }
     items.sort_by_key(|i| ids.iter().position(|x| *x == i.id));
     let dtos = item_dtos(
         &state,
@@ -577,7 +601,6 @@ async fn seasons(
             series_id: Some(id),
             include_kinds: vec![ItemKind::Season],
             user_id: v.user,
-            is_played: q.bool("IsPlayed"),
             sort: vec![(ItemSort::IndexNumber, false), (ItemSort::SortName, false)],
             ..ItemQuery::default()
         })
@@ -592,6 +615,15 @@ async fn seasons(
     let items: Vec<Item> = items
         .into_iter()
         .filter(|s| !s.is_virtual || counts.get(&s.id).is_some_and(|c| c.total > 0))
+        // A season's played state is that of its episodes.
+        .filter(|s| {
+            q.bool("IsPlayed").is_none_or(|want| {
+                let played = counts
+                    .get(&s.id)
+                    .is_some_and(|c| c.total > 0 && c.unplayed == 0);
+                played == want
+            })
+        })
         .collect();
     let total = items.len() as u64;
     let dtos = item_dtos(

@@ -157,10 +157,10 @@ async fn serve_file(path: PathBuf, req: Request, attachment: bool) -> ApiResult<
         .and_then(|n| n.to_str())
         .unwrap_or("download")
         .replace('"', "");
-    let resp = ServeFile::new(&path)
-        .oneshot(req)
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let resp = match ServeFile::new(&path).oneshot(req).await {
+        Ok(r) => r,
+        Err(never) => match never {},
+    };
     let mut resp = resp.map(Body::new);
     let h = resp.headers_mut();
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
