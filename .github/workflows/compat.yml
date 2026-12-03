@@ -15,8 +15,13 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: compat-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
   # Keep in step with crates/jf-compat/spec/jellyfin-openapi-*.json.
   JELLYFIN_IMAGE: jellyfin/jellyfin:12.4
 
