@@ -1,0 +1,49 @@
+name: Pick runner
+
+# Decides where the other workflows' jobs run: the self-hosted runners
+# (labels self-hosted + jellyfin-rs: birchbay, whatcom) by default, GitHub's
+# own runners when
+#   - the PR comes from a fork (never run outside code on our machines),
+#   - the repository variable CI_RUNNER is "hosted" (manual switch), or
+#   - the secret RUNNER_STATUS_TOKEN is set (a fine-grained token with
+#     "Administration: read" on this repository) and no self-hosted runner
+#     with the jellyfin-rs label is online.
+# Without that secret, jobs wait for a self-hosted runner to come back.
+
+on:
+  workflow_call:
+    outputs:
+      labels:
+        description: JSON for runs-on
+        value: ${{ jobs.pick.outputs.labels }}
+
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      labels: ${{ steps.pick.outputs.labels }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          FORCE: ${{ vars.CI_RUNNER }}
+        run: |
+          hosted='"ubuntu-24.04"'
+          self='["self-hosted","jellyfin-rs"]'
+          pick=$self
+          why="self-hosted runners"
+          if [ "$FORK" = true ]; then
+            pick=$hosted; why="fork PR"
+          elif [ "$FORCE" = hosted ]; then
+            pick=$hosted; why="CI_RUNNER=hosted"
+          elif [ -n "$GH_TOKEN" ]; then
+            online=$(gh api "repos/$GITHUB_REPOSITORY/actions/runners?per_page=100" \
+              --jq '[.runners[] | select(.status == "online") | select(any(.labels[]; .name == "jellyfin-rs"))] | length' \
+              2>/dev/null || echo unknown)
+            if [ "$online" = 0 ]; then pick=$hosted; why="no self-hosted runner online"; fi
+            [ "$online" = unknown ] || why="$why ($online online)"
+          fi
+          echo "labels=$pick" >> "$GITHUB_OUTPUT"
+          echo "Running on $pick: $why" | tee -a "$GITHUB_STEP_SUMMARY"

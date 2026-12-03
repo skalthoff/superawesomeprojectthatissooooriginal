@@ -3,10 +3,11 @@ name: Docker image
 # Builds the kenmore image on every PR and smoke-tests it. Pushes to GHCR
 # (ghcr.io/skalthoff/jellyfin-rs) from main and from v* tags only.
 #
-# The release binary is built on the runner, where Swatinem/rust-cache keeps
-# compiled dependencies between runs, and handed to the Dockerfile as the
-# `binary` stage. That skips the in-Docker cargo build, which rebuilt every
-# dependency whenever any Cargo.toml changed.
+# On the self-hosted runners the image is built with the host's Docker,
+# whose layer cache and cargo cache mounts persist between runs. On
+# GitHub's runners (fallback, fork PRs) the release binary is built on the
+# runner with Swatinem/rust-cache and handed to the Dockerfile as its
+# `binary` stage, with layers cached in the GitHub Actions cache.
 on:
   push:
     branches: [main]
@@ -21,30 +22,25 @@ concurrency:
 env:
   IMAGE: ghcr.io/skalthoff/jellyfin-rs
   CARGO_TERM_COLOR: always
+  LOCAL_TAG: jellyfin-rs:ci-${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
+  runner:
+    uses: ./.github/workflows/pick-runner.yml
+    secrets: inherit
+
   image:
-    # Pinned: the binary must not need a newer glibc than the image's
-    # Debian trixie (2.41). Ubuntu 24.04 has 2.39. The smoke test would
-    # catch a mismatch.
-    runs-on: ubuntu-24.04
+    needs: runner
+    # The hosted fallback is ubuntu-24.04: a binary built there must not
+    # need a newer glibc than the image's Debian trixie (2.41). The
+    # self-hosted path compiles inside the Debian build stage instead.
+    runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
+    timeout-minutes: 40
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release
-
-      - name: Build release binary
-        run: |
-          cargo build --release --locked --bin jellyfin-rs
-          mkdir -p dist && cp target/release/jellyfin-rs dist/
-
-      - uses: docker/setup-buildx-action@v3
 
       - id: meta
         uses: docker/metadata-action@v5
@@ -58,14 +54,43 @@ jobs:
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=ref,event=pr
 
-      - name: Build
+      # ---- self-hosted: the host's Docker and its persistent caches -------
+      - name: Build (self-hosted)
+        if: runner.environment == 'self-hosted'
+        env:
+          LABELS: ${{ steps.meta.outputs.labels }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          args=()
+          while IFS= read -r l; do [ -n "$l" ] && args+=(--label "$l"); done <<< "$LABELS"
+          DOCKER_BUILDKIT=1 docker build --pull \
+            --build-arg VERSION="$VERSION" --build-arg REVISION="$GITHUB_SHA" \
+            "${args[@]}" -t "$LOCAL_TAG" .
+
+      # ---- GitHub-hosted: prebuilt binary, layers in the GHA cache --------
+      - if: runner.environment == 'github-hosted'
+        uses: dtolnay/rust-toolchain@stable
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+      - name: Build release binary (hosted)
+        if: runner.environment == 'github-hosted'
+        run: |
+          cargo build --release --locked --bin jellyfin-rs
+          mkdir -p dist && cp target/release/jellyfin-rs dist/
+      - if: runner.environment == 'github-hosted'
+        uses: docker/setup-buildx-action@v3
+      - name: Build (hosted)
+        if: runner.environment == 'github-hosted'
         uses: docker/build-push-action@v6
         with:
           context: .
           build-contexts: binary=dist
           platforms: linux/amd64
           load: true
-          tags: jellyfin-rs:ci
+          tags: ${{ env.LOCAL_TAG }}
+          labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ steps.meta.outputs.version }}
             REVISION=${{ github.sha }}
@@ -73,8 +98,9 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Smoke test
-        run: deploy/smoke-test.sh jellyfin-rs:ci
+        run: deploy/smoke-test.sh "$LOCAL_TAG"
 
+      # ---- push the image that passed the smoke test -----------------------
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
@@ -82,19 +108,22 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Same inputs as Build, so every layer comes from its cache.
       - name: Push
         if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          build-contexts: binary=dist
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            VERSION=${{ steps.meta.outputs.version }}
-            REVISION=${{ github.sha }}
-          cache-from: type=gha
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r t; do
+            [ -n "$t" ] || continue
+            docker tag "$LOCAL_TAG" "$t"
+            docker push "$t"
+          done <<< "$TAGS"
+      - name: Clean up
+        if: always()
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          docker rmi "$LOCAL_TAG" $TAGS >/dev/null 2>&1 || true
+          docker logout ghcr.io >/dev/null 2>&1 || true
+      - if: always() && runner.environment == 'self-hosted'
+        run: ci/self-hosted-housekeeping.sh docker

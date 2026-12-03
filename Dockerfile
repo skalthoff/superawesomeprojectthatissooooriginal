@@ -21,25 +21,21 @@ ARG NEO_VER=26.35.39758.10
 
 FROM ${JELLYFIN_WEB_IMAGE} AS web
 
-# ---- build: cargo-chef caches compiled dependencies between builds --------
-FROM ${RUST_IMAGE} AS chef
-RUN cargo install cargo-chef --locked --version ^0.1
+# ---- build -----------------------------------------------------------------
+# Cache mounts keep the cargo registry and target dir between builds on the
+# same Docker host (a developer machine, or the self-hosted CI runners), so
+# only changed crates recompile.
+FROM ${RUST_IMAGE} AS build
 WORKDIR /src
-
-FROM chef AS planner
 COPY . .
-RUN cargo chef prepare --recipe-path recipe.json
-
-FROM chef AS build
-COPY --from=planner /src/recipe.json recipe.json
-RUN cargo chef cook --release --locked --recipe-path recipe.json
-COPY . .
-RUN cargo build --release --locked --bin jellyfin-rs \
+RUN --mount=type=cache,id=jellyfin-rs-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=jellyfin-rs-target,target=/src/target \
+    cargo build --release --locked --bin jellyfin-rs \
  && cp target/release/jellyfin-rs /jellyfin-rs
 
-# The binary the image ships. CI replaces this stage with a binary it built
-# on the runner with cached dependencies (`--build-context binary=dist`), so
-# the cargo stages above are skipped there; a plain `docker build` uses them.
+# The binary the image ships. On GitHub's runners CI replaces this stage
+# with a binary built on the runner with cached dependencies
+# (`--build-context binary=dist`), so the build stage is skipped there.
 FROM scratch AS binary
 COPY --from=build /jellyfin-rs /jellyfin-rs
 
