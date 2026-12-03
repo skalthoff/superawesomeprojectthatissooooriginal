@@ -777,3 +777,199 @@ async fn intros_and_credits_are_detected_and_served() {
         .await;
     assert_eq!(info["MediaSources"][0]["HasSegments"], true);
 }
+
+#[tokio::test]
+async fn collections_group_movies_and_show_as_a_view() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    touch(m, "movies/Aliens (1986)/Aliens (1986).mkv");
+    touch(m, "movies/Heat (1995)/Heat (1995).mkv");
+    let h = Harness::new().await;
+    let path = m.join("movies").to_string_lossy().replace('/', "%2F");
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Library/VirtualFolders?collectionType=movies&name=Movies&paths={path}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let lib = h.get("/Library/VirtualFolders").await[0]["ItemId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+    let movies = h
+        .get("/Items?Recursive=true&IncludeItemTypes=Movie&SortBy=SortName")
+        .await;
+    let id = |i: usize| movies["Items"][i]["Id"].as_str().unwrap().to_owned();
+    let (alien, aliens) = (id(0), id(1));
+
+    // No collections yet: no Collections view.
+    assert_eq!(names(&h.get("/UserViews").await), ["Movies"]);
+
+    let (st, created) = h
+        .call(
+            "POST",
+            &format!("/Collections?Name=Alien%20Collection&Ids={aliens},{alien}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{created}");
+    let c = created["Id"].as_str().unwrap().to_owned();
+
+    let views = h.get("/UserViews?Fields=ChildCount").await;
+    assert_eq!(names(&views), ["Movies", "Collections"]);
+    assert_eq!(views["Items"][1]["CollectionType"], "boxsets");
+    // Library management still lists only real libraries.
+    assert_eq!(names(&h.get("/Library/MediaFolders").await), ["Movies"]);
+
+    let folder = views["Items"][1]["Id"].as_str().unwrap().to_owned();
+    let sets = h
+        .get(&format!(
+            "/Items?ParentId={folder}&Recursive=true&IncludeItemTypes=BoxSet&Fields=ChildCount"
+        ))
+        .await;
+    assert_eq!(names(&sets), ["Alien Collection"]);
+    assert_eq!(sets["Items"][0]["Type"], "BoxSet");
+    assert_eq!(sets["Items"][0]["ChildCount"], 2);
+
+    let members = h
+        .get(&format!("/Items?ParentId={c}&SortBy=ProductionYear"))
+        .await;
+    assert_eq!(names(&members), ["Alien", "Aliens"]);
+
+    let (st, _) = h
+        .call(
+            "DELETE",
+            &format!("/Collections/{c}/Items?Ids={alien}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Collections/{c}/Items?Ids={}", id(2)),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let members = h.get(&format!("/Items?ParentId={c}&SortBy=SortName")).await;
+    assert_eq!(names(&members), ["Aliens", "Heat"]);
+
+    // Marking the collection watched marks its members.
+    let (st, _) = h.call("POST", &format!("/UserPlayedItems/{c}"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let members = h.get(&format!("/Items?ParentId={c}&SortBy=SortName")).await;
+    assert_eq!(members["Items"][0]["UserData"]["Played"], true);
+    assert_eq!(members["Items"][1]["UserData"]["Played"], true);
+
+    // A movie isn't a collection.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Collections/{alien}/Items?Ids={aliens}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn people_studios_and_search() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    std::fs::write(
+        m.join("movies/Alien (1979)/movie.nfo"),
+        "<movie><title>Alien</title><year>1979</year><studio>20th Century Fox</studio>\
+         <genre>Horror</genre><actor><name>Sigourney Weaver</name><role>Ripley</role></actor>\
+         <director>Ridley Scott</director></movie>",
+    )
+    .unwrap();
+    touch(m, "movies/Heat (1995)/Heat (1995).mkv");
+    let h = Harness::new().await;
+    let path = m.join("movies").to_string_lossy().replace('/', "%2F");
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Library/VirtualFolders?collectionType=movies&name=Movies&paths={path}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let lib = h.get("/Library/VirtualFolders").await[0]["ItemId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+
+    let people = h.get("/Persons?SearchTerm=weav").await;
+    assert_eq!(names(&people), ["Sigourney Weaver"]);
+    assert_eq!(people["Items"][0]["Type"], "Person");
+    let directors = h.get("/Persons?PersonTypes=Director").await;
+    assert_eq!(names(&directors), ["Ridley Scott"]);
+
+    // A person's page and filmography, by the id in the movie's People.
+    let alien = h
+        .get("/Items?Recursive=true&SearchTerm=alien&Fields=People")
+        .await;
+    let pid = alien["Items"][0]["People"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["Name"] == "Sigourney Weaver")
+        .unwrap()["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p = h.get(&format!("/Users/{}/Items/{pid}", h.user)).await;
+    assert_eq!(
+        (p["Name"].as_str(), p["Type"].as_str()),
+        (Some("Sigourney Weaver"), Some("Person"))
+    );
+    let films = h
+        .get(&format!("/Items?PersonIds={pid}&IncludeItemTypes=Movie"))
+        .await;
+    assert_eq!(names(&films), ["Alien"]);
+
+    // Studios and genres the same way.
+    assert_eq!(names(&h.get("/Studios").await), ["20th Century Fox"]);
+    let sid = crate_name_id("Studio", "20th century fox");
+    let by_studio = h.get(&format!("/Items?StudioIds={sid}")).await;
+    assert_eq!(names(&by_studio), ["Alien"]);
+    let g = h.get("/Genres/Horror").await;
+    assert_eq!(g["Type"], "Genre");
+    // An unknown id matches nothing rather than everything.
+    let none = h
+        .get("/Items?PersonIds=00000000000000000000000000000001&Recursive=true")
+        .await;
+    assert_eq!(none["TotalRecordCount"], 0);
+
+    // Search hints: titles and people.
+    let hints = h.get("/Search/Hints?SearchTerm=ri&Limit=10").await;
+    let found: Vec<&str> = hints["SearchHints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["Name"].as_str().unwrap())
+        .collect();
+    assert!(found.contains(&"Ridley Scott"), "{found:?}");
+    let hints = h.get("/Search/Hints?SearchTerm=heat").await;
+    assert_eq!(hints["SearchHints"][0]["Name"], "Heat");
+    assert_eq!(hints["SearchHints"][0]["Type"], "Movie");
+}
+
+fn crate_name_id(kind: &str, name: &str) -> String {
+    jf_db::name_id(kind.parse().unwrap(), name).to_string()
+}
