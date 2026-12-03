@@ -1440,6 +1440,7 @@ dependencies = [
  "jf-db",
  "jf-media",
  "jf-service",
+ "jf-webhook",
  "pbkdf2",
  "serde_json",
  "sha2",

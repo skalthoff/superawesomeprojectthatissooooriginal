@@ -383,6 +383,13 @@ async fn imports_users_libraries_metadata_and_history() {
     .await
     .unwrap();
     conn.close().await.unwrap();
+    // Webhook plugin settings on both servers: one Discord hook each.
+    touch(
+        &cfg,
+        "plugins/configurations/Jellyfin.Plugin.Webhook.xml",
+        "\u{feff}<?xml version=\"1.0\"?>\n<PluginConfiguration>\n  <ServerUrl>https://jf.example</ServerUrl>\n  <DiscordOptions>\n    <DiscordOption>\n      <WebhookName>Movies</WebhookName>\n      <WebhookUri>https://discord.com/api/webhooks/1/a</WebhookUri>\n      <EnableMovies>true</EnableMovies>\n    </DiscordOption>\n  </DiscordOptions>\n</PluginConfiguration>\n"
+            .as_bytes(),
+    );
     let server_id = JfId::new_random();
     // Jellyfin writes device.txt with a byte-order mark.
     touch(
@@ -500,6 +507,12 @@ async fn imports_users_libraries_metadata_and_history() {
     );
     m.close().await.unwrap();
 
+    touch(
+        &mcfg,
+        "plugins/configurations/Jellyfin.Plugin.Webhook.xml",
+        "\u{feff}<?xml version=\"1.0\"?>\n<PluginConfiguration>\n  <ServerUrl>https://jf.example</ServerUrl>\n  <DiscordOptions>\n    <DiscordOption>\n      <WebhookName>Music</WebhookName>\n      <WebhookUri>https://discord.com/api/webhooks/2/b</WebhookUri>\n      <EnableMovies>true</EnableMovies>\n    </DiscordOption>\n  </DiscordOptions>\n</PluginConfiguration>\n"
+            .as_bytes(),
+    );
     let db = Db::open_in_memory().await.unwrap();
     let refresher = Refresher::new(db.clone(), Prober::new("ffprobe", 1));
     let image_dir = tmp.path().join("images");
@@ -659,6 +672,14 @@ async fn imports_users_libraries_metadata_and_history() {
     assert_eq!(members, [movie, gone], "found by path; missing member kept");
     let c = db.item(boxset).await.unwrap().unwrap();
     assert_eq!(c.overview.as_deref(), Some("All the Alien films."));
+    let hooks = db.config_document("webhook").await.unwrap().unwrap();
+    let hooks: jf_webhook::WebhookConfig = serde_json::from_value(hooks).unwrap();
+    assert_eq!(hooks.server_url, "https://jf.example");
+    assert_eq!(
+        hooks.discord_options.len(),
+        2,
+        "both servers' Discord hooks carried over"
+    );
     let settings = db.server_settings("x").await.unwrap();
     assert_eq!(settings.server_id, server_id, "clients see the same server");
     assert_eq!(settings.server_name, "kenmore & co");
