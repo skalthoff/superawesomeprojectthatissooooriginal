@@ -109,6 +109,15 @@ pub struct Report {
     pub collection_items: usize,
     pub playlists: usize,
     pub playlist_items: usize,
+    /// Playlists with the same name (and so the same id) as one already
+    /// imported; their entries were added to it.
+    pub playlists_merged: usize,
+    /// Raw UserData rows read (several per item before 10.11's migration
+    /// collapsed keys) and how many of the merged rows are played or
+    /// favourites.
+    pub user_data_rows: usize,
+    pub user_data_played: usize,
+    pub user_data_favorites: usize,
 }
 
 /// Import every source, in order. The first source's users keep their ids;
@@ -130,7 +139,11 @@ pub async fn import(
     // unreadable database fails while the target is still empty.
     let mut opened = Vec::new();
     for src in sources {
-        opened.push(OldServer::open(&src.config_dir).await?);
+        let mut old = OldServer::open(&src.config_dir).await?;
+        let system = std::fs::read_to_string(src.config_dir.join("config").join("system.xml"))
+            .unwrap_or_default();
+        old.set_config_prefix(&src.config_prefix, xml_value(&system, "MetadataPath"));
+        opened.push(old);
     }
     if let Some(first) = sources.first() {
         adopt_identity(db, &first.config_dir).await?;
@@ -199,6 +212,11 @@ async fn import_one(
         if existing.contains(&lib.id) {
             continue;
         }
+        // Collections are imported on their own below; the boxsets
+        // "library" is just their folder.
+        if lib.collection_type.as_deref() == Some("boxsets") {
+            continue;
+        }
         let name = if db
             .libraries()
             .await?
@@ -242,6 +260,36 @@ async fn import_one(
         .linked_lists(PLAYLIST_TYPE, &src.config_dir, &src.config_prefix)
         .await?;
     for p in &playlists {
+        // Playlist ids hash "%AppDataPath%/playlists/<name>", so a playlist
+        // with the same name on both servers has the same id: merge it,
+        // keeping everyone's access (this owner gets an editing share).
+        if let Some(info) = db.playlist_info(p.id).await? {
+            let mut shares = info.shares.clone();
+            let owner = p.owner.and_then(|o| user_map.get(&o).copied());
+            let extra = p
+                .shares
+                .iter()
+                .filter_map(|(u, edit)| Some((*user_map.get(u)?, *edit)))
+                .chain(owner.map(|o| (o, true)));
+            for (u, edit) in extra {
+                if info.owner_user_id == Some(u) {
+                    continue;
+                }
+                match shares.iter_mut().find(|(s, _)| *s == u) {
+                    Some((_, e)) => *e |= edit,
+                    None => shares.push((u, edit)),
+                }
+            }
+            db.update_playlist(
+                p.id,
+                None,
+                Some(info.is_public || p.is_public),
+                Some(&shares),
+            )
+            .await?;
+            r.playlists_merged += 1;
+            continue;
+        }
         db.create_playlist_with_id(&jf_db::NewPlaylist {
             id: p.id,
             name: p.name.clone(),
@@ -397,13 +445,19 @@ async fn import_one(
     // Playlist entries. Upstream uses the item id as the entry id; a track
     // that appears twice gets a fresh id for the repeat.
     for p in &playlists {
-        let mut seen = HashSet::new();
+        // Entries already there (a merged playlist) aren't added twice.
+        let existing = db.playlist_entries(p.id).await?;
+        let present: HashSet<JfId> = existing.iter().map(|(_, i)| *i).collect();
+        let mut seen: HashSet<JfId> = existing.iter().map(|(e, _)| *e).collect();
         let entries: Vec<jf_db::NewPlaylistEntry> = p
             .entries
             .iter()
             .filter_map(|(i, path)| {
                 let audio = p.media_type.as_deref() == Some("Audio");
                 let item = resolve(*i, path.as_deref(), audio)?;
+                if present.contains(&item) {
+                    return None;
+                }
                 let entry_id = if seen.insert(item) {
                     item
                 } else {
@@ -429,6 +483,7 @@ async fn import_one(
     let mut merged: HashMap<(JfId, JfId), UserData> = HashMap::new();
     let keys = data_keys(&old_items, &providers);
     for (old_item, old_user, key, d) in old.user_data().await? {
+        r.user_data_rows += 1;
         let Some(&user) = user_map.get(&old_user) else {
             continue;
         };
@@ -494,6 +549,8 @@ async fn import_one(
         }
         db.put_user_data(*user, *item, &d).await?;
         r.user_data += 1;
+        r.user_data_played += usize::from(d.played);
+        r.user_data_favorites += usize::from(d.is_favorite);
         if !now_ours.contains(item) {
             r.user_data_unattached += 1;
         }
@@ -553,7 +610,8 @@ async fn import_one(
 async fn adopt_identity(db: &Db, config_dir: &Path) -> Result<(), ImportError> {
     let id = std::fs::read_to_string(config_dir.join("data").join("device.txt"))
         .ok()
-        .and_then(|s| s.trim().parse::<JfId>().ok());
+        // Jellyfin writes it with a UTF-8 byte-order mark.
+        .and_then(|s| s.trim_start_matches('\u{feff}').trim().parse::<JfId>().ok());
     let system =
         std::fs::read_to_string(config_dir.join("config").join("system.xml")).unwrap_or_default();
     let mut settings = db.server_settings("Jellyfin").await?;
@@ -616,23 +674,55 @@ fn data_keys(
     providers: &HashMap<JfId, Vec<(String, String)>>,
 ) -> HashMap<String, JfId> {
     let mut seen: HashMap<String, Option<JfId>> = HashMap::new();
+    let mut add = |k: String, id: JfId| {
+        seen.entry(k)
+            .and_modify(|e| {
+                if *e != Some(id) {
+                    *e = None;
+                }
+            })
+            .or_insert(Some(id));
+    };
+    let ids = |id: JfId, names: &[&str]| -> Vec<String> {
+        providers
+            .get(&id)
+            .map(|l| {
+                l.iter()
+                    .filter(|(p, _)| names.iter().any(|n| p.eq_ignore_ascii_case(n)))
+                    .map(|(_, v)| v.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     for it in items {
-        let Some(list) = providers.get(&it.id) else {
-            continue;
-        };
-        if !matches!(it.kind, Some(ItemKind::Movie | ItemKind::Video)) {
-            continue;
-        }
-        for (p, v) in list {
-            if p.eq_ignore_ascii_case("Imdb") || p.eq_ignore_ascii_case("Tmdb") {
-                seen.entry(v.clone())
-                    .and_modify(|e| {
-                        if *e != Some(it.id) {
-                            *e = None;
-                        }
-                    })
-                    .or_insert(Some(it.id));
+        match it.kind {
+            // Video.GetUserDataKeys: IMDb, TMDB.
+            Some(ItemKind::Movie | ItemKind::Video) => {
+                for v in ids(it.id, &["Imdb", "Tmdb"]) {
+                    add(v, it.id);
+                }
             }
+            // Series.GetUserDataKeys: custom, TVDB, IMDb.
+            Some(ItemKind::Series) => {
+                for v in ids(it.id, &["Custom", "Tvdb", "Imdb"]) {
+                    add(v, it.id);
+                }
+            }
+            // Episode.GetUserDataKeys: each series key plus season and
+            // episode number as "SSSEEE".
+            Some(ItemKind::Episode) => {
+                let (Some(series), Some(s), Some(e)) = (
+                    it.series_id,
+                    it.update.parent_index_number,
+                    it.update.index_number,
+                ) else {
+                    continue;
+                };
+                for v in ids(series, &["Custom", "Tvdb", "Imdb"]) {
+                    add(format!("{v}{s:03}{e:03}"), it.id);
+                }
+            }
+            _ => {}
         }
     }
     seen.into_iter()
@@ -715,6 +805,7 @@ pub(crate) struct OldItem {
     pub update: MetadataUpdate,
     pub is_locked: bool,
     pub date_created: Option<DateTime<Utc>>,
+    pub series_id: Option<JfId>,
 }
 
 #[cfg(test)]
