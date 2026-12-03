@@ -157,6 +157,7 @@ pub async fn import(
     if let Some(first) = sources.first() {
         adopt_identity(db, &first.config_dir).await?;
     }
+    import_webhooks(db, sources).await?;
     let mut out = Vec::new();
     let mut libs_done = HashSet::new();
     for (src, old) in sources.iter().zip(opened) {
@@ -224,6 +225,42 @@ fn swap_folder_ids(v: &mut Value, keys: &[&str], from: &HashSet<JfId>) {
         let mut seen = HashSet::new();
         list.retain(|e| seen.insert(e.to_string()));
     }
+}
+
+/// The config document the server reads webhook destinations from
+/// (`/System/Configuration/webhook`).
+const WEBHOOK_CONFIG: &str = "webhook";
+
+/// Carry over the Webhook plugin's destinations (Discord and the rest)
+/// from every source, unless webhooks are already set up here.
+async fn import_webhooks(db: &Db, sources: &[Source]) -> Result<(), ImportError> {
+    if db.config_document(WEBHOOK_CONFIG).await?.is_some() {
+        return Ok(());
+    }
+    let mut merged: Option<jf_webhook::WebhookConfig> = None;
+    for src in sources {
+        let file = src
+            .config_dir
+            .join("plugins/configurations/Jellyfin.Plugin.Webhook.xml");
+        let Ok(xml) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        match jf_webhook::WebhookConfig::from_plugin_xml(xml.trim_start_matches('\u{feff}')) {
+            Ok(c) => match &mut merged {
+                Some(m) => m.merge(c),
+                None => merged = Some(c),
+            },
+            Err(e) => {
+                tracing::warn!(source = %src.label, error = %e, "webhook settings unreadable; skipped");
+            }
+        }
+    }
+    if let Some(c) = merged {
+        let value = serde_json::to_value(&c).map_err(|e| ImportError::Other(e.to_string()))?;
+        db.save_config_document(WEBHOOK_CONFIG, &value).await?;
+        tracing::info!(empty = c.is_empty(), "webhook destinations imported");
+    }
+    Ok(())
 }
 
 async fn open_sources(sources: &[Source]) -> Result<Vec<OldServer>, ImportError> {
