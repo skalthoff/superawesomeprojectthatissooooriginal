@@ -38,6 +38,14 @@ pub fn router() -> Router<AppState> {
         .route("/videos/{id}/subtitles", post(upload))
         .route("/videos/{id}/subtitles/{index}", delete(remove))
         .route(
+            "/items/{id}/remotesearch/subtitles/{key}",
+            get(remote_search).post(remote_download),
+        )
+        .route(
+            "/providers/subtitles/subtitles/{subtitle_id}",
+            get(remote_fetch),
+        )
+        .route(
             "/fallbackfont/fonts",
             get(|| async { Json(Vec::<Value>::new()) }),
         )
@@ -439,6 +447,127 @@ fn decode_base64(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+fn provider_id(item: &Item, key: &str) -> Option<String> {
+    item.metadata
+        .get("ProviderIds")?
+        .as_object()?
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .and_then(|(_, v)| v.as_str())
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+fn os_error(e: jf_subtitles::opensubtitles::OsError) -> ApiError {
+    use jf_subtitles::opensubtitles::OsError;
+    match e {
+        OsError::NotConfigured => ApiError::BadRequest(
+            "OpenSubtitles is not set up: add [opensubtitles] api_key to the server config".into(),
+        ),
+        OsError::BadId(id) => ApiError::BadRequest(format!("bad subtitle id {id}")),
+        OsError::Api { status, message } if (400..500).contains(&status) => {
+            ApiError::BadRequest(format!("OpenSubtitles: {message} ({status})"))
+        }
+        other => ApiError::Internal(other.to_string()),
+    }
+}
+
+/// Upstream's `SearchRemoteSubtitles`.
+async fn remote_search(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path((id, language)): Path<(JfId, String)>,
+    q: Q,
+) -> ApiResult<Json<Value>> {
+    if !can_manage(&auth) {
+        return Err(ApiError::Forbidden);
+    }
+    let v = viewer(&auth, None)?;
+    let item = visible_item(&s, &v, id).await?;
+    let is_episode = item.kind == ItemKind::Episode;
+    let series = match item.series_id {
+        Some(sid) if is_episode => s.db.item(sid).await?,
+        _ => None,
+    };
+    let moviehash = match &item.path {
+        Some(p) => jf_subtitles::opensubtitles::moviehash(FsPath::new(p))
+            .await
+            .ok(),
+        None => None,
+    };
+    let query = jf_subtitles::opensubtitles::Query {
+        language,
+        is_episode,
+        name: item.name.clone(),
+        year: item.production_year,
+        imdb_id: provider_id(&item, "Imdb"),
+        tmdb_id: provider_id(&item, "Tmdb"),
+        series_imdb_id: series.as_ref().and_then(|s| provider_id(s, "Imdb")),
+        series_tmdb_id: series.as_ref().and_then(|s| provider_id(s, "Tmdb")),
+        series_name: series.as_ref().map(|s| s.name.clone()),
+        season: item.parent_index_number,
+        episode: item.index_number,
+        moviehash,
+        perfect_match: q.bool("IsPerfectMatch").unwrap_or(false),
+    };
+    let found = s.opensubtitles.search(&query).await.map_err(os_error)?;
+    Ok(Json(serde_json::to_value(found).unwrap_or_default()))
+}
+
+/// Upstream's `DownloadRemoteSubtitles`: fetch and save beside the video.
+async fn remote_download(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path((id, subtitle_id)): Path<(JfId, String)>,
+) -> ApiResult<StatusCode> {
+    if !can_manage(&auth) {
+        return Err(ApiError::Forbidden);
+    }
+    let v = viewer(&auth, None)?;
+    let item = visible_item(&s, &v, id).await?;
+    let video = item.path.clone().ok_or(ApiError::NotFound)?;
+    let d = s
+        .opensubtitles
+        .download(&subtitle_id)
+        .await
+        .map_err(os_error)?;
+    let target = subtitle_file_name(
+        FsPath::new(&video),
+        &d.three_letter_language,
+        d.forced,
+        d.hearing_impaired,
+        &jf_subtitles::canonical_format(&d.format),
+    )
+    .ok_or_else(|| ApiError::BadRequest("bad file name".into()))?;
+    let saved = save_beside(target, &d.bytes)
+        .await
+        .map_err(|e| ApiError::Internal(format!("saving subtitle: {e}")))?;
+    tracing::info!(item = %id, path = %saved.display(), "subtitle downloaded from OpenSubtitles");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Upstream's `GetRemoteSubtitles`: the file itself, for a preview.
+async fn remote_fetch(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path(subtitle_id): Path<String>,
+) -> ApiResult<Response> {
+    if !can_manage(&auth) {
+        return Err(ApiError::Forbidden);
+    }
+    let d = s
+        .opensubtitles
+        .download(&subtitle_id)
+        .await
+        .map_err(os_error)?;
+    let mut resp = Body::from(d.bytes).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(jf_subtitles::mime_type(&d.format)),
+    );
+    Ok(resp)
 }
 
 #[cfg(test)]
