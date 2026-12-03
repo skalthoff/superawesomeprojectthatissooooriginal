@@ -1,0 +1,77 @@
+# Jellyfin for Android TV (native app on the official Kotlin SDK). Every
+# response is decoded strictly: a missing non-null field crashes the screen.
+# The SDK URL-encodes the values in its authorization header.
+client = "android-tv"
+title = "Sign in and load the home rows"
+source = "jellyfin-androidtv 0.19: SessionRepository, StartupActivity, HomeFragment rows (resume, next up, latest per library); jellyfin-sdk-kotlin 1.9 for API 12.4"
+identity = 'MediaBrowser Client="Android%20TV", Version="0.19.4", DeviceId="YW5kcm9pZHR2LWNvbXBhdA", Device="SHIELD%20Android%20TV"'
+
+[[step]]
+req = "GET /System/Info/Public"
+why = "add-server screen; the app refuses servers older than it supports"
+expect = { present = ["Version", "Id"] }
+
+[[step]]
+req = "GET /Users/Public"
+
+[[step]]
+req = "GET /QuickConnect/Enabled"
+
+[[step]]
+req = "GET /Branding/Configuration"
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+
+[[step]]
+req = "GET /Users/Me"
+
+[[step]]
+req = "GET /System/Info"
+
+[[step]]
+req = "POST /Sessions/Capabilities/Full"
+json = { PlayableMediaTypes = ["Video", "Audio"], SupportedCommands = ["DisplayContent", "SetSubtitleStreamIndex", "SetAudioStreamIndex", "DisplayMessage", "SendString", "VolumeUp", "VolumeDown", "SetVolume", "Mute", "Unmute", "ToggleMute", "PlayMediaSource", "PlayState", "PlayNext", "Play"], SupportsMediaControl = true }
+
+[[step]]
+req = "GET /DisplayPreferences/usersettings?userId=${user_id}&client=emby"
+why = "home section configuration shared with the web client"
+
+[[step]]
+req = "GET /UserViews?userId=${user_id}&includeHidden=false"
+expect = { min_items = { Items = 3 } }
+
+[[step]]
+name = "resume row"
+req = "GET /UserItems/Resume?userId=${user_id}&limit=50&fields=PrimaryImageAspectRatio,Overview,ChildCount,MediaSourceCount&imageTypeLimit=1&enableImageTypes=Primary,Backdrop,Thumb&enableTotalRecordCount=false&mediaTypes=Video&excludeItemTypes=AudioBook"
+
+[[step]]
+name = "next up row"
+req = "GET /Shows/NextUp?userId=${user_id}&limit=50&fields=PrimaryImageAspectRatio,Overview,ChildCount,MediaSourceCount&imageTypeLimit=1&enableImageTypes=Primary,Backdrop,Thumb&enableResumable=false&enableRewatching=false&disableFirstEpisode=false"
+
+[[step]]
+name = "latest movies row"
+req = "GET /Items/Latest?userId=${user_id}&parentId=${movies_view}&limit=50&fields=PrimaryImageAspectRatio,Overview,ChildCount,MediaSourceCount&imageTypeLimit=1&enableImageTypes=Primary,Backdrop,Thumb&groupItems=true"
+expect = { min_items = { "" = 2 } }
+
+[[step]]
+name = "latest shows row"
+req = "GET /Items/Latest?userId=${user_id}&parentId=${tv_view}&limit=50&fields=PrimaryImageAspectRatio,Overview,ChildCount,MediaSourceCount&imageTypeLimit=1&enableImageTypes=Primary,Backdrop,Thumb&groupItems=true"
+
+[[step]]
+name = "card image"
+req = "GET /Items/${movie_id}/Images/Primary?maxHeight=405&quality=96"
+expect = { content_type = "image/" }
+
+[[step]]
+name = "browse movies"
+req = "GET /Items?parentId=${movies_view}&includeItemTypes=Movie&recursive=true&sortBy=SortName&sortOrder=Ascending&fields=PrimaryImageAspectRatio,ChildCount,MediaSourceCount&imageTypeLimit=1&startIndex=0&limit=100&enableTotalRecordCount=true&userId=${user_id}"
+expect = { min_items = { Items = 2 } }
+
+[[step]]
+name = "letter jump index"
+req = "GET /Items?parentId=${movies_view}&includeItemTypes=Movie&recursive=true&nameLessThan=S&enableTotalRecordCount=true&limit=0&userId=${user_id}"
+why = "the alphabet picker counts items before a letter"
+expect = { equals = { TotalRecordCount = 1 } }

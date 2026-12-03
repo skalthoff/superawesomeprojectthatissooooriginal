@@ -1,0 +1,63 @@
+name: Client compatibility
+
+# The client scenarios in crates/jf-compat replay how Jellyfin Web, Android
+# TV, the Android and iOS apps, webOS, Jellify and Seerr talk to the server.
+#
+# - reference: runs them against real Jellyfin, which must pass every step.
+#   This keeps the scenarios honest: a failure here means a scenario is
+#   wrong, not jellyfin-rs.
+# - jellyfin-rs: posts the gap report for this commit to the job summary.
+#   (The pass/fail ratchet runs in the main CI's `cargo test`.)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in step with crates/jf-compat/spec/jellyfin-openapi-*.json.
+  JELLYFIN_IMAGE: jellyfin/jellyfin:12.4
+
+jobs:
+  reference:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: cargo build --locked -p jf-compat --bin jf-compat
+      - name: Start Jellyfin
+        run: |
+          mkdir -p /tmp/jf-media
+          docker run -d --name jellyfin -p 8096:8096 -v /tmp/jf-media:/media:ro "$JELLYFIN_IMAGE"
+          for i in $(seq 1 120); do
+            curl -sf http://localhost:8096/System/Info/Public | grep -q StartupWizardCompleted && exit 0
+            sleep 1
+          done
+          docker logs jellyfin | tail -50
+          exit 1
+      - name: Replay client scenarios
+        run: |
+          ./target/debug/jf-compat --url http://localhost:8096 \
+            --media /tmp/jf-media --server-media /media \
+            --report reference-report.md --strict
+      - if: always()
+        run: cat reference-report.md >> "$GITHUB_STEP_SUMMARY" || true
+      - if: failure()
+        run: docker logs jellyfin | tail -200
+
+  jellyfin-rs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: cargo test --locked -p jf-compat --test clients
+        env:
+          JF_COMPAT_REPORT: ${{ github.workspace }}/compat-report.md
+      - if: always()
+        run: cat compat-report.md >> "$GITHUB_STEP_SUMMARY" || true
