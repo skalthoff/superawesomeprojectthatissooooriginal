@@ -483,6 +483,7 @@ async fn log_event(
             .await
             .unwrap_or_default();
         d["PlayDuration"] = so_far.seconds.into();
+        d["PlayStarted"] = so_far.started.map(|t| t.to_rfc3339()).into();
         // Stop reports don't say how it played; the start and progress
         // reports did.
         d["PlaybackMethod"] = r
@@ -521,18 +522,29 @@ pub(crate) async fn close_stale_playbacks(state: &AppState, quiet: chrono::Durat
             .ok()
             .flatten()
             .and_then(|i| i.run_time_ticks);
-        let played = match state
-            .db
-            .playback_stopped(
-                user,
-                np.item_id,
-                PlaybackStop {
-                    position_ticks: Some(np.position_ticks),
-                    run_time_ticks: run_time,
-                },
-            )
-            .await
-        {
+        // Without a runtime there's no telling it was finished: keep the
+        // position only.
+        let stopped = match run_time {
+            Some(_) => {
+                state
+                    .db
+                    .playback_stopped(
+                        user,
+                        np.item_id,
+                        PlaybackStop {
+                            position_ticks: Some(np.position_ticks),
+                            run_time_ticks: run_time,
+                        },
+                    )
+                    .await
+            }
+            None => state
+                .db
+                .set_progress(user, np.item_id, np.position_ticks)
+                .await
+                .map(|()| false),
+        };
+        let played = match stopped {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(error = %e, "closing a playback nobody stopped");
@@ -567,6 +579,7 @@ pub(crate) async fn close_stale_playbacks(state: &AppState, quiet: chrono::Durat
             detail: Some(json!({
                 "MediaSourceId": np.media_source_id,
                 "PlayDuration": so_far.seconds,
+                "PlayStarted": so_far.started.map(|t| t.to_rfc3339()),
                 "PlaybackMethod": so_far.play_method.unwrap_or_else(|| "DirectPlay".into()),
                 "DeviceName": session.as_ref().map(|s| s.device_name.clone()),
                 "StopReason": "NoReports",

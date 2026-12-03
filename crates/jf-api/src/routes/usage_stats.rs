@@ -152,7 +152,9 @@ async fn user_list(State(s): State<AppState>, _: Admin) -> ApiResult<Json<Value>
 
 async fn user_activity(State(s): State<AppState>, _: Admin, q: Q) -> ApiResult<Json<Value>> {
     let w = Window::from_query(&q)?;
-    let plays = w.plays(&s).await?;
+    let filter = type_filter(&q);
+    let mut plays = w.plays(&s).await?;
+    plays.retain(|p| passes(&filter, p));
     let names = user_names(&s).await?;
     // Per user: count, seconds, latest play.
     let mut per: HashMap<JfId, (i64, i64, &Play)> = HashMap::new();
@@ -243,8 +245,8 @@ async fn hourly(State(s): State<AppState>, _: Admin, q: Q) -> ApiResult<Json<Val
         .flat_map(|d| (0..24).map(move |h| (format!("{d}-{h:02}"), 0)))
         .collect();
     for p in w.plays(&s).await?.iter().filter(|p| passes(&filter, p)) {
-        // The log is written when playback stops; it ran before that.
-        let mut at = w.local(p.at) - Duration::seconds(p.seconds);
+        // From when it began, as the plugin counts it.
+        let mut at = w.local(p.started);
         let mut left = p.seconds;
         while left > 0 {
             let in_hour = i64::from(3600 - (at.minute() * 60 + at.second()));
@@ -285,8 +287,9 @@ async fn breakdown(
     ) {
         return Err(ApiError::BadRequest("breakdownType".into()));
     }
+    let filter = type_filter(&q);
     let mut groups: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-    for p in &w.plays(&s).await? {
+    for p in w.plays(&s).await?.iter().filter(|p| passes(&filter, p)) {
         let e = groups.entry(label(p)).or_default();
         e.0 += 1;
         e.1 += p.seconds;
@@ -323,8 +326,9 @@ async fn duration_histogram(State(s): State<AppState>, _: Admin, q: Q) -> ApiRes
 
 async fn tv_shows(State(s): State<AppState>, _: Admin, q: Q) -> ApiResult<Json<Value>> {
     let w = Window::from_query(&q)?;
+    let filter = type_filter(&q);
     let mut groups: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-    for p in &w.plays(&s).await? {
+    for p in w.plays(&s).await?.iter().filter(|p| passes(&filter, p)) {
         if p.item_type == "Episode" {
             let e = groups
                 .entry(p.series.clone().unwrap_or_default())
@@ -338,8 +342,9 @@ async fn tv_shows(State(s): State<AppState>, _: Admin, q: Q) -> ApiResult<Json<V
 
 async fn movies(State(s): State<AppState>, _: Admin, q: Q) -> ApiResult<Json<Value>> {
     let w = Window::from_query(&q)?;
+    let filter = type_filter(&q);
     let mut groups: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-    for p in &w.plays(&s).await? {
+    for p in w.plays(&s).await?.iter().filter(|p| passes(&filter, p)) {
         if p.item_type == "Movie" {
             let e = groups.entry(p.name.clone()).or_default();
             e.0 += 1;

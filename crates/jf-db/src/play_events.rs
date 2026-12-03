@@ -97,6 +97,8 @@ pub struct Play {
     /// "Series - s01e02 - Episode" for episodes, as the plugin writes it.
     pub name: String,
     pub item_type: String,
+    /// When playback began.
+    pub started: DateTime<Utc>,
     /// The show, for episodes.
     pub series: Option<String>,
     pub client: String,
@@ -161,9 +163,23 @@ impl PlayRow {
                 _ => (own, None),
             }
         };
+        let at = parse_time(&self.occurred_at);
+        // The plugin logged plays when they began; this server logs them
+        // when they stop, with the start in the detail.
+        let started = if imported {
+            at
+        } else {
+            text("PlayStarted")
+                .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
+                .map_or_else(
+                    || at - chrono::Duration::seconds(seconds.max(0)),
+                    |t| t.with_timezone(&Utc),
+                )
+        };
         Some(Play {
             row_id: self.id,
-            at: parse_time(&self.occurred_at),
+            at,
+            started,
             user_id: self.user_id.parse().ok()?,
             item_id: self.item_id.parse().ok()?,
             name,
@@ -233,8 +249,10 @@ impl Db {
         let mut total = chrono::TimeDelta::zero();
         let mut running_since: Option<DateTime<Utc>> = None;
         let mut play_method = None;
+        let mut started = None;
         for (event, at, detail) in events {
             let at = parse_time(&at);
+            started.get_or_insert(at);
             if let Some(m) = detail
                 .as_deref()
                 .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
@@ -259,6 +277,7 @@ impl Db {
         Ok(PlaybackSoFar {
             seconds: total.num_seconds().max(0),
             play_method,
+            started,
         })
     }
 }
@@ -269,6 +288,8 @@ pub struct PlaybackSoFar {
     pub seconds: i64,
     /// The last `PlayMethod` a report gave.
     pub play_method: Option<String>,
+    /// When the start was reported.
+    pub started: Option<DateTime<Utc>>,
 }
 
 fn stamp(t: DateTime<Utc>) -> String {
@@ -365,6 +386,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(so_far.seconds, 25 * 60);
+        assert_eq!(so_far.started, Some(t(0)));
 
         // A stop recorded here, and one imported from the plugin for an
         // item that is gone.

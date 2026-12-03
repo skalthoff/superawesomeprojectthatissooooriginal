@@ -256,12 +256,20 @@ async fn reports_cover_imported_and_new_plays() {
         daily.as_array().unwrap().last().unwrap()["user_id"],
         "labels_user"
     );
-    // Episode 1 ran 20:30 to 21:30 UTC, 21:30 to 22:30 local: half an hour
-    // in each. Episode 2 ran 21:40 to 22:00 UTC.
+    // The plugin logged when plays began: episode 1 ran 21:30 to 22:30
+    // UTC (22:30 to 23:30 local), episode 2 from 22:00 UTC (23:00 local).
     let hourly = get(&svc, &format!("/user_usage_stats/HourlyReport?{dec}")).await;
     assert_eq!(hourly.as_object().unwrap().len(), 7 * 24);
-    assert_eq!(hourly["2-21"], 1800);
-    assert_eq!(hourly["2-22"], 1800 + 1200);
+    assert_eq!(hourly["2-22"], 1800);
+    assert_eq!(hourly["2-23"], 1800 + 1200);
+    // Filtered to movies, bo's episodes don't count anywhere.
+    let movies_only = get(
+        &svc,
+        &format!("/user_usage_stats/user_activity?{window}&filter=Movie"),
+    )
+    .await;
+    assert_eq!(movies_only.as_array().unwrap().len(), 1);
+    assert_eq!(movies_only[0]["user_name"], "anna");
     let hist = get(
         &svc,
         &format!("/user_usage_stats/DurationHistogramReport?{dec}"),
