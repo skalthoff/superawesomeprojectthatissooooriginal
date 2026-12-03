@@ -37,6 +37,12 @@ COPY . .
 RUN cargo build --release --locked --bin jellyfin-rs \
  && cp target/release/jellyfin-rs /jellyfin-rs
 
+# The binary the image ships. CI replaces this stage with a binary it built
+# on the runner with cached dependencies (`--build-context binary=dist`), so
+# the cargo stages above are skipped there; a plain `docker build` uses them.
+FROM scratch AS binary
+COPY --from=build /jellyfin-rs /jellyfin-rs
+
 # ---- runtime ---------------------------------------------------------------
 FROM debian:trixie-slim
 
@@ -78,7 +84,7 @@ RUN groupadd --system --gid 1000 jellyfin \
  && chown jellyfin:jellyfin /data /cache
 
 COPY --from=web /jellyfin/jellyfin-web /usr/share/jellyfin/web
-COPY --from=build /jellyfin-rs /usr/local/bin/jellyfin-rs
+COPY --from=binary /jellyfin-rs /usr/local/bin/jellyfin-rs
 COPY deploy/config.toml /etc/jellyfin-rs/config.toml
 
 ENV JELLYFIN_RS_CONFIG=/etc/jellyfin-rs/config.toml \

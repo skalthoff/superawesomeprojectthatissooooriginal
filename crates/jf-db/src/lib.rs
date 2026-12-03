@@ -13,6 +13,7 @@ mod music;
 mod names;
 mod play_events;
 mod playlists;
+mod recommend;
 mod refresh;
 mod remote;
 mod segments;
@@ -41,6 +42,7 @@ pub use music::{
 pub use names::{NameQuery, name_id};
 pub use play_events::{PlayEvent, PlayEventKind};
 pub use playlists::{NewPlaylist, NewPlaylistEntry, PlaylistInfo, playlists_folder_id};
+pub use recommend::{RecEvent, RecItem, RecUserData};
 pub use refresh::{ImageRecord, MetadataUpdate, ProbeTarget, RefreshTarget, StoredImage};
 pub use remote::{RemoteMode, RemoteStatus, RemoteTarget};
 pub use segments::SegmentCandidate;

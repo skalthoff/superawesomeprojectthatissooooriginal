@@ -196,16 +196,22 @@ fn print_report(label: &str, r: &Report) {
     );
     println!("libraries: {}", r.libraries);
     println!(
-        "collections: {} with {} entries; playlists: {} with {} entries",
-        r.collections, r.collection_items, r.playlists, r.playlist_items
+        "collections: {} with {} entries; playlists: {} new, {} merged by name, {} entries",
+        r.collections, r.collection_items, r.playlists, r.playlists_merged, r.playlist_items
     );
     println!(
         "items: {} matched, {} not found on disk; images: {}",
         r.items_matched, r.items_unmatched, r.images
     );
     println!(
-        "watch state: {} rows ({} for items not found yet, kept), {} recovered, {} unmatched and dropped",
-        r.user_data, r.user_data_unattached, r.user_data_recovered, r.user_data_dropped
+        "watch state: {} rows read, merged into {} ({} played, {} favourites); {} for items not found yet (kept); {} detached rows recovered, {} unmatched and dropped",
+        r.user_data_rows,
+        r.user_data,
+        r.user_data_played,
+        r.user_data_favorites,
+        r.user_data_unattached,
+        r.user_data_recovered,
+        r.user_data_dropped
     );
     println!(
         "display preferences: {}, media segments: {}, Playback Reporting events: {}",

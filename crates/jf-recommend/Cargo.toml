@@ -1,0 +1,14 @@
+[package]
+name = "jf-recommend"
+description = "Recommendations for jellyfin-rs: similar items, suggestions and instant mixes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jf-core.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

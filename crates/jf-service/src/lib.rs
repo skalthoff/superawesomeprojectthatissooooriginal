@@ -15,6 +15,9 @@
 //!    the earlier passes and the Jellyfin import left empty.
 
 mod local;
+mod recommend;
+
+pub use recommend::{RecommendError, Recommender};
 pub mod music;
 mod remote;
 

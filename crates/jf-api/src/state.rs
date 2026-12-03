@@ -4,7 +4,7 @@ use std::time::Instant;
 use jf_core::config::Config;
 use jf_db::{Db, ServerSettings};
 use jf_media::Prober;
-use jf_service::{MusicOptions, Refresher};
+use jf_service::{MusicOptions, Recommender, Refresher};
 use tokio::sync::RwLock;
 
 /// Shared state for request handlers. Cheap to clone.
@@ -21,6 +21,8 @@ pub struct AppState {
     pub subtitles: jf_subtitles::extract::Extractor,
     /// What each device is playing now.
     pub sessions: crate::live::LiveSessions,
+    /// The recommendation model, rebuilt as plays come in.
+    pub recommender: Recommender,
     /// Open `/socket` connections.
     pub hub: crate::hub::Hub,
     /// When people/genre/studio names were last re-read (epoch seconds).
@@ -94,6 +96,7 @@ impl AppState {
             lrclib,
             transcoder,
             refresher,
+            recommender: Recommender::new(db.clone()),
             hub,
             names_synced: Arc::default(),
             sessions: crate::live::LiveSessions::default(),
