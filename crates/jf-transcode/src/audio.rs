@@ -11,8 +11,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use jf_core::media::MediaInfo;
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::cache;
 use crate::profile::{container_allows, list_allows, normalize_codec};
@@ -125,11 +127,18 @@ impl UniversalAsk {
             (_, None) => Some(cap.min(48_000)),
             _ => None,
         };
+        // Lossless output keeps the source's depth unless the client
+        // can't take it. (WAV is always 16-bit; lossy has no depth.)
+        let src_depth = a.and_then(|a| a.bit_depth).unwrap_or(16);
+        let sixteen_bit = format == Format::Flac
+            && src_depth > 16
+            && self.max_bit_depth.is_some_and(|m| m > 0 && m < src_depth);
         AudioOut {
             format,
             bitrate,
             channels,
             sample_rate,
+            sixteen_bit,
         }
     }
 }
@@ -269,6 +278,8 @@ pub struct AudioOut {
     pub bitrate: Option<i64>,
     pub channels: i32,
     pub sample_rate: Option<i32>,
+    /// Lossless output reduced to 16 bits.
+    pub sixteen_bit: bool,
 }
 
 /// ffmpeg arguments: `input` from `start` seconds, to stdout.
@@ -303,6 +314,9 @@ pub fn args(input: &Path, out: &AudioOut, start: f64) -> Vec<OsString> {
     }
     if let Some(r) = out.sample_rate {
         push(&["-ar", &r.to_string()]);
+    }
+    if out.sixteen_bit {
+        push(&["-sample_fmt", "s16"]);
     }
     if out.format == Format::M4a {
         push(&["-movflags", "frag_keyframe+empty_moov+default_base_moof"]);
@@ -356,12 +370,20 @@ pub async fn stream(
     input: &Path,
     out: &AudioOut,
     start: f64,
+    slots: &Arc<Semaphore>,
 ) -> std::io::Result<AudioStream> {
     let cached = cache_path(root, input, out);
     if start <= 0.0 && cached.exists() {
         cache::touch(&cached);
         return Ok(AudioStream::Cached(cached));
     }
+    // Held until ffmpeg exits, including a transcode finishing for the
+    // cache after its listener left.
+    let permit = slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| std::io::Error::other("transcoder shutting down"))?;
     let keep = start <= 0.0;
     let tmp = if keep {
         let dir = cached.parent().unwrap_or(root);
@@ -386,6 +408,7 @@ pub async fn stream(
     let mut stderr = child.stderr.take().expect("piped stderr");
     let (tx, rx) = mpsc::channel(16);
     let input = input.to_owned();
+    let slots = slots.clone();
     tokio::spawn(async move {
         let err_task = tokio::spawn(async move {
             let mut buf = Vec::new();
@@ -412,8 +435,11 @@ pub async fn stream(
                     if client && tx.send(Ok(buf[..n].to_vec())).await.is_err() {
                         client = false;
                     }
-                    if !client && file.is_none() {
-                        // Nobody listening and nothing to keep.
+                    // Nobody listening, and nothing to keep or someone
+                    // else waiting for a slot.
+                    if !client && (file.is_none() || slots.available_permits() == 0) {
+                        file = None;
+                        write_failed = true;
                         let _ = child.start_kill();
                         break;
                     }
@@ -428,6 +454,7 @@ pub async fn stream(
             }
         }
         let status = child.wait().await.ok();
+        drop(permit);
         let errors = err_task.await.unwrap_or_default();
         let ok = status.is_some_and(|s| s.success()) && !write_failed;
         if !ok {
@@ -561,6 +588,23 @@ mod tests {
         assert_eq!(out.sample_rate, Some(48_000));
         assert_eq!(out.channels, 2);
 
+        let mut hires = track("flac", "flac", 96_000, 3_000_000);
+        hires.streams[0].bit_depth = Some(24);
+        let mut ask = jellify();
+        ask.max_bit_depth = Some(16);
+        ask.transcoding_container = Some("flac".into());
+        assert_eq!(ask.direct_play_blocker(&hires), Some("bit depth too high"));
+        let out = ask.output(&hires);
+        assert_eq!(out.format, Format::Flac);
+        assert!(out.sixteen_bit);
+        assert!(
+            args(Path::new("a.flac"), &out, 0.0)
+                .iter()
+                .any(|a| a == "s16")
+        );
+        ask.max_bit_depth = None;
+        assert!(!ask.output(&hires).sixteen_bit);
+
         let mut ask = jellify();
         ask.max_sample_rate = Some(48_000);
         assert_eq!(
@@ -581,6 +625,7 @@ mod tests {
             bitrate: Some(192_000),
             channels: 2,
             sample_rate: Some(48_000),
+            sixteen_bit: false,
         };
         let a: Vec<String> = args(Path::new("/m/a.flac"), &out, 12.5)
             .into_iter()
