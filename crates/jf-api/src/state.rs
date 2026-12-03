@@ -4,7 +4,7 @@ use std::time::Instant;
 use jf_core::config::Config;
 use jf_db::{Db, ServerSettings};
 use jf_media::Prober;
-use jf_service::Refresher;
+use jf_service::{MusicOptions, Refresher};
 use tokio::sync::RwLock;
 
 /// Shared state for request handlers. Cheap to clone.
@@ -33,7 +33,10 @@ impl AppState {
         let default_name = hostname();
         let settings = db.server_settings(&default_name).await?;
         let prober = Prober::new(&config.ffprobe, config.probe_concurrency);
-        let refresher = Refresher::new(db.clone(), prober);
+        let refresher = Refresher::new(db.clone(), prober).with_music(MusicOptions {
+            art_dir: config.data_dir.join("metadata").join("music-art"),
+            concurrency: config.music_scan_concurrency,
+        });
         let hub = crate::hub::Hub::default();
         hub.follow_refreshes(&refresher);
         // Keep the name table current so new people resolve at once.
