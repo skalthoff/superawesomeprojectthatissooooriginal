@@ -697,6 +697,104 @@ async fn playback_info_ranges_and_subtitles() {
 }
 
 #[tokio::test]
+async fn intros_and_credits_are_detected_and_served() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("ffmpeg not installed; skipping");
+        return;
+    }
+    let media = tempfile::tempdir().unwrap();
+    let season = media.path().join("tv/Show/Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    let make = |n: u64, pre: u32| {
+        let wav = jf_segments::test_audio::episode(media.path(), &format!("{n}.wav"), n, pre, 600);
+        let ok = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=16x16:r=1",
+            ])
+            .arg("-i")
+            .arg(&wav)
+            .args(["-shortest", "-c:v", "mpeg4", "-c:a", "flac"])
+            .arg(season.join(format!("Show - S01E0{n}.mkv")))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    };
+    // One episode first: nothing to compare it with yet.
+    make(1, 0);
+
+    let h = Harness::new().await;
+    let lib = h
+        .state
+        .db
+        .create_library(
+            "Shows",
+            Some("tvshows"),
+            &[media.path().join("tv").to_string_lossy().into_owned()],
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    h.state.refresher.refresh_library(lib.id).await.unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let detector = jf_segments::detector::Detector::new(
+        h.state.db.clone(),
+        std::path::Path::new("ffmpeg"),
+        cache.path(),
+    );
+    assert_eq!(detector.run_pass().await.unwrap(), 1);
+    let eps = h
+        .get("/Items?Recursive=true&IncludeItemTypes=Episode")
+        .await;
+    let e1 = eps["Items"][0]["Id"].as_str().unwrap().to_owned();
+    let segs = h.get(&format!("/MediaSegments/{e1}")).await;
+    assert_eq!(segs["TotalRecordCount"], 0);
+
+    // Two more arrive; the first episode gets its intro from them.
+    make(2, 40);
+    make(3, 60);
+    h.state.refresher.refresh_library(lib.id).await.unwrap();
+    assert_eq!(detector.run_pass().await.unwrap(), 1);
+    // Nothing left to do the second time.
+    assert_eq!(detector.run_pass().await.unwrap(), 0);
+    let segs = h.get(&format!("/MediaSegments/{e1}")).await;
+    assert_eq!(segs["Items"][0]["Type"], "Intro", "{segs}");
+
+    let eps = h
+        .get("/Items?Recursive=true&IncludeItemTypes=Episode&SortBy=IndexNumber")
+        .await;
+    let e2 = eps["Items"][1]["Id"].as_str().unwrap().to_owned();
+    let segs = h.get(&format!("/MediaSegments/{e2}")).await;
+    let items = segs["Items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{segs}");
+    let intro = &items[0];
+    assert_eq!(intro["Type"], "Intro");
+    assert_eq!(intro["ItemId"], e2.as_str());
+    let secs = |v: &Value| v.as_i64().unwrap() as f64 / 1e7;
+    assert!((secs(&intro["StartTicks"]) - 40.0).abs() < 2.0, "{intro}");
+    assert!((secs(&intro["EndTicks"]) - 70.0).abs() < 2.0, "{intro}");
+    assert_eq!(items[1]["Type"], "Outro");
+    let only = h
+        .get(&format!("/MediaSegments/{e2}?includeSegmentTypes=Outro"))
+        .await;
+    assert_eq!(only["TotalRecordCount"], 1);
+
+    let (_, info) = h
+        .call(
+            "POST",
+            &format!("/Items/{e2}/PlaybackInfo?UserId={}", h.user),
+            None,
+        )
+        .await;
+    assert_eq!(info["MediaSources"][0]["HasSegments"], true);
+}
+
+#[tokio::test]
 async fn collections_group_movies_and_show_as_a_view() {
     let media = tempfile::tempdir().unwrap();
     let m = media.path();
