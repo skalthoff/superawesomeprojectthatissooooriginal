@@ -22,6 +22,10 @@ pub struct OldServer {
     schema: HashMap<String, HashSet<String>>,
     /// The copies of the databases being read; removed on drop.
     snapshot: tempfile::TempDir,
+    /// Jellyfin stores paths under its data and metadata folders with
+    /// `%AppDataPath%` / `%MetadataPath%` in place of the folder; these are
+    /// what they stand for, as the old server saw them.
+    virtual_paths: Vec<(&'static str, String)>,
 }
 
 /// A library found in the old server's config.
@@ -103,6 +107,20 @@ fn xml_paths(xml: &str) -> Vec<String> {
         rest = &rest[j..];
     }
     out
+}
+
+/// The unescaped text of the first `<tag>` element.
+pub(crate) fn xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let start = xml.find(&format!("<{tag}>"))? + tag.len() + 2;
+    let end = start + xml[start..].find(&format!("</{tag}>"))?;
+    let v = xml[start..end]
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    let v = v.trim().to_owned();
+    (!v.is_empty()).then_some(v)
 }
 
 /// Read a playlist's `Data` JSON.
@@ -479,7 +497,37 @@ impl OldServer {
             pool,
             schema,
             snapshot,
+            virtual_paths: Vec::new(),
         })
+    }
+
+    /// Tell the reader where the old server kept its data and metadata
+    /// folders (`<prefix>/data`, and `<prefix>/metadata` unless
+    /// `system.xml` moved it), so stored `%AppDataPath%` and
+    /// `%MetadataPath%` paths can be expanded.
+    pub fn set_config_prefix(&mut self, prefix: &str, metadata_path: Option<String>) {
+        let prefix = prefix.trim_end_matches('/');
+        self.virtual_paths = vec![
+            ("%AppDataPath%", format!("{prefix}/data")),
+            (
+                "%MetadataPath%",
+                metadata_path.filter(|m| !m.trim().is_empty()).map_or_else(
+                    || format!("{prefix}/metadata"),
+                    |m| m.trim_end_matches('/').to_owned(),
+                ),
+            ),
+        ];
+    }
+
+    /// A stored path with Jellyfin's virtual folder names expanded, as
+    /// upstream's `ExpandVirtualPath` does.
+    pub(crate) fn expand(&self, path: String) -> String {
+        for (token, real) in &self.virtual_paths {
+            if path.len() >= token.len() && path[..token.len()].eq_ignore_ascii_case(token) {
+                return format!("{real}{}", &path[token.len()..]);
+            }
+        }
+        path
     }
 
     /// `SELECT cols FROM table tail`, tolerating a missing table (no rows)
@@ -740,7 +788,8 @@ impl OldServer {
         for row in rows {
             let (Some(lid), Some(path)) = (
                 id(row.try_get("Id")?),
-                row.try_get::<Option<String>, _>("Path")?,
+                row.try_get::<Option<String>, _>("Path")?
+                    .map(|p| self.expand(p)),
             ) else {
                 continue;
             };
@@ -759,7 +808,7 @@ impl OldServer {
                 let name = e.file_name().to_string_lossy().into_owned();
                 if let Some(t) = name.strip_suffix(".collection") {
                     collection_type = Some(t.to_ascii_lowercase());
-                } else if name.ends_with(".mln")
+                } else if (name.ends_with(".mblink") || name.ends_with(".mln"))
                     && let Ok(p) = std::fs::read_to_string(e.path())
                 {
                     let p = p.trim().trim_end_matches('/').to_owned();
@@ -768,7 +817,27 @@ impl OldServer {
                     }
                 }
             }
+            // Newer releases keep the folders in options.xml (PathInfos)
+            // rather than, or as well as, .mblink shortcut files.
+            if let Ok(x) = std::fs::read_to_string(dir.join("options.xml"))
+                && let Some(infos) = x
+                    .find("<PathInfos>")
+                    .and_then(|a| Some(&x[a..a + x[a..].find("</PathInfos>")?]))
+            {
+                for p in xml_paths(infos) {
+                    let p = p.trim_end_matches('/').to_owned();
+                    if !p.is_empty() && !paths.contains(&p) {
+                        paths.push(p);
+                    }
+                }
+            }
+            let paths: Vec<String> = paths
+                .into_iter()
+                .map(|p| self.expand(p.trim_start_matches('\u{feff}').to_owned()))
+                .collect();
+            let mut paths = paths;
             paths.sort();
+            paths.dedup();
             let name = row
                 .try_get::<Option<String>, _>("Name")?
                 .unwrap_or_else(|| {
@@ -814,6 +883,7 @@ impl OldServer {
                     "ProductionLocations",
                     "IsLocked",
                     "DateCreated",
+                    "SeriesId",
                 ],
                 "WHERE Type NOT IN ('MediaBrowser.Controller.Entities.CollectionFolder',
                                     'MediaBrowser.Controller.Entities.UserRootFolder',
@@ -851,7 +921,7 @@ impl OldServer {
             out.push(OldItem {
                 id: iid,
                 kind,
-                path: s("Path"),
+                path: s("Path").map(|p| self.expand(p)),
                 update: MetadataUpdate {
                     name: s("Name").filter(|n| !n.trim().is_empty()),
                     original_title: s("OriginalTitle"),
@@ -874,6 +944,7 @@ impl OldServer {
                 },
                 is_locked: row.try_get::<Option<bool>, _>("IsLocked")?.unwrap_or(false),
                 date_created: date(s("DateCreated")),
+                series_id: id(s("SeriesId")),
             });
         }
         Ok(out)
@@ -913,7 +984,9 @@ impl OldServer {
             match parse_playlist(pid, name, created, &data) {
                 Some(mut p) => {
                     if p.entries.is_empty()
-                        && let Some(dir) = row.try_get::<Option<String>, _>("Path")?
+                        && let Some(dir) = row
+                            .try_get::<Option<String>, _>("Path")?
+                            .map(|p| self.expand(p))
                     {
                         let rel = dir
                             .strip_prefix(prefix.trim_end_matches('/'))
@@ -921,8 +994,15 @@ impl OldServer {
                             .trim_start_matches('/');
                         for f in ["playlist.xml", "collection.xml"] {
                             if let Ok(x) = std::fs::read_to_string(config_dir.join(rel).join(f)) {
-                                p.entries =
-                                    xml_paths(&x).into_iter().map(|p| (None, Some(p))).collect();
+                                p.entries = xml_paths(&x)
+                                    .into_iter()
+                                    .map(|p| (None, Some(self.expand(p))))
+                                    .collect();
+                                if p.owner.is_none() {
+                                    p.owner = xml_tag(&x, "OwnerUserId")
+                                        .and_then(|o| o.parse().ok())
+                                        .filter(|o| *o != JfId::nil());
+                                }
                                 break;
                             }
                         }
@@ -1043,7 +1123,8 @@ impl OldServer {
         for row in rows {
             let (Some(i), Some(path), Some(t)) = (
                 id(row.try_get("ItemId")?),
-                row.try_get::<Option<String>, _>("Path")?,
+                row.try_get::<Option<String>, _>("Path")?
+                    .map(|p| self.expand(p)),
                 named(
                     &IMAGE_TYPES,
                     row.try_get::<Option<i64>, _>("ImageType")?.unwrap_or(-1),

@@ -113,17 +113,24 @@ async fn imports_users_libraries_metadata_and_history() {
     touch(&media, "tv/Show/Season 1/Show S01E01.mkv", b"x");
     // Library definitions as Jellyfin keeps them.
     touch(&cfg, "root/default/Movies/movies.collection", b"");
+    // Newer releases: folders in options.xml. Older: .mblink shortcuts.
     touch(
         &cfg,
-        "root/default/Movies/movies.mln",
-        media.join("movies").to_string_lossy().as_bytes(),
+        "root/default/Movies/options.xml",
+        format!(
+            "<?xml version=\"1.0\"?>\n<LibraryOptions>\n  <PathInfos>\n    <MediaPathInfo>\n      <Path>{}</Path>\n    </MediaPathInfo>\n  </PathInfos>\n</LibraryOptions>\n",
+            media.join("movies").display()
+        )
+        .as_bytes(),
     );
     touch(&cfg, "root/default/Shows/tvshows.collection", b"");
     touch(
         &cfg,
-        "root/default/Shows/tv.mln",
+        "root/default/Shows/tv.mblink",
         media.join("tv").to_string_lossy().as_bytes(),
     );
+    // The collections "library" is only their folder; it isn't created.
+    touch(&cfg, "root/default/Collections/boxsets.collection", b"");
     // A poster in Jellyfin's own metadata folder.
     touch(&cfg, "metadata/library/ab/alien/poster.jpg", b"jpeg");
 
@@ -187,9 +194,11 @@ async fn imports_users_libraries_metadata_and_history() {
         q(format!(
             "INSERT INTO BaseItems (Id, Type, Path, Name) VALUES
                ('{}', 'MediaBrowser.Controller.Entities.CollectionFolder', '/config/root/default/Movies', 'Movies'),
-               ('{}', 'MediaBrowser.Controller.Entities.CollectionFolder', '/config/root/default/Shows', 'Shows')",
+               ('{}', 'MediaBrowser.Controller.Entities.CollectionFolder', '/config/root/default/Shows', 'Shows'),
+               ('{}', 'MediaBrowser.Controller.Entities.CollectionFolder', '/config/root/default/Collections', 'Collections')",
             g(movies_lib),
-            g(shows_lib)
+            g(shows_lib),
+            g(JfId::new_random())
         )),
         q(format!(
             "INSERT INTO BaseItems (Id, Type, Path, Name, Overview, OfficialRating, Genres,
@@ -255,8 +264,34 @@ async fn imports_users_libraries_metadata_and_history() {
             "INSERT INTO UserData (ItemId, UserId, CustomDataKey, IsFavorite, PlayCount, Played,
                 PlaybackPositionTicks)
              VALUES ('00000000-0000-0000-0000-000000000001', '{b}', 'tt0078748', 1, 1, 1, 0),
+                    ('00000000-0000-0000-0000-000000000001', '{b}', '81189001001', 0, 3, 1, 0),
                     ('00000000-0000-0000-0000-000000000001', '{b}', 'nothing-matches', 1, 1, 1, 0)",
             b = g(bob)
+        )
+        .as_str(),
+    )
+    .await
+    .unwrap();
+    // The show and its episode, so the detached "<tvdb>SSSEEE" row above
+    // finds the episode.
+    let series = JfId::new_random();
+    let episode_path = media.join("tv/Show/Season 1/Show S01E01.mkv");
+    let episode = JfId::for_item(
+        ItemKind::Episode.type_full_name(),
+        episode_path.to_str().unwrap(),
+        false,
+    );
+    conn.execute(
+        format!(
+            "ALTER TABLE BaseItems ADD COLUMN SeriesId TEXT;
+             INSERT INTO BaseItems (Id, Type, Name) VALUES
+               ('{s}', 'MediaBrowser.Controller.Entities.TV.Series', 'Show');
+             INSERT INTO BaseItems (Id, Type, Path, Name, SeriesId, ParentIndexNumber, IndexNumber)
+               VALUES ('{e}', 'MediaBrowser.Controller.Entities.TV.Episode', '{p}', 'Pilot', '{s}', 1, 1);
+             INSERT INTO BaseItemProviders VALUES ('{s}', 'Tvdb', '81189')",
+            s = g(series),
+            e = g(episode),
+            p = episode_path.display()
         )
         .as_str(),
     )
@@ -270,7 +305,7 @@ async fn imports_users_libraries_metadata_and_history() {
             "ALTER TABLE BaseItems ADD COLUMN Data TEXT;
              INSERT INTO BaseItems (Id, Type, Path, Name, Overview, Data) VALUES ('{}',
                'MediaBrowser.Controller.Entities.Movies.BoxSet',
-               '/config/data/collections/Alien Collection [boxset]', 'Alien Collection',
+               '%AppDataPath%/collections/Alien Collection [boxset]', 'Alien Collection',
                'All the Alien films.',
                '{{\"LinkedChildren\":[{{\"Path\":\"{}\",\"Type\":\"Manual\"}},
                   {{\"ItemId\":\"{}\",\"Type\":\"Manual\"}}]}}')",
@@ -282,9 +317,39 @@ async fn imports_users_libraries_metadata_and_history() {
     )
     .await
     .unwrap();
+    // A playlist as 10.11 stores it: a virtual path, no entries in Data,
+    // the list in playlist.xml. The music server has one with the same
+    // name, so the same id.
+    let playlist = JfId::new_random();
+    conn.execute(
+        format!(
+            "INSERT INTO BaseItems (Id, Type, Path, Name, Data) VALUES ('{}',
+               'MediaBrowser.Controller.Playlists.Playlist',
+               '%AppDataPath%/playlists/Road trip', 'Road trip', '{{}}')",
+            g(playlist)
+        )
+        .as_str(),
+    )
+    .await
+    .unwrap();
+    touch(
+        &cfg,
+        "data/playlists/Road trip/playlist.xml",
+        format!(
+            "<?xml version=\"1.0\"?>\n<Item>\n  <OwnerUserId>{}</OwnerUserId>\n  <PlaylistItems>\n    <PlaylistItem>\n      <Path>{}</Path>\n    </PlaylistItem>\n  </PlaylistItems>\n</Item>\n",
+            alice.to_n(),
+            movie_path.display()
+        )
+        .as_bytes(),
+    );
     conn.close().await.unwrap();
     let server_id = JfId::new_random();
-    touch(&cfg, "data/device.txt", server_id.0.to_string().as_bytes());
+    // Jellyfin writes device.txt with a byte-order mark.
+    touch(
+        &cfg,
+        "data/device.txt",
+        format!("\u{feff}{}", server_id.to_n()).as_bytes(),
+    );
     touch(
         &cfg,
         "config/system.xml",
@@ -342,9 +407,8 @@ async fn imports_users_libraries_metadata_and_history() {
     .await
     .unwrap();
     m.execute("PRAGMA wal_checkpoint(TRUNCATE)").await.unwrap();
-    // Bob's playlist on the music server, shared with carol: the song
+    // Bob's "Road trip" on the music server, shared with carol: the song
     // twice, then a track known only by path.
-    let playlist = JfId::new_random();
     m.execute(
         format!(
             "ALTER TABLE BaseItems ADD COLUMN Data TEXT;
@@ -463,7 +527,13 @@ async fn imports_users_libraries_metadata_and_history() {
         video.user_data_unattached, 1,
         "the deleted item's history is kept"
     );
-    assert_eq!((video.user_data_recovered, video.user_data_dropped), (1, 1));
+    assert_eq!((video.user_data_recovered, video.user_data_dropped), (2, 1));
+    assert_eq!((video.playlists, video.playlist_items), (1, 1));
+    let d = db.user_data(bob, &[episode]).await.unwrap();
+    assert!(
+        d[&episode].played && d[&episode].play_count == 3,
+        "episode found by series TVDB id + S01E01"
+    );
     assert_eq!((video.collections, video.collection_items), (1, 2));
     let members = db.collection_members(boxset).await.unwrap();
     assert_eq!(members, [movie, gone], "found by path; missing member kept");
@@ -479,19 +549,27 @@ async fn imports_users_libraries_metadata_and_history() {
     );
     let music = &reports[1].1;
     assert_eq!((music.users, music.users_merged), (1, 1));
-    assert_eq!((music.playlists, music.playlist_items), (1, 3));
-    let entries = db.playlist_entries(playlist).await.unwrap();
     assert_eq!(
-        entries[2].1,
-        JfId::for_item(ItemKind::Audio.type_full_name(), "/nowhere/b.flac", false),
-        "an unscanned path is kept for the scanner to relink"
+        (
+            music.playlists,
+            music.playlists_merged,
+            music.playlist_items
+        ),
+        (0, 1, 3),
+        "same-named playlist merged into the video server's"
     );
-    assert_eq!(entries[0], (song, song), "first entry id is the item id");
-    assert_eq!(entries[1].1, song);
-    assert_ne!(entries[1].0, song, "a repeat gets its own entry id");
-    let (owner, shares) = db.playlist_access(playlist).await.unwrap();
-    assert_eq!(owner, Some(bob), "owner moved to the merged account");
-    assert_eq!(shares, [(carol, true)]);
+    let entries = db.playlist_entries(playlist).await.unwrap();
+    assert_eq!(entries[0], (movie, movie), "from playlist.xml, by path");
+    assert_eq!(entries[1], (song, song), "first entry id is the item id");
+    assert_eq!(entries[2].1, song);
+    assert_ne!(entries[2].0, song, "a repeat gets its own entry id");
+    assert_eq!(
+        entries[3].1,
+        JfId::for_item(ItemKind::Audio.type_full_name(), "/nowhere/b.flac", false),
+        "an unscanned path gets the id a track there will have"
+    );
+    let (owner, _) = db.playlist_access(playlist).await.unwrap();
+    assert_eq!(owner, Some(alice), "owner from playlist.xml");
 
     // Users keep ids, policies and settings; the old password works.
     let a = db.user_by_id(alice).await.unwrap().unwrap();
