@@ -1,0 +1,73 @@
+# jellyfin-rs
+
+A ground-up rewrite of the [Jellyfin](https://jellyfin.org) media server in Rust.
+
+It speaks the same HTTP API as Jellyfin, so existing clients (Jellyfin Web,
+Android, Swiftfin, Finamp, Symfonium, Infuse, Kodi) work unchanged. One server
+covers movies, TV and music. It is tuned for a single home server: a Ryzen 7
+3700X with an Intel Arc A380 for transcoding, ZFS for media and NVMe for the
+database and caches.
+
+## Status
+
+Phase 0 (foundation): the first-run setup wizard, login and the official web
+client work. No libraries or playback yet.
+
+| Phase | Scope |
+| --- | --- |
+| 0 | Workspace, config, database, auth, setup wizard, web client |
+| 1 | Movies and TV: scanning, metadata, browsing, direct play |
+| 2 | Video transcoding on the Arc A380 (QSV/VAAPI), subtitles, trickplay |
+| 3 | Music: tag scanning, artists/albums, audio streaming, playlists |
+| 4 | Recommendations, search, sessions and remote control, admin |
+| 5 | SyncPlay, Live TV, plugins (WebAssembly), new features |
+
+## Layout
+
+| Crate | Job |
+| --- | --- |
+| `jf-core` | Config, Jellyfin-format ids, localisation tables |
+| `jf-db` | SQLite schema and queries (sqlx), including the play-event log |
+| `jf-api` | axum routes matching Jellyfin's paths and JSON |
+| `jf-server` | The `jellyfin-rs` binary |
+
+Dependencies only point down that list: the API calls the database, never
+the other way round. All `unsafe` code is forbidden workspace-wide.
+
+## Running
+
+```sh
+cargo run --release -- --config deploy/config.toml
+```
+
+Config keys (all optional): `bind` (default `0.0.0.0:8096`), `data_dir`,
+`cache_dir`, `web_dir` (a jellyfin-web build to serve at `/web`), `base_url`.
+
+With Docker, the image bundles the official web client:
+
+```sh
+docker build -t jellyfin-rs .
+docker compose -f deploy/compose.kenmore.yml up -d   # serves on :8097
+```
+
+## Recommendations-ready data
+
+Upstream Jellyfin stores only a play count and last-played date. jellyfin-rs
+also records an append-only `play_events` log (start, progress, skip, finish,
+favourite, rating, with device and time), stable external ids (MusicBrainz,
+TMDB, IMDb) per item, and an `item_features` table for computed audio and
+metadata features, so a recommendation engine can be added without schema
+changes.
+
+## Development
+
+```sh
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+## License
+
+GPL-2.0-only, as upstream Jellyfin. Localisation data in
+`crates/jf-core/src/localization/` is taken from Jellyfin.

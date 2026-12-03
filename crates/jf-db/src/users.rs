@@ -1,0 +1,191 @@
+use chrono::{DateTime, Utc};
+use jf_core::id::JfId;
+use sqlx::FromRow;
+
+use crate::{Db, DbError, Result, now, parse_time};
+
+/// A user account.
+#[derive(Debug, Clone)]
+pub struct User {
+    pub id: JfId,
+    pub name: String,
+    pub password_hash: Option<String>,
+    /// Jellyfin `UserPolicy` JSON.
+    pub policy: serde_json::Value,
+    /// Jellyfin `UserConfiguration` JSON.
+    pub configuration: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+    pub last_login_at: Option<DateTime<Utc>>,
+    pub last_activity_at: Option<DateTime<Utc>>,
+}
+
+#[derive(FromRow)]
+struct UserRow {
+    id: String,
+    name: String,
+    password_hash: Option<String>,
+    policy: String,
+    configuration: String,
+    created_at: String,
+    last_login_at: Option<String>,
+    last_activity_at: Option<String>,
+}
+
+impl TryFrom<UserRow> for User {
+    type Error = DbError;
+
+    fn try_from(r: UserRow) -> Result<Self> {
+        Ok(Self {
+            id: r.id.parse().unwrap_or_default(),
+            name: r.name,
+            password_hash: r.password_hash,
+            policy: serde_json::from_str(&r.policy)?,
+            configuration: serde_json::from_str(&r.configuration)?,
+            created_at: parse_time(&r.created_at),
+            last_login_at: r.last_login_at.as_deref().map(parse_time),
+            last_activity_at: r.last_activity_at.as_deref().map(parse_time),
+        })
+    }
+}
+
+const COLUMNS: &str =
+    "id, name, password_hash, policy, configuration, created_at, last_login_at, last_activity_at";
+
+fn map_unique(e: sqlx::Error) -> DbError {
+    match &e {
+        sqlx::Error::Database(d) if d.is_unique_violation() => DbError::DuplicateName,
+        _ => DbError::Sqlx(e),
+    }
+}
+
+impl Db {
+    pub async fn user_count(&self) -> Result<i64> {
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(n)
+    }
+
+    /// Create a user. `policy` and `configuration` are Jellyfin JSON objects.
+    pub async fn create_user(
+        &self,
+        name: &str,
+        password_hash: Option<&str>,
+        policy: &serde_json::Value,
+        configuration: &serde_json::Value,
+    ) -> Result<User> {
+        let id = JfId::new_random();
+        sqlx::query(
+            "INSERT INTO users (id, name, password_hash, policy, configuration, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id.to_n())
+        .bind(name)
+        .bind(password_hash)
+        .bind(policy.to_string())
+        .bind(configuration.to_string())
+        .bind(now())
+        .execute(&self.pool)
+        .await
+        .map_err(map_unique)?;
+        self.user_by_id(id)
+            .await?
+            .ok_or(DbError::Sqlx(sqlx::Error::RowNotFound))
+    }
+
+    pub async fn user_by_id(&self, id: JfId) -> Result<Option<User>> {
+        let row: Option<UserRow> =
+            sqlx::query_as(&format!("SELECT {COLUMNS} FROM users WHERE id = ?"))
+                .bind(id.to_n())
+                .fetch_optional(&self.pool)
+                .await?;
+        row.map(User::try_from).transpose()
+    }
+
+    /// Case-insensitive lookup by user name.
+    pub async fn user_by_name(&self, name: &str) -> Result<Option<User>> {
+        let row: Option<UserRow> =
+            sqlx::query_as(&format!("SELECT {COLUMNS} FROM users WHERE name = ?"))
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await?;
+        row.map(User::try_from).transpose()
+    }
+
+    /// All users, oldest first (the first is the setup wizard's admin).
+    pub async fn users(&self) -> Result<Vec<User>> {
+        let rows: Vec<UserRow> = sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM users ORDER BY created_at, rowid"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(User::try_from).collect()
+    }
+
+    pub async fn rename_user(&self, id: JfId, name: &str) -> Result<()> {
+        sqlx::query("UPDATE users SET name = ? WHERE id = ?")
+            .bind(name)
+            .bind(id.to_n())
+            .execute(&self.pool)
+            .await
+            .map_err(map_unique)?;
+        Ok(())
+    }
+
+    pub async fn set_password_hash(&self, id: JfId, hash: Option<&str>) -> Result<()> {
+        sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+            .bind(hash)
+            .bind(id.to_n())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn record_login(&self, id: JfId) -> Result<()> {
+        let t = now();
+        sqlx::query("UPDATE users SET last_login_at = ?, last_activity_at = ? WHERE id = ?")
+            .bind(&t)
+            .bind(&t)
+            .bind(id.to_n())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn create_and_find_case_insensitively() {
+        let db = Db::open_in_memory().await.unwrap();
+        let u = db
+            .create_user(
+                "Soren",
+                Some("hash"),
+                &json!({"IsAdministrator": true}),
+                &json!({}),
+            )
+            .await
+            .unwrap();
+        let found = db.user_by_name("soren").await.unwrap().unwrap();
+        assert_eq!(found.id, u.id);
+        assert_eq!(found.policy["IsAdministrator"], true);
+        assert_eq!(db.user_count().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_names_rejected() {
+        let db = Db::open_in_memory().await.unwrap();
+        db.create_user("a", None, &json!({}), &json!({}))
+            .await
+            .unwrap();
+        let err = db
+            .create_user("A", None, &json!({}), &json!({}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DbError::DuplicateName));
+    }
+}

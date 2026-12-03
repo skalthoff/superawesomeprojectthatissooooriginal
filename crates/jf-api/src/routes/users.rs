@@ -1,0 +1,135 @@
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use jf_core::id::JfId;
+use jf_db::NewSession;
+use serde_json::{Value, json};
+
+use crate::auth::{Admin, Authed, ClientInfo, new_token, verify_password};
+use crate::dto::{AuthenticateUserByName, session_dto, user_dto};
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/users/authenticatebyname", post(authenticate_by_name))
+        .route("/users/public", get(public_users))
+        .route("/users/me", get(me))
+        .route("/users", get(all_users))
+        .route("/users/{id}", get(user_by_id))
+        .route("/sessions/logout", post(logout))
+}
+
+async fn authenticate_by_name(
+    State(state): State<AppState>,
+    client: ClientInfo,
+    Json(body): Json<AuthenticateUserByName>,
+) -> ApiResult<Json<Value>> {
+    let name = body.username.unwrap_or_default();
+    let pw = body.pw.unwrap_or_default();
+    let user = state
+        .db
+        .user_by_name(name.trim())
+        .await?
+        .filter(|u| verify_password(u, &pw))
+        .ok_or(ApiError::Unauthorized)?;
+    if user.policy.get("IsDisabled").and_then(Value::as_bool) == Some(true) {
+        return Err(ApiError::Forbidden);
+    }
+
+    let token = new_token();
+    let session = state
+        .db
+        .create_session(
+            &token,
+            &NewSession {
+                user_id: user.id,
+                device_id: client.device_id.as_deref().unwrap_or("unknown"),
+                device_name: client.device.as_deref().unwrap_or("Unknown device"),
+                client: client.client.as_deref().unwrap_or("Unknown client"),
+                app_version: client.version.as_deref().unwrap_or(""),
+            },
+        )
+        .await?;
+    state.db.record_login(user.id).await?;
+    let user = state
+        .db
+        .user_by_id(user.id)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
+
+    let s = state.settings().await;
+    tracing::info!(user = %user.name, client = %session.client, device = %session.device_name, "login");
+    Ok(Json(json!({
+        "User": user_dto(&user, &s),
+        "SessionInfo": session_dto(&session, &user, &s),
+        "AccessToken": token,
+        "ServerId": s.server_id,
+    })))
+}
+
+/// Users shown on the login screen: those whose policy is not hidden.
+async fn public_users(State(state): State<AppState>) -> ApiResult<Json<Vec<Value>>> {
+    let s = state.settings().await;
+    let users = state.db.users().await?;
+    Ok(Json(
+        users
+            .iter()
+            .filter(|u| {
+                let hidden = u
+                    .policy
+                    .get("IsHidden")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let disabled = u
+                    .policy
+                    .get("IsDisabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                !hidden && !disabled
+            })
+            .map(|u| user_dto(u, &s))
+            .collect(),
+    ))
+}
+
+async fn me(State(state): State<AppState>, auth: Authed) -> ApiResult<Json<Value>> {
+    let (user, _) = auth
+        .user
+        .ok_or(ApiError::BadRequest("API keys have no user".into()))?;
+    Ok(Json(user_dto(&user, &state.settings().await)))
+}
+
+async fn all_users(State(state): State<AppState>, _: Admin) -> ApiResult<Json<Vec<Value>>> {
+    let s = state.settings().await;
+    Ok(Json(
+        state
+            .db
+            .users()
+            .await?
+            .iter()
+            .map(|u| user_dto(u, &s))
+            .collect(),
+    ))
+}
+
+async fn user_by_id(
+    State(state): State<AppState>,
+    auth: Authed,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let id: JfId = id.parse().map_err(|_| ApiError::NotFound)?;
+    if !auth.is_admin() && auth.user_id() != Some(id) {
+        return Err(ApiError::Forbidden);
+    }
+    let user = state.db.user_by_id(id).await?.ok_or(ApiError::NotFound)?;
+    Ok(Json(user_dto(&user, &state.settings().await)))
+}
+
+async fn logout(State(state): State<AppState>, auth: Authed) -> ApiResult<StatusCode> {
+    if let Some((_, session)) = auth.user {
+        state.db.delete_session(&session.token).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}

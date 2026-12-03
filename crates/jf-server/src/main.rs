@@ -1,0 +1,95 @@
+//! jellyfin-rs: a Jellyfin-compatible media server.
+
+use std::path::PathBuf;
+
+use anyhow::Context;
+use clap::Parser;
+use jf_api::AppState;
+use jf_core::config::Config;
+use jf_db::Db;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Args {
+    /// Path to the TOML config file. Defaults apply when omitted.
+    #[arg(short, long, env = "JELLYFIN_RS_CONFIG")]
+    config: Option<PathBuf>,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn,tower_http=info")),
+        )
+        .init();
+
+    let args = Args::parse();
+    let config = Config::load(args.config.as_deref())?;
+    std::fs::create_dir_all(&config.cache_dir)
+        .with_context(|| format!("creating cache dir {}", config.cache_dir.display()))?;
+
+    let db_path = config.database_path();
+    let db = Db::open(&db_path)
+        .await
+        .with_context(|| format!("opening database {}", db_path.display()))?;
+    let bind = config.bind;
+    let state = AppState::new(db.clone(), config).await?;
+    let settings = state.settings().await;
+    tracing::info!(
+        version = jf_core::IMPL_VERSION,
+        api = jf_core::COMPAT_API_VERSION,
+        server = %settings.server_name,
+        id = %settings.server_id,
+        wizard_done = settings.startup_wizard_completed,
+        "starting"
+    );
+    if state.config.web_dir.is_none() {
+        tracing::warn!("no web_dir configured; serving the API only");
+    }
+
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("binding {bind}"))?;
+    tracing::info!(%bind, "listening");
+
+    let svc = jf_api::service(jf_api::app(state));
+    axum::serve(listener, tower_make(svc))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    db.close().await;
+    tracing::info!("stopped");
+    Ok(())
+}
+
+fn tower_make(
+    svc: jf_api::Service,
+) -> axum::extract::connect_info::IntoMakeServiceWithConnectInfo<
+    jf_api::Service,
+    std::net::SocketAddr,
+> {
+    axum::ServiceExt::<axum::extract::Request>::into_make_service_with_connect_info(svc)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {},
+        () = term => {},
+    }
+    tracing::info!("shutting down");
+}

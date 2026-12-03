@@ -1,0 +1,19 @@
+# Example compose service for kenmore. Runs beside the existing Jellyfin on
+# port 8097 so both can be compared before switching over.
+services:
+  jellyfin-rs:
+    build: ..
+    container_name: jellyfin-rs
+    restart: unless-stopped
+    ports:
+      - "8097:8096"
+    devices:
+      - /dev/dri:/dev/dri          # Intel Arc A380 for hardware transcoding
+    group_add:
+      - render
+    volumes:
+      - /mnt/jellyfin-ssd/jellyfin-rs/data:/data     # database (NVMe)
+      - /mnt/jellyfin-ssd/jellyfin-rs/cache:/cache   # images, transcodes (NVMe)
+      - /bulk:/media:ro                              # ZFS media pool, read-only
+    environment:
+      RUST_LOG: info

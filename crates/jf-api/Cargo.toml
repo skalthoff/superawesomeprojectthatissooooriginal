@@ -1,0 +1,27 @@
+[package]
+name = "jf-api"
+description = "Jellyfin-compatible HTTP API for jellyfin-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+jf-core.workspace = true
+jf-db.workspace = true
+argon2.workspace = true
+axum.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+
+[lints]
+workspace = true

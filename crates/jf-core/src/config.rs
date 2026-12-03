@@ -1,0 +1,131 @@
+//! Static server configuration, read from a TOML file at startup.
+//!
+//! Settings the admin changes at runtime (server name, metadata language,
+//! wizard state) live in the database instead, so the file can stay
+//! read-only and be managed by the OS or a container.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// Errors loading the configuration file.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("could not read config file {path}: {source}")]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("invalid config file {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+}
+
+/// Top-level configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Address and port to listen on. Jellyfin's default is 8096.
+    pub bind: SocketAddr,
+    /// Where the database and other persistent state live.
+    pub data_dir: PathBuf,
+    /// Where regenerable data (image and transcode caches) lives.
+    /// Put this on fast storage; on kenmore that is NVMe.
+    pub cache_dir: PathBuf,
+    /// Directory holding a jellyfin-web build to serve at `/web`.
+    /// Optional: without it only the API is served.
+    pub web_dir: Option<PathBuf>,
+    /// Base URL path when running behind a reverse proxy, e.g. `/jellyfin`.
+    pub base_url: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            bind: SocketAddr::from(([0, 0, 0, 0], 8096)),
+            data_dir: PathBuf::from("data"),
+            cache_dir: PathBuf::from("data/cache"),
+            web_dir: None,
+            base_url: String::new(),
+        }
+    }
+}
+
+impl Config {
+    /// Load configuration from `path`, or defaults if `path` is `None`.
+    pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
+        let Some(path) = path else {
+            return Ok(Self::default());
+        };
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_owned(),
+            source,
+        })?;
+        Self::parse(&text).map_err(|source| ConfigError::Parse {
+            path: path.to_owned(),
+            source,
+        })
+    }
+
+    /// Parse configuration from TOML text.
+    pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
+        let mut config: Self = toml::from_str(text)?;
+        config.base_url = normalise_base_url(&config.base_url);
+        Ok(config)
+    }
+
+    /// Path of the SQLite database file.
+    #[must_use]
+    pub fn database_path(&self) -> PathBuf {
+        self.data_dir.join("jellyfin-rs.db")
+    }
+}
+
+/// `jellyfin/` and `/jellyfin/` both become `/jellyfin`; empty stays empty.
+fn normalise_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_file_gives_defaults() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.bind.port(), 8096);
+        assert!(c.web_dir.is_none());
+    }
+
+    #[test]
+    fn parses_fields_and_normalises_base_url() {
+        let c = Config::parse(
+            r#"
+            bind = "127.0.0.1:9000"
+            data_dir = "/var/lib/jellyfin-rs"
+            web_dir = "/usr/share/jellyfin/web"
+            base_url = "jellyfin/"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.bind.port(), 9000);
+        assert_eq!(c.base_url, "/jellyfin");
+        assert_eq!(
+            c.database_path(),
+            PathBuf::from("/var/lib/jellyfin-rs/jellyfin-rs.db")
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_keys() {
+        assert!(Config::parse("bnid = \"x\"").is_err());
+    }
+}
