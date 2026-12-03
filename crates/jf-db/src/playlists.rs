@@ -109,4 +109,44 @@ impl Db {
         tx.commit().await?;
         Ok(())
     }
+
+    /// A playlist's entries in order: `(entry_id, item_id)`.
+    pub async fn playlist_entries(&self, playlist_id: JfId) -> Result<Vec<(JfId, JfId)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT entry_id, item_id FROM playlist_items WHERE playlist_id = ? ORDER BY position",
+        )
+        .bind(playlist_id.to_n())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(e, i)| Some((e.parse().ok()?, i.parse().ok()?)))
+            .collect())
+    }
+
+    /// A playlist's owner and the users it is shared with (and whether
+    /// they may edit).
+    pub async fn playlist_access(
+        &self,
+        playlist_id: JfId,
+    ) -> Result<(Option<JfId>, Vec<(JfId, bool)>)> {
+        let owner: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT owner_user_id FROM playlists WHERE id = ?")
+                .bind(playlist_id.to_n())
+                .fetch_optional(&self.pool)
+                .await?;
+        let shares: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT user_id, can_edit FROM playlist_shares WHERE playlist_id = ? ORDER BY user_id",
+        )
+        .bind(playlist_id.to_n())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok((
+            owner.and_then(|(o,)| o?.parse().ok()),
+            shares
+                .into_iter()
+                .filter_map(|(u, e)| Some((u.parse().ok()?, e)))
+                .collect(),
+        ))
+    }
 }
