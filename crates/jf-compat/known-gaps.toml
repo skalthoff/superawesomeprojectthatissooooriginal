@@ -7,3 +7,6 @@
 #   JF_COMPAT_BLESS=1 cargo test -p jf-compat --test clients
 
 [gaps]
+"lyrebird" = [
+  "playlist tracks",
+]
