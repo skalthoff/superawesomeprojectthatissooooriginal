@@ -353,8 +353,13 @@ pub fn plan_source(
     device_id: Option<&str>,
 ) -> SourcePlan {
     use jf_transcode::decision::{PlayMethod, SubtitleDelivery};
-    let Some(profile) = &ask.profile else {
-        // No profile: the client decides itself, as before.
+    // No profile, or one that says nothing about containers and codecs
+    // (some send only subtitle profiles): the client decides itself.
+    let Some(profile) = ask
+        .profile
+        .as_ref()
+        .filter(|p| !p.direct_play_profiles.is_empty() || !p.transcoding_profiles.is_empty())
+    else {
         return SourcePlan {
             direct_stream: true,
             transcoding_url: None,
