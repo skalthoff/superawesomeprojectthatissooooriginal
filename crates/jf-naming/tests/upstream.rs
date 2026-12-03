@@ -5,7 +5,7 @@
 //! upstream test method name. Every case must pass; failures are collected
 //! so one run shows all of them.
 
-use jf_naming::{clean, episode, extensions, season, series};
+use jf_naming::{clean, episode, extensions, season, series, video};
 use serde_json::Value;
 
 fn fixture(name: &str) -> Value {
@@ -285,6 +285,21 @@ fn review_regressions() {
         None
     );
     assert_eq!(season::parse("/movies/2", None, false, false), None);
+
+    // Optimistic rules must not run on series folders ("264" is not S02E64).
+    assert_eq!(
+        series::parse("/TV/Silo.S03.1080p.WEB-DL.DDP5.1.H.264-GROUP").as_deref(),
+        Some("Silo")
+    );
+    let r = episode::parse("/Show S01E12 - S01E03-E04.mkv", false).unwrap();
+    assert_eq!(
+        (r.episode_number, r.ending_episode_number),
+        (Some(12), None)
+    );
+    assert_eq!(
+        video::extra_type("/m/trailer2.mp4", None),
+        Some(video::ExtraType::Trailer)
+    );
     assert_eq!(
         season::parse("/tv/Show/Season 2", Some("/tv/Show"), false, false).map(|s| s.number),
         Some(2)
