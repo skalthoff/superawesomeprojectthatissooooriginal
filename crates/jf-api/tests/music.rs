@@ -306,7 +306,9 @@ async fn music_browse() {
     assert_eq!(lyrebird["Items"][0]["Type"], "MusicGenre");
     // Within one album, the album's own genres (not the library's).
     let in_album = h
-        .get(&format!("/Genres?ParentId={album_id}&IncludeItemTypes=Audio"))
+        .get(&format!(
+            "/Genres?ParentId={album_id}&IncludeItemTypes=Audio"
+        ))
         .await;
     assert_eq!(names(&in_album), ["Indie"]);
     let genres = h.get(&format!("/MusicGenres?ParentId={lib}")).await;
