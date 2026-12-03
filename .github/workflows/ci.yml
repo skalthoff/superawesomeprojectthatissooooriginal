@@ -16,22 +16,47 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
+  runner:
+    uses: ./.github/workflows/pick-runner.yml
+    secrets: inherit
+
   check:
-    runs-on: ubuntu-latest
+    needs: runner
+    runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # GitHub-hosted: toolchain, ffmpeg and nextest on the VM.
+      - if: runner.environment == 'github-hosted'
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@v2
+      - if: runner.environment == 'github-hosted'
+        # The media tests probe real files.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      # The media tests probe real files.
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-      - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      # Self-hosted: the hosts only have Docker. Every cargo step runs in the
+      # CI image (ci/Dockerfile), built once a week and kept on the runner.
+      - if: runner.environment == 'self-hosted'
+        name: Prepare CI image
+        run: |
+          ci/in-ci-image.sh cargo --version
+          echo "RUN=ci/in-ci-image.sh" >> "$GITHUB_ENV"
+      - run: $RUN cargo fmt --all --check
+      - run: $RUN cargo clippy --all-targets --locked -- -D warnings
       # nextest runs test binaries in parallel, so the slow transcode
-      # pipeline tests overlap with everything else.
-      - run: cargo nextest run --locked --no-fail-fast
-      - run: cargo test --locked --doc
+      # pipeline tests overlap with everything else. This includes the
+      # client compatibility ratchet (jf-compat's `clients` test).
+      - run: $RUN cargo nextest run --locked --no-fail-fast
+        env:
+          JF_COMPAT_REPORT: ${{ github.workspace }}/compat-report.md
+      - run: $RUN cargo test --locked --doc
+      - if: always()
+        run: cat compat-report.md >> "$GITHUB_STEP_SUMMARY" || true
+      - if: always() && runner.environment == 'self-hosted'
+        run: ci/self-hosted-housekeeping.sh

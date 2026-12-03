@@ -7,8 +7,8 @@ name: Client compatibility
 # - reference: runs them against real Jellyfin, which must pass every step.
 #   This keeps the scenarios honest: a failure here means a scenario is
 #   wrong, not jellyfin-rs.
-# - jellyfin-rs: posts the gap report for this commit to the job summary.
-#   (The pass/fail ratchet runs in the main CI's `cargo test`.)
+# The run against jellyfin-rs (the pass/fail ratchet and the gap report in
+# the job summary) is part of the main CI's `check` job.
 
 on:
   push:
@@ -27,43 +27,58 @@ env:
   JELLYFIN_IMAGE: jellyfin/jellyfin:12.4
 
 jobs:
+  runner:
+    uses: ./.github/workflows/pick-runner.yml
+    secrets: inherit
+
   reference:
-    runs-on: ubuntu-latest
+    needs: runner
+    runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
+    timeout-minutes: 20
+    env:
+      # Unique per run: self-hosted runners may run several jobs side by side.
+      JF_NAME: jf-reference-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-      - run: cargo build --locked -p jf-compat --bin jf-compat
+      - if: runner.environment == 'github-hosted'
+        uses: dtolnay/rust-toolchain@stable
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@v2
+      - if: runner.environment == 'github-hosted'
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          echo "JF_COMPAT_BIN=target/debug/jf-compat" >> "$GITHUB_ENV"
+      # Self-hosted: the hosts only have Docker, so cargo and jf-compat run
+      # in the CI image (ci/Dockerfile) with host networking.
+      - if: runner.environment == 'self-hosted'
+        run: |
+          echo "RUN=ci/in-ci-image.sh" >> "$GITHUB_ENV"
+          echo "JF_COMPAT_BIN=/ci/target/debug/jf-compat" >> "$GITHUB_ENV"
+      - run: $RUN cargo build --locked -p jf-compat --bin jf-compat
       - name: Start Jellyfin
         run: |
-          mkdir -p /tmp/jf-media
-          docker run -d --name jellyfin -p 8096:8096 -v /tmp/jf-media:/media:ro "$JELLYFIN_IMAGE"
+          media="$RUNNER_TEMP/jf-media"
+          rm -rf "$media" && mkdir -p "$media"
+          echo "JF_MEDIA=$media" >> "$GITHUB_ENV"
+          docker run -d --name "$JF_NAME" -p 127.0.0.1::8096 -v "$media:/media:ro" "$JELLYFIN_IMAGE"
+          port=$(docker port "$JF_NAME" 8096/tcp | head -1 | sed 's/.*://')
+          echo "JF_URL=http://127.0.0.1:$port" >> "$GITHUB_ENV"
           for i in $(seq 1 120); do
-            curl -sf http://localhost:8096/System/Info/Public | grep -q StartupWizardCompleted && exit 0
+            curl -sf "http://127.0.0.1:$port/System/Info/Public" | grep -q StartupWizardCompleted && exit 0
             sleep 1
           done
-          docker logs jellyfin | tail -50
+          docker logs "$JF_NAME" | tail -50
           exit 1
       - name: Replay client scenarios
         run: |
-          ./target/debug/jf-compat --url http://localhost:8096 \
-            --media /tmp/jf-media --server-media /media \
+          $RUN "$JF_COMPAT_BIN" --url "$JF_URL" \
+            --media "$JF_MEDIA" --server-media /media \
             --report reference-report.md --strict
       - if: always()
         run: cat reference-report.md >> "$GITHUB_STEP_SUMMARY" || true
       - if: failure()
-        run: docker logs jellyfin | tail -200
-
-  jellyfin-rs:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-      - run: cargo test --locked -p jf-compat --test clients
-        env:
-          JF_COMPAT_REPORT: ${{ github.workspace }}/compat-report.md
+        run: docker logs "$JF_NAME" | tail -200
       - if: always()
-        run: cat compat-report.md >> "$GITHUB_STEP_SUMMARY" || true
+        run: docker rm -f -v "$JF_NAME" >/dev/null 2>&1 || true
+      - if: always() && runner.environment == 'self-hosted'
+        run: ci/self-hosted-housekeeping.sh
