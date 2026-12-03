@@ -86,6 +86,19 @@ service's rate limit (MusicBrainz: one a second); downloaded artwork is
 kept in `image_dir`, not the cache, because fetching thousands of covers
 again would take hours.
 
+Subtitle search and download (the apps' "Search for subtitles" button) use
+OpenSubtitles.com, replacing the Open Subtitles plugin:
+
+```toml
+[opensubtitles]
+api_key = "..."    # from an OpenSubtitles.com API consumer; without it search is off
+username = "..."   # optional: your account, for more than a few downloads a day
+password = "..."
+```
+
+Or `JELLYFIN_RS_OPENSUBTITLES_API_KEY`, `..._USERNAME` and `..._PASSWORD`.
+Downloads are saved beside the video as `Video.eng.srt`.
+
 `jellyfin-rs healthcheck` asks a running server's `/health` endpoint whether
 it is up (exit 0 or 1); the Docker image uses it as its HEALTHCHECK.
 

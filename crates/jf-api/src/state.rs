@@ -19,6 +19,8 @@ pub struct AppState {
     pub refresher: Refresher,
     /// Subtitle tracks read from files and extracted from media.
     pub subtitles: jf_subtitles::extract::Extractor,
+    /// OpenSubtitles.com search and download (off without an API key).
+    pub opensubtitles: jf_subtitles::opensubtitles::OpenSubtitles,
     /// What each device is playing now.
     pub sessions: crate::live::LiveSessions,
     /// The recommendation model, rebuilt as plays come in.
@@ -101,6 +103,19 @@ impl AppState {
             names_synced: Arc::default(),
             sessions: crate::live::LiveSessions::default(),
             subtitles: jf_subtitles::extract::Extractor::new(&config.ffmpeg, &config.cache_dir),
+            opensubtitles: jf_subtitles::opensubtitles::OpenSubtitles::new(
+                config.opensubtitles.api_key.as_ref().map(|k| {
+                    jf_subtitles::opensubtitles::Credentials {
+                        api_key: k.expose().to_owned(),
+                        username: config.opensubtitles.username.clone(),
+                        password: config
+                            .opensubtitles
+                            .password
+                            .as_ref()
+                            .map(|p| p.expose().to_owned()),
+                    }
+                }),
+            ),
             db,
             config: Arc::new(config),
             settings: Arc::new(RwLock::new(settings)),

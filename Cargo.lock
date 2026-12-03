@@ -1496,6 +1496,7 @@ dependencies = [
  "encoding_rs",
  "jf-core",
  "md-5",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

@@ -715,6 +715,15 @@ async fn playback_info_ranges_and_subtitles() {
         .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
     assert!(!dir.join("Clip (2020).fre.forced.srt").exists());
+    // OpenSubtitles without an API key says how to set it up.
+    let (st, body) = h
+        .call(
+            "GET",
+            &format!("/Items/{id}/RemoteSearch/Subtitles/eng"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
     // Embedded tracks can't be deleted.
     let (st, _) = h
         .call(

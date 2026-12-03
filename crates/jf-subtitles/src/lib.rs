@@ -11,6 +11,7 @@ pub mod extract;
 pub mod fonts;
 pub mod hls;
 pub mod model;
+pub mod opensubtitles;
 pub mod parse;
 pub mod write;
 

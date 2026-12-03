@@ -60,6 +60,8 @@ pub struct Config {
     pub scan_interval_minutes: u64,
     /// Internet metadata (TMDB, MusicBrainz, ...).
     pub metadata: MetadataConfig,
+    /// OpenSubtitles.com, for subtitle search and download.
+    pub opensubtitles: OpenSubtitlesConfig,
     /// Find intros and credits in TV episodes after each scan (audio
     /// fingerprints, on the CPU at low priority).
     pub detect_segments: bool,
@@ -182,6 +184,19 @@ pub struct MetadataConfig {
     pub max_backdrops: usize,
 }
 
+/// The `[opensubtitles]` section. Without an API key subtitle search is
+/// off. The account (username and password) raises the daily download
+/// limit. Also from `JELLYFIN_RS_OPENSUBTITLES_API_KEY`,
+/// `..._USERNAME` and `..._PASSWORD`, which win over the file.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenSubtitlesConfig {
+    /// An API key from an OpenSubtitles.com consumer.
+    pub api_key: Option<Secret>,
+    pub username: Option<String>,
+    pub password: Option<Secret>,
+}
+
 impl Default for MetadataConfig {
     fn default() -> Self {
         Self {
@@ -212,6 +227,7 @@ impl Default for Config {
             lrclib_url: "https://lrclib.net".to_owned(),
             scan_interval_minutes: 12 * 60,
             metadata: MetadataConfig::default(),
+            opensubtitles: OpenSubtitlesConfig::default(),
             detect_segments: true,
             transcoding: Transcoding::default(),
         }
@@ -243,6 +259,16 @@ impl Config {
         }
         if let Some(t) = secret("JELLYFIN_RS_DISCOGS_TOKEN") {
             self.metadata.discogs_token = Some(t);
+        }
+        if let Some(k) = secret("JELLYFIN_RS_OPENSUBTITLES_API_KEY") {
+            self.opensubtitles.api_key = Some(k);
+        }
+        if let Some(u) = get("JELLYFIN_RS_OPENSUBTITLES_USERNAME").filter(|v| !v.trim().is_empty())
+        {
+            self.opensubtitles.username = Some(u);
+        }
+        if let Some(p) = secret("JELLYFIN_RS_OPENSUBTITLES_PASSWORD") {
+            self.opensubtitles.password = Some(p);
         }
     }
 
@@ -330,6 +356,13 @@ mod tests {
         c.apply_env(|k| (k == "JELLYFIN_RS_TMDB_API_KEY").then(|| "from-env".to_owned()));
         assert_eq!(c.metadata.tmdb_api_key, Some(Secret::new("from-env")));
         assert!(c.metadata.discogs_token.is_none());
+        assert!(c.opensubtitles.api_key.is_none());
+        let mut o = Config::parse("[opensubtitles]\napi_key = \"k\"\nusername = \"me\"").unwrap();
+        o.apply_env(|k| (k == "JELLYFIN_RS_OPENSUBTITLES_PASSWORD").then(|| "pw".to_owned()));
+        assert_eq!(o.opensubtitles.api_key, Some(Secret::new("k")));
+        assert_eq!(o.opensubtitles.username.as_deref(), Some("me"));
+        assert_eq!(o.opensubtitles.password, Some(Secret::new("pw")));
+        assert!(!format!("{o:?}").contains("pw"));
     }
 
     #[test]
