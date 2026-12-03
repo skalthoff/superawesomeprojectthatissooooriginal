@@ -26,6 +26,32 @@ impl JfId {
         Self(Uuid::nil())
     }
 
+    /// The id Jellyfin gives a library item, so items keep their ids (and
+    /// their history and favourites) when moving between the two servers.
+    ///
+    /// Port of `LibraryManager.GetNewItemId`: MD5 of the UTF-16LE string
+    /// `type_full_name + key`, read as a .NET `Guid`. With the default
+    /// `EnableCaseSensitiveItemIds = true`, pass `case_insensitive = false`.
+    #[must_use]
+    pub fn for_item(type_full_name: &str, key: &str, case_insensitive: bool) -> Self {
+        use md5::{Digest, Md5};
+        let mut hasher = Md5::new();
+        let mut feed = |s: &str| {
+            for unit in s.encode_utf16() {
+                hasher.update(unit.to_le_bytes());
+            }
+        };
+        feed(type_full_name);
+        if case_insensitive {
+            // Char by char, like .NET's ToLowerInvariant: no final-sigma rule.
+            let lower: String = key.chars().flat_map(char::to_lowercase).collect();
+            feed(&lower);
+        } else {
+            feed(key);
+        }
+        Self(Uuid::from_bytes_le(hasher.finalize().into()))
+    }
+
     /// The id in Jellyfin's "N" format.
     #[must_use]
     pub fn to_n(&self) -> String {
@@ -76,6 +102,29 @@ impl<'de> Deserialize<'de> for JfId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item_ids_match_jellyfin() {
+        // Reference computed as .NET does: new Guid(MD5(UTF-16LE(type + path))).
+        let id = JfId::for_item(
+            "MediaBrowser.Controller.Entities.Movies.Movie",
+            "/mnt/speedy/Movies/Alien (1979)/Alien (1979).mkv",
+            false,
+        );
+        assert_eq!(id.to_n(), "8c18c8a8fda298ae4fa42035140638b4");
+        let lower = JfId::for_item(
+            "MediaBrowser.Controller.Entities.Movies.Movie",
+            "/MNT/speedy/Movies/Alien (1979)/Alien (1979).mkv",
+            true,
+        );
+        let folded = JfId::for_item(
+            "MediaBrowser.Controller.Entities.Movies.Movie",
+            "/mnt/speedy/movies/alien (1979)/alien (1979).mkv",
+            false,
+        );
+        assert_eq!(lower, folded);
+        assert_ne!(lower, id);
+    }
 
     #[test]
     fn serialises_in_n_format() {

@@ -6,11 +6,14 @@
 //! the test suite replays upstream's test cases from `tests/fixtures`.
 
 pub mod clean;
+mod collate;
 pub mod episode;
 pub mod extensions;
 pub mod season;
 pub mod series;
+pub mod stack;
 pub mod video;
+pub mod video_list;
 
 pub(crate) fn re(pattern: &str) -> fancy_regex::Regex {
     fancy_regex::Regex::new(pattern)
