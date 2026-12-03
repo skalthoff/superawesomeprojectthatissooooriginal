@@ -259,6 +259,20 @@ impl Transcoder {
         let opencl_moves =
             *hdr == HdrHandling::Tonemap && tb.gpu_tonemap == Some(command::GpuTonemap::Opencl);
         let no_qsv_path = accel == command::Accel::Qsv && tb.qsv_map.is_none() && !opencl_moves;
+        let decodable = gpu_decodes(&spec.video_in)
+            && !gpu_tonemap_missing
+            && !text_burn
+            && !st.no_gpu_decode.contains(&spec.input);
+        // Without a QSV hand-off, SDR can still stay on the GPU end to end
+        // through VA-API.
+        if decodable
+            && no_qsv_path
+            && *hdr == HdrHandling::Sdr
+            && spec.burn_in.is_none()
+            && tb.vaapi_sdr.has(*codec)
+        {
+            return Tier::Gpu(command::Accel::Vaapi);
+        }
         if !gpu_decodes(&spec.video_in)
             || no_qsv_path
             || gpu_tonemap_missing

@@ -219,6 +219,10 @@ pub async fn run(ffmpeg: &Path, ffprobe: &Path, hw: &Hardware, work: &Path) -> R
     let mut tiers = Vec::new();
     if let Some(a) = hw.accel {
         tiers.push(Tier::Gpu(a));
+        // The full VA-API chain SDR takes when the QSV hand-off fails.
+        if a == command::Accel::Qsv && hw.toolbox.vaapi_sdr.any() {
+            tiers.push(Tier::Gpu(command::Accel::Vaapi));
+        }
         tiers.push(Tier::CpuDecode(a));
     }
     tiers.push(Tier::Cpu);
@@ -249,6 +253,12 @@ pub async fn run(ffmpeg: &Path, ffprobe: &Path, hw: &Hardware, work: &Path) -> R
     };
     for &tier in &tiers {
         let codecs: Vec<VideoCodec> = match tier {
+            Tier::Gpu(command::Accel::Vaapi) if hw.accel == Some(command::Accel::Qsv) => {
+                [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1]
+                    .into_iter()
+                    .filter(|c| hw.toolbox.vaapi_sdr.has(*c))
+                    .collect()
+            }
             Tier::Gpu(_) => {
                 let mut v = vec![VideoCodec::H264];
                 if hw.encoders.hevc {
@@ -268,7 +278,9 @@ pub async fn run(ffmpeg: &Path, ffprobe: &Path, hw: &Hardware, work: &Path) -> R
                 SegmentContainer::Mp4
             };
             for is_hdr in [false, true] {
-                if is_hdr && (!have_hdr || codec != VideoCodec::H264) {
+                let vaapi_fallback = tier == Tier::Gpu(command::Accel::Vaapi)
+                    && hw.accel == Some(command::Accel::Qsv);
+                if is_hdr && (!have_hdr || codec != VideoCodec::H264 || vaapi_fallback) {
                     continue;
                 }
                 let input = if is_hdr { &hdr } else { &sdr };
@@ -281,7 +293,7 @@ pub async fn run(ffmpeg: &Path, ffprobe: &Path, hw: &Hardware, work: &Path) -> R
                     && !opencl_moves
                 {
                     r.note(format!(
-                        "skip  {} {}{}: no full-GPU path here; CPU decode + QSV covers it",
+                        "skip  {} {}{}: no QSV hand-off here; see the vaapi or cpu-decode lines",
                         tier.name(),
                         codec.name(),
                         if is_hdr { " HDR10->SDR" } else { "" }
