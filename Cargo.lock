@@ -1026,6 +1026,8 @@ dependencies = [
  "http-body-util",
  "jf-core",
  "jf-db",
+ "jf-media",
+ "jf-service",
  "serde",
  "serde_json",
  "thiserror",
@@ -1073,7 +1075,24 @@ dependencies = [
  "chrono",
  "jf-core",
  "jf-naming",
+ "quick-xml",
+ "serde",
+ "serde_json",
  "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "jf-media"
+version = "0.1.0"
+dependencies = [
+ "jf-core",
+ "jf-naming",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
  "tracing",
 ]
 
@@ -1099,6 +1118,23 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "jf-service"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "jf-core",
+ "jf-db",
+ "jf-library",
+ "jf-media",
+ "md-5",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1436,6 +1472,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.37.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "331e97a1af0bf59823e6eadffe373d7b27f485be8748f71471c662c1f269b7fb"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

@@ -4,7 +4,9 @@
 
 mod common;
 pub mod fs;
+pub mod images;
 mod movies;
+pub mod nfo;
 mod tv;
 
 use jf_core::id::JfId;

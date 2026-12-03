@@ -28,8 +28,10 @@ client work. No libraries or playback yet.
 | --- | --- |
 | `jf-core` | Config, Jellyfin-format ids, localisation tables |
 | `jf-naming` | File and folder name parsing, ported from Jellyfin with its test cases |
-| `jf-library` | Library scanning: folders into movies, series, seasons, episodes and extras, with Jellyfin's item ids |
+| `jf-library` | Library scanning: folders into movies, series, seasons, episodes and extras, with Jellyfin's item ids; NFO files and local images |
+| `jf-media` | ffprobe now, ffmpeg transcoding later |
 | `jf-db` | SQLite schema and queries (sqlx): users, libraries, the item tree, the play-event log |
+| `jf-service` | Background work: scan, read local metadata, probe; periodic rescans |
 | `jf-api` | axum routes matching Jellyfin's paths and JSON |
 | `jf-server` | The `jellyfin-rs` binary |
 
@@ -44,7 +46,10 @@ cargo run --release -- --config deploy/config.toml
 
 Config keys (all optional): `bind` (default `0.0.0.0:8096`), `data_dir`,
 `cache_dir`, `web_dir` (a jellyfin-web build to serve at `/web`), `base_url`,
-`known_proxies` (reverse proxies trusted to report the client address).
+`known_proxies` (reverse proxies trusted to report the client address),
+`ffmpeg` and `ffprobe` (binaries; default from `PATH`), `probe_concurrency`
+(files probed at once during a scan, default 4) and `scan_interval_minutes`
+(automatic rescans of every library, default 720; 0 turns them off).
 
 With Docker, the image bundles the official web client:
 

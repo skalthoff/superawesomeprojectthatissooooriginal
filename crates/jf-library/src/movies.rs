@@ -105,6 +105,11 @@ fn scan_dir(
             &|_, _| {},
             out,
         );
+        for item in out.iter_mut().filter(|i| {
+            i.id == id || (i.primary_version_id == Some(id) && i.kind == ItemKind::Movie)
+        }) {
+            item.in_mixed_folder = true;
+        }
         owned.push((id, g.name.clone()));
     }
     // In a shared folder, an extra belongs to the movie whose name it

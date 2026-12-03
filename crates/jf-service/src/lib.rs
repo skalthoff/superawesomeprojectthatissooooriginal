@@ -1,0 +1,249 @@
+//! Background work: scanning libraries and refreshing what is known about
+//! their items.
+//!
+//! A library refresh runs in three passes:
+//! 1. **Scan** the folders into the item tree (`jf-library`), refusing to
+//!    touch the database when a folder is missing or unreadable.
+//! 2. **Local metadata**: NFO files and images next to the media, re-read
+//!    only for items whose files changed.
+//! 3. **Probe** new or changed media files with ffprobe for their streams,
+//!    chapters and runtime.
+
+mod local;
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use jf_core::id::JfId;
+use jf_db::{Db, DbError, LibraryRecord, ScanStats};
+use jf_library::{CollectionType, Library, ScanError};
+use jf_media::Prober;
+
+/// Why a refresh did not run or stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum RefreshError {
+    #[error("no library with id {0}")]
+    NotFound(JfId),
+    #[error("library {0} is already being scanned")]
+    AlreadyRunning(JfId),
+    #[error("library type {0:?} is not supported yet")]
+    Unsupported(String),
+    #[error("scan refused: {0}")]
+    Scan(ScanError),
+    #[error(transparent)]
+    Db(#[from] DbError),
+    #[error("scan task failed: {0}")]
+    Task(String),
+}
+
+/// What a refresh did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RefreshReport {
+    pub scan: ScanStats,
+    /// Items whose NFO or images were read again.
+    pub local_updated: usize,
+    pub probed: usize,
+    pub probe_failed: usize,
+}
+
+/// Runs library refreshes, one at a time per library. Cheap to clone.
+#[derive(Clone)]
+pub struct Refresher {
+    db: Db,
+    prober: Prober,
+    running: Arc<Mutex<HashSet<JfId>>>,
+}
+
+/// Removes a library from the running set when its refresh ends.
+struct RunGuard {
+    running: Arc<Mutex<HashSet<JfId>>>,
+    id: JfId,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if let Ok(mut r) = self.running.lock() {
+            r.remove(&self.id);
+        }
+    }
+}
+
+impl Refresher {
+    #[must_use]
+    pub fn new(db: Db, prober: Prober) -> Self {
+        Self {
+            db,
+            prober,
+            running: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    /// Whether a library is being refreshed now.
+    #[must_use]
+    pub fn is_running(&self, id: JfId) -> bool {
+        self.running.lock().is_ok_and(|r| r.contains(&id))
+    }
+
+    /// Whether any library is being refreshed now.
+    #[must_use]
+    pub fn any_running(&self) -> bool {
+        self.running.lock().is_ok_and(|r| !r.is_empty())
+    }
+
+    /// Refresh every library, one after another. Failures are logged and
+    /// the next library still runs.
+    pub async fn refresh_all(&self) -> Vec<(JfId, Result<RefreshReport, RefreshError>)> {
+        let libs = match self.db.libraries().await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!(error = %e, "listing libraries");
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for lib in libs {
+            let r = self.refresh_library(lib.id).await;
+            out.push((lib.id, r));
+        }
+        out
+    }
+
+    /// Scan a library and refresh its items' metadata.
+    ///
+    /// # Errors
+    /// If the library doesn't exist, is already being refreshed, can't be
+    /// scanned safely, or the database fails.
+    pub async fn refresh_library(&self, id: JfId) -> Result<RefreshReport, RefreshError> {
+        let _guard = {
+            let mut r = self
+                .running
+                .lock()
+                .map_err(|e| RefreshError::Task(e.to_string()))?;
+            if !r.insert(id) {
+                return Err(RefreshError::AlreadyRunning(id));
+            }
+            RunGuard {
+                running: self.running.clone(),
+                id,
+            }
+        };
+        let record = self
+            .db
+            .library(id)
+            .await?
+            .ok_or(RefreshError::NotFound(id))?;
+        let result = self.run(&record).await;
+        match &result {
+            Ok(r) => tracing::info!(
+                library = %record.name,
+                added = r.scan.added,
+                updated = r.scan.updated,
+                removed = r.scan.removed,
+                local = r.local_updated,
+                probed = r.probed,
+                probe_failed = r.probe_failed,
+                "library refreshed"
+            ),
+            Err(e) => tracing::warn!(library = %record.name, error = %e, "library refresh failed"),
+        }
+        result
+    }
+
+    async fn run(&self, record: &LibraryRecord) -> Result<RefreshReport, RefreshError> {
+        let ct = record.collection_type.as_deref().unwrap_or("");
+        let collection_type = CollectionType::parse(ct)
+            .filter(|c| *c != CollectionType::Music)
+            .ok_or_else(|| RefreshError::Unsupported(ct.to_owned()))?;
+        let library = Library {
+            id: record.id,
+            collection_type,
+            paths: record.paths.clone(),
+        };
+
+        let items = tokio::task::spawn_blocking(move || jf_library::scan(&library))
+            .await
+            .map_err(|e| RefreshError::Task(e.to_string()))?
+            .map_err(RefreshError::Scan)?;
+        let scan = self.db.apply_scan(record.id, &items).await?;
+        drop(items);
+
+        let local_updated = self.local_pass(record.id).await?;
+        let (probed, probe_failed) = self.probe_pass(record.id).await?;
+        Ok(RefreshReport {
+            scan,
+            local_updated,
+            probed,
+            probe_failed,
+        })
+    }
+
+    async fn local_pass(&self, library_id: JfId) -> Result<usize, RefreshError> {
+        let targets = self.db.refresh_targets(library_id).await?;
+        let found = tokio::task::spawn_blocking(move || local::local_pass(&targets))
+            .await
+            .map_err(|e| RefreshError::Task(e.to_string()))?;
+        for r in &found {
+            match &r.metadata {
+                Some(m) => {
+                    self.db
+                        .apply_local_metadata(r.id, m, &r.fingerprint)
+                        .await?
+                }
+                None => self.db.set_local_fingerprint(r.id, &r.fingerprint).await?,
+            }
+            self.db.replace_images(r.id, "local", &r.images).await?;
+        }
+        Ok(found.len())
+    }
+
+    async fn probe_pass(&self, library_id: JfId) -> Result<(usize, usize), RefreshError> {
+        let targets = self.db.items_needing_probe(library_id).await?;
+        let mut set = tokio::task::JoinSet::new();
+        for t in targets {
+            let prober = self.prober.clone();
+            set.spawn(async move {
+                let r = prober.probe(std::path::Path::new(&t.path)).await;
+                (t, r)
+            });
+        }
+        let (mut ok, mut failed) = (0, 0);
+        while let Some(joined) = set.join_next().await {
+            let (t, r) = joined.map_err(|e| RefreshError::Task(e.to_string()))?;
+            let Ok(id) = t.id.parse::<JfId>() else {
+                continue;
+            };
+            match r {
+                Ok(info) => {
+                    self.db
+                        .set_media_info(id, &info, t.file_modified_at.as_deref())
+                        .await?;
+                    ok += 1;
+                }
+                Err(e) => {
+                    tracing::warn!(path = %t.path, error = %e, "probe failed");
+                    self.db
+                        .mark_probe_failed(id, t.file_modified_at.as_deref())
+                        .await?;
+                    failed += 1;
+                }
+            }
+        }
+        Ok((ok, failed))
+    }
+
+    /// Refresh all libraries now and then every `interval`, until the
+    /// returned task is aborted.
+    #[must_use]
+    pub fn spawn_periodic(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                this.refresh_all().await;
+            }
+        })
+    }
+}

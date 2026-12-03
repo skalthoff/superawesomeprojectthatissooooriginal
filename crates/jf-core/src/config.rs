@@ -44,6 +44,14 @@ pub struct Config {
     /// the real client. Needed for the remote-access switch to work behind
     /// a proxy such as nginx-proxy-manager.
     pub known_proxies: Vec<IpAddr>,
+    /// The ffmpeg and ffprobe binaries. On kenmore, jellyfin-ffmpeg's
+    /// (`/usr/lib/jellyfin-ffmpeg/ffmpeg`) has the Intel QSV drivers.
+    pub ffmpeg: PathBuf,
+    pub ffprobe: PathBuf,
+    /// How many files to probe at once during a scan.
+    pub probe_concurrency: usize,
+    /// Minutes between automatic scans of every library; 0 turns them off.
+    pub scan_interval_minutes: u64,
 }
 
 impl Default for Config {
@@ -55,6 +63,10 @@ impl Default for Config {
             web_dir: None,
             base_url: String::new(),
             known_proxies: Vec::new(),
+            ffmpeg: PathBuf::from("ffmpeg"),
+            ffprobe: PathBuf::from("ffprobe"),
+            probe_concurrency: 4,
+            scan_interval_minutes: 12 * 60,
         }
     }
 }

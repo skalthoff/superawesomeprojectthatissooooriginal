@@ -10,6 +10,9 @@ jf-core.workspace = true
 jf-naming.workspace = true
 chrono.workspace = true
 tracing.workspace = true
+quick-xml = "0.37"
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
