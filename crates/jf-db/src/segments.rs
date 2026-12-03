@@ -100,7 +100,7 @@ impl Db {
         segments: &[(String, i64, i64)],
         complete: bool,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         sqlx::query("DELETE FROM media_segments WHERE item_id = ? AND provider = ?")
             .bind(item.to_n())
             .bind(provider)

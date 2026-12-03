@@ -75,7 +75,7 @@ pub struct ItemEdit {
 impl Db {
     /// Apply a metadata editor save.
     pub async fn edit_item(&self, id: JfId, e: &ItemEdit) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         let row: Option<(Option<String>,)> =
             sqlx::query_as("SELECT metadata FROM items WHERE id = ?")
                 .bind(id.to_n())

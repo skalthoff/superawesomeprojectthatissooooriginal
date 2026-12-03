@@ -275,16 +275,19 @@ impl Refresher {
         self.running.lock().is_ok_and(|r| !r.is_empty())
     }
 
-    /// Refresh every library, one after another. Failures are logged and
-    /// the next library still runs.
+    /// Refresh every library, one after another, video before music (a
+    /// large music library takes hours to probe the first time, and must
+    /// not hold up shows). Failures are logged and the next library still
+    /// runs.
     pub async fn refresh_all(&self) -> Vec<(JfId, Result<RefreshReport, RefreshError>)> {
-        let libs = match self.db.libraries().await {
+        let mut libs = match self.db.libraries().await {
             Ok(l) => l,
             Err(e) => {
                 tracing::error!(error = %e, "listing libraries");
                 return Vec::new();
             }
         };
+        libs.sort_by_key(|l| refresh_order(l.collection_type.as_deref()));
         let mut out = Vec::new();
         for lib in libs {
             let r = self.refresh_library(lib.id).await;
@@ -464,6 +467,33 @@ impl Refresher {
         Ok(found.iter().map(|r| r.id).collect())
     }
 
+    /// Probe one item now and store what was found, for playback of an
+    /// item the background refresh hasn't reached yet. Returns whether
+    /// media info was stored.
+    ///
+    /// # Errors
+    /// If the database fails.
+    pub async fn probe_now(&self, id: JfId) -> Result<bool, RefreshError> {
+        let Some(t) = self.db.probe_target(id).await? else {
+            return Ok(false);
+        };
+        match self.prober.probe(std::path::Path::new(&t.path)).await {
+            Ok(info) => {
+                self.db
+                    .set_media_info(id, &info, t.file_modified_at.as_deref())
+                    .await?;
+                Ok(true)
+            }
+            Err(e) => {
+                tracing::warn!(path = %t.path, error = %e, "probe before playback failed");
+                self.db
+                    .mark_probe_failed(id, t.file_modified_at.as_deref())
+                    .await?;
+                Ok(false)
+            }
+        }
+    }
+
     async fn probe_pass(&self, library_id: JfId) -> Result<(Vec<JfId>, usize), RefreshError> {
         let targets = self.db.items_needing_probe(library_id).await?;
         let mut set = tokio::task::JoinSet::new();
@@ -512,5 +542,26 @@ impl Refresher {
                 this.refresh_all().await;
             }
         })
+    }
+}
+
+/// Where a library comes in a full refresh: shows first (often never
+/// probed after an import), music (slowest to probe) last.
+fn refresh_order(collection_type: Option<&str>) -> u8 {
+    match collection_type.map(str::to_ascii_lowercase).as_deref() {
+        Some("tvshows") => 0,
+        Some("movies") => 1,
+        Some("music") => 3,
+        _ => 2,
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    #[test]
+    fn shows_first_music_last() {
+        let mut libs = vec![Some("music"), None, Some("movies"), Some("tvshows")];
+        libs.sort_by_key(|c| super::refresh_order(*c));
+        assert_eq!(libs, [Some("tvshows"), Some("movies"), None, Some("music")]);
     }
 }

@@ -70,6 +70,21 @@ impl Db {
         Ok(rows)
     }
 
+    /// One item as a probe target, if it is a media file that wasn't
+    /// probed (or tried) since it last changed.
+    pub async fn probe_target(&self, id: JfId) -> Result<Option<ProbeTarget>> {
+        let row = sqlx::query_as(
+            "SELECT id, path, file_modified_at FROM items
+             WHERE id = ? AND path IS NOT NULL
+               AND kind IN ('Movie', 'Episode', 'Video', 'Trailer', 'Audio')
+               AND (media_probed_at IS NULL OR media_probed_at IS NOT file_modified_at)",
+        )
+        .bind(id.to_n())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
     /// Store a probe result. `probed_at` is the file modification time it
     /// was taken at.
     pub async fn set_media_info(
@@ -122,7 +137,7 @@ impl Db {
         u: &MetadataUpdate,
         fingerprint: Option<&str>,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         let row: Option<(Option<String>, Option<String>)> =
             sqlx::query_as("SELECT metadata, locked_fields FROM items WHERE id = ?")
                 .bind(id.to_n())
@@ -259,7 +274,7 @@ impl Db {
         source: &str,
         images: &[ImageRecord],
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         let others: Vec<StoredImage> = sqlx::query_as(
             "SELECT image_type, idx, path, width, height, blurhash, modified_at, source
              FROM item_images WHERE item_id = ? AND source != ? ORDER BY image_type, idx",

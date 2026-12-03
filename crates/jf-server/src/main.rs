@@ -138,10 +138,14 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             ))
     });
 
-    // Rebuilds only when plays or the library changed since the last build.
+    // Rebuilds only when plays or the library changed since the last
+    // build, and not while a library refresh is still changing items.
+    let refreshing = state.refresher.clone();
     let recommend = state
         .recommender
-        .spawn_periodic(std::time::Duration::from_secs(5 * 60));
+        .spawn_periodic(std::time::Duration::from_secs(15 * 60), move || {
+            refreshing.any_running()
+        });
     // Intro and credits detection, after each library refresh.
     let detector = state.config.detect_segments.then(|| {
         jf_segments::detector::Detector::new(
