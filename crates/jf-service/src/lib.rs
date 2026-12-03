@@ -8,17 +8,25 @@
 //!    only for items whose files changed.
 //! 3. **Probe** new or changed media files with ffprobe for their streams,
 //!    chapters and runtime.
+//! 4. **Remote metadata** (when providers are configured): TMDB,
+//!    MusicBrainz and friends for items never looked up, filling only what
+//!    the earlier passes and the Jellyfin import left empty.
 
 mod local;
+mod remote;
+
+pub use remote::RemoteCounts;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jf_core::id::JfId;
+use jf_db::RemoteMode;
 use jf_db::{Db, DbError, LibraryRecord, ScanStats};
 use jf_library::{CollectionType, Library, ScanError};
 use jf_media::Prober;
+use jf_providers::Providers;
 
 /// Why a refresh did not run or stopped.
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +43,15 @@ pub enum RefreshError {
     Db(#[from] DbError),
     #[error("scan task failed: {0}")]
     Task(String),
+    #[error("a metadata service refused its credentials")]
+    Unauthorized,
+}
+
+fn pass_error(e: remote::PassError) -> RefreshError {
+    match e {
+        remote::PassError::Db(e) => RefreshError::Db(e),
+        remote::PassError::Unauthorized => RefreshError::Unauthorized,
+    }
 }
 
 /// What a refresh did.
@@ -45,6 +62,8 @@ pub struct RefreshReport {
     pub local_updated: usize,
     pub probed: usize,
     pub probe_failed: usize,
+    /// Internet metadata lookups.
+    pub remote: RemoteCounts,
 }
 
 /// Runs library refreshes, one at a time per library. Cheap to clone.
@@ -52,6 +71,7 @@ pub struct RefreshReport {
 pub struct Refresher {
     db: Db,
     prober: Prober,
+    providers: Option<Providers>,
     running: Arc<Mutex<HashSet<JfId>>>,
 }
 
@@ -75,7 +95,93 @@ impl Refresher {
         Self {
             db,
             prober,
+            providers: None,
             running: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    /// Look up internet metadata after each refresh.
+    #[must_use]
+    pub fn with_providers(mut self, providers: Option<Providers>) -> Self {
+        self.providers = providers;
+        self
+    }
+
+    /// Look up internet metadata for one item now, whatever its lookup
+    /// state. With [`RemoteMode::ReplaceAll`], overwrite every unlocked
+    /// field (Jellyfin's "Replace all metadata"). Returns `None` when no
+    /// providers are configured or the item doesn't exist.
+    ///
+    /// # Errors
+    /// If the database fails or a provider refuses its credentials.
+    pub async fn refresh_item_remote(
+        &self,
+        id: JfId,
+        mode: RemoteMode,
+    ) -> Result<Option<RemoteCounts>, RefreshError> {
+        let Some(providers) = &self.providers else {
+            return Ok(None);
+        };
+        let Some(target) = self.db.remote_target(id).await? else {
+            return Ok(None);
+        };
+        let remote = self.remote(providers, mode).await?;
+        remote.one(&target).await.map(Some).map_err(pass_error)
+    }
+
+    async fn remote<'a>(
+        &'a self,
+        providers: &'a Providers,
+        mode: RemoteMode,
+    ) -> Result<remote::Remote<'a>, RefreshError> {
+        let settings = self.db.server_settings("Jellyfin").await?;
+        Ok(remote::Remote {
+            db: &self.db,
+            providers,
+            locale: remote::locale(
+                &settings.preferred_metadata_language,
+                &settings.metadata_country_code,
+            ),
+            mode,
+        })
+    }
+
+    async fn remote_pass(
+        &self,
+        library_id: JfId,
+        collection_type: &str,
+    ) -> Result<RemoteCounts, RefreshError> {
+        let mut counts = RemoteCounts::default();
+        let Some(providers) = &self.providers else {
+            return Ok(counts);
+        };
+        let remote = self.remote(providers, RemoteMode::FillMissing).await?;
+        let targets = self
+            .db
+            .remote_targets(Some(library_id), remote::kinds_for(collection_type))
+            .await?;
+        let mut result = remote.run(targets, &mut counts).await;
+        // Artists known only from tags belong to no library; look them up
+        // after any music library.
+        if result.is_ok() && collection_type == "music" {
+            let artists = self
+                .db
+                .remote_targets(None, &[jf_core::item::ItemKind::MusicArtist])
+                .await?;
+            result = remote.run(artists, &mut counts).await;
+        }
+        match result {
+            Ok(()) => Ok(counts),
+            // A refused key stops the lookups, not the refresh: the scan and
+            // local metadata are already saved, and lookups resume once the
+            // key is fixed.
+            Err(remote::PassError::Unauthorized) => {
+                tracing::error!(
+                    "a metadata service refused its API key; check [metadata] in the config"
+                );
+                Ok(counts)
+            }
+            Err(e) => Err(pass_error(e)),
         }
     }
 
@@ -143,6 +249,9 @@ impl Refresher {
                 local = r.local_updated,
                 probed = r.probed,
                 probe_failed = r.probe_failed,
+                remote_updated = r.remote.updated,
+                remote_not_found = r.remote.not_found,
+                remote_failed = r.remote.failed,
                 "library refreshed"
             ),
             Err(e) => tracing::warn!(library = %record.name, error = %e, "library refresh failed"),
@@ -170,11 +279,13 @@ impl Refresher {
 
         let local_updated = self.local_pass(record.id).await?;
         let (probed, probe_failed) = self.probe_pass(record.id).await?;
+        let remote = self.remote_pass(record.id, ct).await?;
         Ok(RefreshReport {
             scan,
             local_updated,
             probed,
             probe_failed,
+            remote,
         })
     }
 

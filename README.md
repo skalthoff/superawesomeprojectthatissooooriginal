@@ -30,6 +30,7 @@ client work. No libraries or playback yet.
 | `jf-naming` | File and folder name parsing, ported from Jellyfin with its test cases |
 | `jf-library` | Library scanning: folders into movies, series, seasons, episodes and extras, with Jellyfin's item ids; NFO files and local images |
 | `jf-media` | ffprobe now, ffmpeg transcoding later |
+| `jf-providers` | Internet metadata: TMDB, MusicBrainz, Cover Art Archive, Discogs; rate-limited HTTP; artwork downloads |
 | `jf-db` | SQLite schema and queries (sqlx): users, libraries, the item tree, the play-event log |
 | `jf-service` | Background work: scan, read local metadata, probe; periodic rescans |
 | `jf-api` | axum routes matching Jellyfin's paths and JSON |
@@ -50,6 +51,31 @@ Config keys (all optional): `bind` (default `0.0.0.0:8096`), `data_dir`,
 `ffmpeg` and `ffprobe` (binaries; default from `PATH`), `probe_concurrency`
 (files probed at once during a scan, default 4) and `scan_interval_minutes`
 (automatic rescans of every library, default 720; 0 turns them off).
+
+### Internet metadata
+
+New movies and series get metadata and artwork from TMDB; albums and
+artists from MusicBrainz, the Cover Art Archive and (optionally) Discogs.
+Items carried over from Jellyfin keep their metadata, NFO files and images
+next to the media always win, and fields locked in Jellyfin or by an NFO
+`<lockdata>` are never touched. Automatic lookups only fill empty fields.
+
+```toml
+[metadata]
+enabled = true            # false: no internet lookups at all
+tmdb_api_key = "..."      # your own key from themoviedb.org (v3 key or v4 token)
+discogs_token = "..."     # optional, for artist photos and biographies
+musicbrainz = true        # MusicBrainz + Cover Art Archive for music
+max_backdrops = 3
+# image_dir = "/data/metadata/images"   # default: <data_dir>/metadata/images
+```
+
+Keys can come from the environment instead of the file
+(`JELLYFIN_RS_TMDB_API_KEY`, `JELLYFIN_RS_DISCOGS_TOKEN`), so they never
+need to be in a checked-in file or the image. Requests stay under each
+service's rate limit (MusicBrainz: one a second); downloaded artwork is
+kept in `image_dir`, not the cache, because fetching thousands of covers
+again would take hours.
 
 With Docker, the image bundles the official web client:
 

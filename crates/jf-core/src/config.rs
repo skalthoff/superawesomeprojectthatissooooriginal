@@ -52,6 +52,73 @@ pub struct Config {
     pub probe_concurrency: usize,
     /// Minutes between automatic scans of every library; 0 turns them off.
     pub scan_interval_minutes: u64,
+    /// Internet metadata (TMDB, MusicBrainz, ...).
+    pub metadata: MetadataConfig,
+}
+
+/// A credential: kept out of `Debug` output and logs.
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    #[must_use]
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+/// The `[metadata]` section: internet metadata providers.
+///
+/// Credentials can also come from the environment
+/// (`JELLYFIN_RS_TMDB_API_KEY`, `JELLYFIN_RS_DISCOGS_TOKEN`), which wins
+/// over the file, so a key never has to sit in a config file that is
+/// checked in or baked into an image.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MetadataConfig {
+    /// Look up new items on the internet. Off: only NFO files, local
+    /// images and imported metadata are used.
+    pub enabled: bool,
+    /// The server owner's own TMDB API key (v3 key or v4 read token).
+    /// Without it, movies and series get no internet metadata.
+    pub tmdb_api_key: Option<Secret>,
+    /// A Discogs personal access token, for artist photos and biographies.
+    pub discogs_token: Option<Secret>,
+    /// MusicBrainz (and the Cover Art Archive) for albums and artists.
+    pub musicbrainz: bool,
+    /// A MusicBrainz mirror's `/ws/2` URL, instead of musicbrainz.org.
+    pub musicbrainz_url: Option<String>,
+    /// Where downloaded artwork is kept. Default `<data_dir>/metadata/images`.
+    /// It is not a cache: re-downloading 20,000 album covers takes hours.
+    pub image_dir: Option<PathBuf>,
+    /// Backdrops downloaded per movie or series.
+    pub max_backdrops: usize,
+}
+
+impl Default for MetadataConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tmdb_api_key: None,
+            discogs_token: None,
+            musicbrainz: true,
+            musicbrainz_url: None,
+            image_dir: None,
+            max_backdrops: 3,
+        }
+    }
 }
 
 impl Default for Config {
@@ -67,6 +134,7 @@ impl Default for Config {
             ffprobe: PathBuf::from("ffprobe"),
             probe_concurrency: 4,
             scan_interval_minutes: 12 * 60,
+            metadata: MetadataConfig::default(),
         }
     }
 }
@@ -85,6 +153,27 @@ impl Config {
             path: path.to_owned(),
             source,
         })
+    }
+
+    /// Take credentials from the environment, over the file's. `get` reads
+    /// a variable (`std::env::var(..).ok()` in the server).
+    pub fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) {
+        let secret = |name: &str| get(name).filter(|v| !v.trim().is_empty()).map(Secret::new);
+        if let Some(k) = secret("JELLYFIN_RS_TMDB_API_KEY") {
+            self.metadata.tmdb_api_key = Some(k);
+        }
+        if let Some(t) = secret("JELLYFIN_RS_DISCOGS_TOKEN") {
+            self.metadata.discogs_token = Some(t);
+        }
+    }
+
+    /// Where downloaded artwork is kept.
+    #[must_use]
+    pub fn image_dir(&self) -> PathBuf {
+        self.metadata
+            .image_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("metadata").join("images"))
     }
 
     /// Parse configuration from TOML text.
@@ -141,6 +230,27 @@ mod tests {
             c.database_path(),
             PathBuf::from("/var/lib/jellyfin-rs/jellyfin-rs.db")
         );
+    }
+
+    #[test]
+    fn metadata_section_and_env() {
+        let mut c = Config::parse(
+            r#"
+            [metadata]
+            tmdb_api_key = "from-file"
+            max_backdrops = 1
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.metadata.tmdb_api_key, Some(Secret::new("from-file")));
+        assert!(c.metadata.musicbrainz);
+        assert_eq!(c.metadata.max_backdrops, 1);
+        assert!(!format!("{c:?}").contains("from-file"));
+        assert_eq!(c.image_dir(), PathBuf::from("data/metadata/images"));
+
+        c.apply_env(|k| (k == "JELLYFIN_RS_TMDB_API_KEY").then(|| "from-env".to_owned()));
+        assert_eq!(c.metadata.tmdb_api_key, Some(Secret::new("from-env")));
+        assert!(c.metadata.discogs_token.is_none());
     }
 
     #[test]

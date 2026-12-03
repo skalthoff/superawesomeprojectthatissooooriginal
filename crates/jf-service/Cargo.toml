@@ -10,6 +10,7 @@ jf-core.workspace = true
 jf-db.workspace = true
 jf-library.workspace = true
 jf-media.workspace = true
+jf-providers.workspace = true
 chrono.workspace = true
 md-5.workspace = true
 serde_json.workspace = true
@@ -18,7 +19,10 @@ tokio = { workspace = true, features = ["sync", "time", "rt"] }
 tracing.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+serde_json.workspace = true
 tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
 
 [lints]
 workspace = true
