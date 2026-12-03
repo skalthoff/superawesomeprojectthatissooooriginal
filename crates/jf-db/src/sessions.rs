@@ -93,17 +93,32 @@ impl Db {
         })
     }
 
-    /// Look up a session by token and mark it used.
+    /// Look up a session by token and mark it used. Every request does
+    /// this, so it only reads: the time is written at most once a minute,
+    /// in the background, and a request never waits behind a long write
+    /// (a library refresh) for it.
     pub async fn touch_session(&self, token: &str) -> Result<Option<Session>> {
-        let row: Option<SessionRow> = sqlx::query_as(
-            "UPDATE sessions SET last_used_at = ? WHERE token = ?
-             RETURNING token, user_id, device_id, device_name, client, app_version, created_at, last_used_at",
-        )
-        .bind(now())
-        .bind(token)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(Session::from))
+        let Some(mut session) = self.session(token).await? else {
+            return Ok(None);
+        };
+        let now = chrono::Utc::now();
+        if now - session.last_used_at > chrono::TimeDelta::seconds(60) {
+            session.last_used_at = now;
+            let pool = self.pool.clone();
+            let token = token.to_owned();
+            let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+            tokio::spawn(async move {
+                if let Err(e) = sqlx::query("UPDATE sessions SET last_used_at = ? WHERE token = ?")
+                    .bind(stamp)
+                    .bind(token)
+                    .execute(&pool)
+                    .await
+                {
+                    tracing::debug!(error = %e, "marking a session used");
+                }
+            });
+        }
+        Ok(Some(session))
     }
 
     /// A session by token, without marking it used.
