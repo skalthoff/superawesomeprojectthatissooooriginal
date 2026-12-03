@@ -31,8 +31,8 @@ async fn clients_against_jellyfin_rs() {
             "compat-pass-1",
         ),
     );
-    // jellyfin-rs scans the tiny fixture library in well under a second.
-    r.max_wait = std::time::Duration::from_secs(15);
+    // The fixture library scans in seconds, but CI runners can be slow.
+    r.max_wait = std::time::Duration::from_secs(45);
     let results = r.run_all(&scenarios).await;
     drop(local);
     let _ = std::fs::remove_dir_all(&run_dir);

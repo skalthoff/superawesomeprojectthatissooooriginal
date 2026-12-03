@@ -191,8 +191,11 @@ impl Runner {
                 }
             }
             let failed = notes.iter().any(|n| !n.starts_with("warning:"));
-            // Only wait on a route that answers; a 404 will not fix itself.
-            let answered = result.status.is_some_and(|s| (200..300).contains(&s));
+            // Only wait on a route that answers; a 404 will not fix itself,
+            // unless the step says that status is transient.
+            let answered = result
+                .status
+                .is_some_and(|s| (200..300).contains(&s) || step.retry_status.contains(&s));
             if !failed || !answered || Instant::now() >= deadline {
                 result.outcome = if failed { Outcome::Fail } else { Outcome::Pass };
                 result.notes = notes;
