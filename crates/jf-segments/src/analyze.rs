@@ -47,15 +47,25 @@ impl Default for Settings {
     }
 }
 
-/// Segments for each episode of a season, in the order given.
+/// What analysis found for one episode.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EpisodeResult {
+    pub segments: Vec<Segment>,
+    /// False when fingerprinting the episode failed (unreadable file, a
+    /// missing mount, a timeout), so it should be tried again later.
+    pub complete: bool,
+}
+
+/// Results for each episode of a season, in the order given.
 ///
-/// Fingerprinting failures (no audio, unreadable file) only cost that
-/// episode its fingerprint segments; the rest of the season still works.
+/// Fingerprinting failures only cost that episode its fingerprint
+/// segments, and mark it incomplete; the rest of the season still works.
 pub async fn analyze_season(
     fp: &Fingerprinter,
     episodes: &[Episode],
     settings: &Settings,
-) -> Vec<Vec<Segment>> {
+) -> Vec<EpisodeResult> {
+    let mut complete = vec![true; episodes.len()];
     let mut out: Vec<Vec<Segment>> = episodes
         .iter()
         .map(|e| crate::chapters::segments(&e.chapters, e.runtime_ticks))
@@ -90,7 +100,7 @@ pub async fn analyze_season(
             })
             .collect();
         let mut prints: Vec<Option<Vec<u32>>> = Vec::with_capacity(episodes.len());
-        for (e, w) in episodes.iter().zip(&windows) {
+        for (i, (e, w)) in episodes.iter().zip(&windows).enumerate() {
             let Some(w) = w else {
                 prints.push(None);
                 continue;
@@ -99,7 +109,8 @@ pub async fn analyze_season(
                 Ok(p) if !p.is_empty() => prints.push(Some(p)),
                 Ok(_) => prints.push(None),
                 Err(err) => {
-                    tracing::debug!(path = %e.path.display(), error = %err, "fingerprint failed");
+                    tracing::warn!(path = %e.path.display(), error = %err, "fingerprint failed");
+                    complete[i] = false;
                     prints.push(None);
                 }
             }
@@ -165,7 +176,10 @@ pub async fn analyze_season(
     for segs in &mut out {
         segs.sort_by_key(|s| s.start);
     }
-    out
+    out.into_iter()
+        .zip(complete)
+        .map(|(segments, complete)| EpisodeResult { segments, complete })
+        .collect()
 }
 
 #[cfg(test)]
@@ -203,7 +217,9 @@ mod tests {
             .collect();
         let fp = Fingerprinter::new("ffmpeg", Some(&dir.path().join("cache")));
         let got = analyze_season(&fp, &eps, &Settings::default()).await;
-        for (i, (segs, pre)) in got.iter().zip([0.0, 40.0, 60.0]).enumerate() {
+        assert!(got.iter().all(|r| r.complete));
+        for (i, (r, pre)) in got.iter().zip([0.0, 40.0, 60.0]).enumerate() {
+            let segs = &r.segments;
             let intro = segs
                 .iter()
                 .find(|s| s.kind == SegmentKind::Intro)
@@ -214,7 +230,7 @@ mod tests {
         }
         // Credits from 555 s; the 5 s scene after them is close enough to
         // the end that they run to the end.
-        for segs in &got {
+        for segs in got.iter().map(|r| &r.segments) {
             let outro = segs.iter().find(|s| s.kind == SegmentKind::Outro).unwrap();
             assert!((seconds(outro.start) - 555.0).abs() < 3.0, "{segs:?}");
             assert_eq!(outro.end, 600 * TICKS_PER_SECOND);
