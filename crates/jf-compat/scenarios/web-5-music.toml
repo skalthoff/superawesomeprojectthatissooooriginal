@@ -16,7 +16,8 @@ expect = { min_items = { Items = 1 }, equals = { "Items.0.AlbumArtist" = "Test A
 [[step]]
 name = "album artists tab"
 req = "GET /Artists/AlbumArtists?SortBy=SortName&SortOrder=Ascending&Recursive=true&Fields=PrimaryImageAspectRatio,SortName&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Banner,Thumb&StartIndex=0&ParentId=${music_view}&Limit=100&userId=${user_id}"
-expect = { min_items = { Items = 1 }, equals = { "Items.0.Name" = "Test Artist" } }
+# No name check: with internet access Jellyfin renames the artist from MusicBrainz.
+expect = { min_items = { Items = 1 } }
 
 [[step]]
 name = "artists tab"
