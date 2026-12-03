@@ -80,6 +80,16 @@ async fn data_dto(state: &AppState, v: &Viewer, id: JfId) -> ApiResult<Json<Valu
     Ok(Json(user_data_dto(&item, d.get(&id), counts.as_ref())))
 }
 
+/// The item's user data after a change, also pushed to the user's other
+/// devices.
+async fn changed(state: &AppState, v: &Viewer, id: JfId) -> ApiResult<Json<Value>> {
+    let dto = data_dto(state, v, id).await?;
+    if let Some(user) = v.user {
+        state.hub.user_data_changed(user, dto.0.clone()).await;
+    }
+    Ok(dto)
+}
+
 async fn set_played(
     state: &AppState,
     v: &Viewer,
@@ -94,7 +104,7 @@ async fn set_played(
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|t| t.with_timezone(&chrono::Utc));
     state.db.set_played(user, id, played, at).await?;
-    data_dto(state, v, id).await
+    changed(state, v, id).await
 }
 
 async fn mark_played(
@@ -160,7 +170,7 @@ async fn set_favorite(
         None,
     )
     .await;
-    data_dto(state, v, id).await
+    changed(state, v, id).await
 }
 
 async fn favorite(
@@ -211,7 +221,7 @@ async fn set_rating(
     visible_item(state, v, id).await?;
     let rating = likes.map(|l| if l { 10.0 } else { 0.0 });
     state.db.set_rating(user, id, rating).await?;
-    data_dto(state, v, id).await
+    changed(state, v, id).await
 }
 
 async fn rate(
@@ -320,7 +330,7 @@ async fn update_user_data(
         d.playback_position_ticks = p.max(0);
     }
     state.db.put_user_data(user, id, &d).await?;
-    data_dto(state, v, id).await
+    changed(state, v, id).await
 }
 
 async fn post_user_data(
@@ -489,6 +499,8 @@ async fn stopped(
             PlayEventKind::Stop
         };
         log_event(&s, &auth, user, item, kind, Some(&r)).await;
+        let v = viewer(&auth, None)?;
+        let _ = changed(&s, &v, item).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
