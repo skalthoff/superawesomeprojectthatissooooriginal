@@ -555,3 +555,99 @@ async fn playback_info_ranges_and_subtitles() {
         assert!(body.starts_with("WEBVTT") && body.contains(text), "{body}");
     }
 }
+
+#[tokio::test]
+async fn collections_group_movies_and_show_as_a_view() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    touch(m, "movies/Aliens (1986)/Aliens (1986).mkv");
+    touch(m, "movies/Heat (1995)/Heat (1995).mkv");
+    let h = Harness::new().await;
+    let path = m.join("movies").to_string_lossy().replace('/', "%2F");
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Library/VirtualFolders?collectionType=movies&name=Movies&paths={path}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let lib = h.get("/Library/VirtualFolders").await[0]["ItemId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+    let movies = h
+        .get("/Items?Recursive=true&IncludeItemTypes=Movie&SortBy=SortName")
+        .await;
+    let id = |i: usize| movies["Items"][i]["Id"].as_str().unwrap().to_owned();
+    let (alien, aliens) = (id(0), id(1));
+
+    // No collections yet: no Collections view.
+    assert_eq!(names(&h.get("/UserViews").await), ["Movies"]);
+
+    let (st, created) = h
+        .call(
+            "POST",
+            &format!("/Collections?Name=Alien%20Collection&Ids={aliens},{alien}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{created}");
+    let c = created["Id"].as_str().unwrap().to_owned();
+
+    let views = h.get("/UserViews?Fields=ChildCount").await;
+    assert_eq!(names(&views), ["Movies", "Collections"]);
+    assert_eq!(views["Items"][1]["CollectionType"], "boxsets");
+    // Library management still lists only real libraries.
+    assert_eq!(names(&h.get("/Library/MediaFolders").await), ["Movies"]);
+
+    let folder = views["Items"][1]["Id"].as_str().unwrap().to_owned();
+    let sets = h
+        .get(&format!(
+            "/Items?ParentId={folder}&Recursive=true&IncludeItemTypes=BoxSet&Fields=ChildCount"
+        ))
+        .await;
+    assert_eq!(names(&sets), ["Alien Collection"]);
+    assert_eq!(sets["Items"][0]["Type"], "BoxSet");
+    assert_eq!(sets["Items"][0]["ChildCount"], 2);
+
+    let members = h
+        .get(&format!("/Items?ParentId={c}&SortBy=ProductionYear"))
+        .await;
+    assert_eq!(names(&members), ["Alien", "Aliens"]);
+
+    let (st, _) = h
+        .call(
+            "DELETE",
+            &format!("/Collections/{c}/Items?Ids={alien}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Collections/{c}/Items?Ids={}", id(2)),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let members = h.get(&format!("/Items?ParentId={c}&SortBy=SortName")).await;
+    assert_eq!(names(&members), ["Aliens", "Heat"]);
+
+    // A movie isn't a collection.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Collections/{alien}/Items?Ids={aliens}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}

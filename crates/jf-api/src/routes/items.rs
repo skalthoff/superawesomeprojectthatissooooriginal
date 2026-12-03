@@ -284,13 +284,21 @@ async fn user_item(
 }
 
 /// The user's libraries as `CollectionFolder` items.
-async fn view_items(state: &AppState, v: &Viewer) -> ApiResult<Vec<Item>> {
+async fn view_items(state: &AppState, v: &Viewer, collections: bool) -> ApiResult<Vec<Item>> {
     let libs = state.db.libraries().await?;
-    let ids: Vec<JfId> = libs
+    let mut ids: Vec<JfId> = libs
         .iter()
         .map(|l| l.id)
         .filter(|id| v.libraries.as_ref().is_none_or(|a| a.contains(id)))
         .collect();
+    // Collections show as their own view once there are any.
+    let folder = jf_db::collections_folder_id();
+    if collections
+        && v.libraries.as_ref().is_none_or(|a| a.contains(&folder))
+        && state.db.has_collections().await?
+    {
+        ids.push(folder);
+    }
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -307,7 +315,16 @@ async fn view_items(state: &AppState, v: &Viewer) -> ApiResult<Vec<Item>> {
 }
 
 async fn views_result(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Value>> {
-    let items = view_items(state, v).await?;
+    views_with(state, v, q, true).await
+}
+
+async fn views_with(
+    state: &AppState,
+    v: &Viewer,
+    q: &Q,
+    collections: bool,
+) -> ApiResult<Json<Value>> {
+    let items = view_items(state, v, collections).await?;
     let total = items.len() as u64;
     let mut opts = DtoOptions::from_query(q, v.is_admin);
     opts.fields.insert("childcount".into());
@@ -336,7 +353,8 @@ async fn media_folders(
     q: Q,
 ) -> ApiResult<Json<Value>> {
     let v = viewer(&auth, None)?;
-    views_result(&state, &v, &q).await
+    // Only real libraries here; this feeds library management screens.
+    views_with(&state, &v, &q, false).await
 }
 
 /// Recently added: newest first, episodes grouped under their series.

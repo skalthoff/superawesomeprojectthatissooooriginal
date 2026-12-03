@@ -278,7 +278,12 @@ impl ItemQuery {
         }
         if let Some(p) = parent {
             push_where(q, &mut first);
-            if !self.recursive {
+            if p.kind == ItemKind::BoxSet {
+                // A collection's children are its members.
+                q.push("i.id IN (SELECT item_id FROM collection_items WHERE collection_id = ")
+                    .push_bind(p.id.to_n())
+                    .push(")");
+            } else if !self.recursive {
                 q.push("i.parent_id = ").push_bind(p.id.to_n());
             } else {
                 match p.kind {

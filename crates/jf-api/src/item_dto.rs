@@ -407,7 +407,10 @@ pub async fn item_dtos(
             v["PrimaryImageAspectRatio"] = a.into();
         }
 
-        if item.kind == ItemKind::CollectionFolder {
+        if item.id == jf_db::collections_folder_id() {
+            v["Type"] = "ManualCollectionsFolder".into();
+            v["CollectionType"] = "boxsets".into();
+        } else if item.kind == ItemKind::CollectionFolder {
             v["CollectionType"] = libraries.get(&item.id).cloned().flatten().into();
         }
 
@@ -474,7 +477,12 @@ pub async fn item_dtos(
             ItemKind::CollectionFolder | ItemKind::Folder | ItemKind::BoxSet
         ) && (opts.has("ChildCount") || opts.all)
         {
-            v["ChildCount"] = state.db.child_count(item.id).await?.into();
+            v["ChildCount"] = if item.kind == ItemKind::BoxSet {
+                state.db.collection_size(item.id).await?
+            } else {
+                state.db.child_count(item.id).await?
+            }
+            .into();
         }
         if user.is_some() && opts.user_data {
             v["UserData"] = user_data_dto(item, user_data.get(&item.id), c);
