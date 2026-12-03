@@ -292,10 +292,15 @@ async fn imports_users_libraries_metadata_and_history() {
             "INSERT INTO Users (Id, Username, SubtitleMode, SyncPlayAccess)
                VALUES ('{}', 'Bob', 0, 0), ('{}', 'carol', 0, 0);
              INSERT INTO UserData (ItemId, UserId, CustomDataKey, IsFavorite, PlayCount, Played,
-               PlaybackPositionTicks) VALUES ('{}', '{}', 'k', 1, 12, 1, 0)",
+               PlaybackPositionTicks) VALUES ('{}', '{}', 'k', 1, 12, 1, 0);
+             INSERT INTO UserData (ItemId, UserId, CustomDataKey, LastPlayedDate,
+               PlaybackPositionTicks, SubtitleStreamIndex, Played, PlayCount, IsFavorite)
+               VALUES ('{}', '{}', 'k', '2026-01-01 00:00:00', 0, 3, 0, 0, 0)",
             g(bob_music),
             g(carol),
             g(song),
+            g(bob_music),
+            g(movie),
             g(bob_music)
         )
         .as_str(),
@@ -307,6 +312,32 @@ async fn imports_users_libraries_metadata_and_history() {
     let db = Db::open_in_memory().await.unwrap();
     let refresher = Refresher::new(db.clone(), Prober::new("ffprobe", 1));
     let image_dir = tmp.path().join("images");
+
+    // A wrong path for the second server fails before anything is written,
+    // so the import can be retried.
+    let bad = import(
+        &db,
+        &refresher,
+        &[
+            Source {
+                config_dir: cfg.clone(),
+                config_prefix: "/config".into(),
+                label: "video".into(),
+            },
+            Source {
+                config_dir: tmp.path().join("nowhere"),
+                config_prefix: "/config".into(),
+                label: "music".into(),
+            },
+        ],
+        &Options {
+            scan: true,
+            image_dir: image_dir.clone(),
+        },
+    )
+    .await;
+    assert!(bad.is_err());
+    assert_eq!(db.user_count().await.unwrap(), 0);
     let reports = import(
         &db,
         &refresher,
@@ -404,7 +435,14 @@ async fn imports_users_libraries_metadata_and_history() {
     assert!(d[&movie].played && d[&movie].is_favorite && d[&movie].play_count == 2);
     assert!(d[&gone].played);
     let d = db.user_data(bob, &[movie, song]).await.unwrap();
+    // The music server's older row for the movie doesn't erase the newer
+    // resume point, but fills in the subtitle choice the video server lacked.
     assert_eq!(d[&movie].playback_position_ticks, 9_000_000_000);
+    assert_eq!(d[&movie].subtitle_stream_index, Some(3));
+    assert_eq!(
+        d[&movie].last_played_at.unwrap().to_rfc3339(),
+        "2026-11-02T21:00:00+00:00"
+    );
     assert!(
         d[&song].is_favorite && d[&song].play_count == 12,
         "music history joins bob"

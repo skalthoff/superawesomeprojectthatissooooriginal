@@ -94,9 +94,14 @@ pub async fn import(
     if db.user_count().await? > 0 {
         return Err(ImportError::NotEmpty);
     }
-    let mut out = Vec::new();
+    // Open every source before writing anything, so a wrong path or an
+    // unreadable database fails while the target is still empty.
+    let mut opened = Vec::new();
     for src in sources {
-        let old = OldServer::open(&src.config_dir).await?;
+        opened.push(OldServer::open(&src.config_dir).await?);
+    }
+    let mut out = Vec::new();
+    for (src, old) in sources.iter().zip(opened) {
         let report = import_one(db, refresher, &old, src, opts).await?;
         tracing::info!(source = %src.label, ?report, "imported");
         out.push((src.label.clone(), report));
@@ -299,6 +304,21 @@ async fn import_one(
             d.played |= prev.played;
             d.play_count = d.play_count.max(prev.play_count);
             d.is_favorite |= prev.is_favorite;
+            // Playback state comes from whichever server saw it last; the
+            // other fills in what that one doesn't have.
+            let (new, old) = if prev.last_played_at > d.last_played_at {
+                (prev.clone(), d.clone())
+            } else {
+                (d.clone(), prev.clone())
+            };
+            d.playback_position_ticks = if new.playback_position_ticks != 0 {
+                new.playback_position_ticks
+            } else {
+                old.playback_position_ticks
+            };
+            d.rating = new.rating.or(old.rating);
+            d.audio_stream_index = new.audio_stream_index.or(old.audio_stream_index);
+            d.subtitle_stream_index = new.subtitle_stream_index.or(old.subtitle_stream_index);
             d.last_played_at = d.last_played_at.max(prev.last_played_at);
         }
         db.put_user_data(*user, *item, &d).await?;
