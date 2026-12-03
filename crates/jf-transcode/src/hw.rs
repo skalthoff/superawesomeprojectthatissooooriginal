@@ -13,7 +13,7 @@ use std::time::Duration;
 use jf_core::config::{HwAccel, TonemapMethod, Transcoding};
 use tokio::process::Command;
 
-use crate::command::{Accel, CpuTonemap, GpuTonemap, QsvMap, Toolbox};
+use crate::command::{Accel, CpuTonemap, GpuTonemap, QsvMap, Toolbox, VaapiSdr};
 use crate::decision::EncoderSupport;
 
 /// What this machine can do.
@@ -41,6 +41,7 @@ impl Hardware {
                 gpu_tonemap: None,
                 cpu_tonemap,
                 qsv_map: None,
+                vaapi_sdr: VaapiSdr::default(),
             },
             notes: Vec::new(),
         }
@@ -200,46 +201,15 @@ async fn trial_clip(ffmpeg: &Path) -> Option<PathBuf> {
     trial(ffmpeg, &a).await.ok().map(|()| path)
 }
 
-/// Decode `clip` on the GPU and encode it with `encoder` through the
-/// same filters a full-GPU SDR transcode uses, at the same size (the
-/// case that broke on the Arc).
-async fn try_full_gpu(
-    ffmpeg: &Path,
-    render: &str,
-    clip: &Path,
-    accel: Accel,
-    map: Option<QsvMap>,
-    encoder: &str,
-) -> Result<(), String> {
-    let mut a = match accel {
-        Accel::Qsv => qsv_devices(render),
-        Accel::Vaapi => vaapi_devices(render),
-    };
-    a.extend(s(&[
-        "-hwaccel",
-        "vaapi",
-        "-hwaccel_output_format",
-        "vaapi",
-        "-hwaccel_device",
-        "va",
-        "-i",
-    ]));
-    a.push(clip.to_string_lossy().into_owned());
-    let mut vf = vec!["scale_vaapi=w=1920:h=1080:format=nv12:out_range=tv:extra_hw_frames=24"];
-    if let Some(m) = map {
-        vf.extend(m.filters());
-    }
-    a.extend(s(&["-vf", &vf.join(","), "-c:v", encoder]));
-    if encoder.ends_with("_qsv") {
-        a.extend(s(&["-preset", "veryfast", "-look_ahead", "0"]));
-    }
-    a.extend(s(&["-b:v", "3000000", "-f", "null", "-"]));
-    trial(ffmpeg, &a).await
-}
-
 /// Run the real segment command, full GPU at 1080p, on `clip`: the
 /// same arguments a transcode would use, so a pass here is a pass there.
-async fn try_transcode(ffmpeg: &Path, clip: &Path, tb: &Toolbox) -> Result<(), String> {
+async fn try_transcode(
+    ffmpeg: &Path,
+    clip: &Path,
+    tb: &Toolbox,
+    accel: Accel,
+    codec: crate::types::VideoCodec,
+) -> Result<(), String> {
     use crate::command::{EncodeSpec, Tier, VideoIn, VideoOut};
     use crate::ladder::Level;
     use crate::segments::Layout;
@@ -258,9 +228,13 @@ async fn try_transcode(ffmpeg: &Path, clip: &Path, tb: &Toolbox) -> Result<(), S
         },
         audio_index: None,
         layout: Layout::new(1.0, Some(23.976), 3.0),
-        container: SegmentContainer::Ts,
+        container: if codec == VideoCodec::H264 {
+            SegmentContainer::Ts
+        } else {
+            SegmentContainer::Mp4
+        },
         video_out: VideoOut::Encode {
-            codec: VideoCodec::H264,
+            codec,
             hdr: HdrHandling::Sdr,
             level: Level {
                 width: 1920,
@@ -272,14 +246,15 @@ async fn try_transcode(ffmpeg: &Path, clip: &Path, tb: &Toolbox) -> Result<(), S
         burn_in: None,
     };
     let dir = std::env::temp_dir().join(format!(
-        "jf-hw-trial-{}-{:?}",
+        "jf-hw-trial-{}-{accel:?}-{:?}-{}",
         std::process::id(),
-        tb.qsv_map
+        tb.qsv_map,
+        codec.name()
     ));
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| e.to_string())?;
-    let args: Vec<String> = crate::command::build(&spec, Tier::Gpu(Accel::Qsv), tb, 0, &dir)
+    let args: Vec<String> = crate::command::build(&spec, Tier::Gpu(accel), tb, 0, &dir)
         .into_iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
@@ -369,7 +344,15 @@ pub async fn detect(ffmpeg: &Path, cfg: &Transcoding) -> Hardware {
                 for m in [QsvMap::Derive, QsvMap::Reverse] {
                     let mut tb = hw.toolbox.clone();
                     tb.qsv_map = Some(m);
-                    match try_transcode(ffmpeg, &clip, &tb).await {
+                    match try_transcode(
+                        ffmpeg,
+                        &clip,
+                        &tb,
+                        Accel::Qsv,
+                        crate::types::VideoCodec::H264,
+                    )
+                    .await
+                    {
                         Ok(()) => {
                             hw.notes.push(format!(
                                 "full GPU (VA-API decode, QSV encode, {m:?} map): ok"
@@ -383,16 +366,33 @@ pub async fn detect(ffmpeg: &Path, cfg: &Transcoding) -> Hardware {
                     }
                 }
                 if hw.toolbox.qsv_map.is_none() {
-                    // For the record: does the same chain work with
-                    // the VA-API encoder?
-                    let r = try_full_gpu(ffmpeg, &render, &clip, Accel::Vaapi, None, "h264_vaapi")
-                        .await;
-                    hw.notes.push(format!(
-                        "full GPU (VA-API decode and encode): {}",
-                        r.err().map_or("ok".into(), |e| format!("failed: {e}"))
-                    ));
-                    hw.notes
-                        .push("SDR video is decoded on the CPU and encoded on the GPU".into());
+                    // Next best for SDR: keep the whole chain in VA-API.
+                    use crate::types::VideoCodec;
+                    let mut sup = VaapiSdr::default();
+                    for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
+                        let name = format!("{}_vaapi", codec.name());
+                        if !encoders.contains(&name) {
+                            continue;
+                        }
+                        let r =
+                            try_transcode(ffmpeg, &clip, &hw.toolbox, Accel::Vaapi, codec).await;
+                        let ok = r.is_ok();
+                        hw.notes.push(format!(
+                            "full GPU (VA-API decode, {name}): {}",
+                            r.err().map_or("ok".into(), |e| format!("failed: {e}"))
+                        ));
+                        match codec {
+                            VideoCodec::H264 => sup.h264 = ok,
+                            VideoCodec::Hevc => sup.hevc = ok,
+                            VideoCodec::Av1 => sup.av1 = ok,
+                        }
+                    }
+                    hw.toolbox.vaapi_sdr = sup;
+                    hw.notes.push(if sup.any() {
+                        "SDR video stays on the GPU through VA-API where it can; the rest is decoded on the CPU".into()
+                    } else {
+                        "SDR video is decoded on the CPU and encoded on the GPU".into()
+                    });
                 }
                 let _ = tokio::fs::remove_file(&clip).await;
             }
