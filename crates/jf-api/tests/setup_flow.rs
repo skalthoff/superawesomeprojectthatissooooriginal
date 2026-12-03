@@ -211,3 +211,15 @@ async fn unknown_routes_404() {
     let (st, _) = h.call("GET", "/Nope", None, None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn health_needs_no_auth() {
+    let h = Harness::new().await;
+    for path in ["/health", "/Health"] {
+        let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let resp = h.svc.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"Healthy");
+    }
+}

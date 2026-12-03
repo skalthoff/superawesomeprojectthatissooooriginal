@@ -78,12 +78,24 @@ service's rate limit (MusicBrainz: one a second); downloaded artwork is
 kept in `image_dir`, not the cache, because fetching thousands of covers
 again would take hours.
 
-With Docker, the image bundles the official web client:
+`jellyfin-rs healthcheck` asks a running server's `/health` endpoint whether
+it is up (exit 0 or 1); the Docker image uses it as its HEALTHCHECK.
+
+### Docker
+
+CI builds the image on every PR and publishes it from `main` as
+`ghcr.io/skalthoff/jellyfin-rs:edge` (plus `sha-<commit>`, and version tags
+from `v*` git tags). It bundles the official web client, jellyfin-ffmpeg
+(with Intel's iHD VAAPI driver and libvpl for QSV) and Intel's OpenCL
+runtime for HDR tone mapping on Arc GPUs, and runs as an unprivileged user.
 
 ```sh
 docker build -t jellyfin-rs .
-docker compose -f deploy/compose.kenmore.yml up -d   # serves on :8097
+deploy/smoke-test.sh jellyfin-rs      # what CI checks, no GPU needed
 ```
+
+The kenmore deployment (compose file, config, and the trial, changeover and
+rollback runbook) is in [`deploy/kenmore/`](deploy/kenmore/RUNBOOK.md).
 
 ## Recommendations-ready data
 
