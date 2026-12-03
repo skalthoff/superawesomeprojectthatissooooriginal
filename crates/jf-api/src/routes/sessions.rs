@@ -1,0 +1,106 @@
+//! `GET /Sessions` and client capability reports.
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::Value;
+
+use crate::auth::Authed;
+use crate::dto::session_dto;
+use crate::error::ApiResult;
+use crate::item_dto::{DtoOptions, item_dtos};
+use crate::query::Q;
+use crate::state::AppState;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/sessions", get(sessions))
+        .route("/sessions/capabilities", post(capabilities))
+        .route("/sessions/capabilities/full", post(full_capabilities))
+}
+
+async fn sessions(State(s): State<AppState>, auth: Authed, q: Q) -> ApiResult<Json<Value>> {
+    let window = q.int::<i64>("ActiveWithinSeconds").unwrap_or(15 * 60);
+    let since = chrono::Utc::now() - chrono::Duration::seconds(window);
+    let settings = s.settings().await;
+    let mut out = Vec::new();
+    for session in s.db.sessions_since(since).await? {
+        // Non-admins only see their own sessions.
+        if !auth.is_admin() && Some(session.user_id) != auth.user_id() {
+            continue;
+        }
+        if let Some(d) = q.str("DeviceId")
+            && d != session.device_id
+        {
+            continue;
+        }
+        let Some(user) = s.db.user_by_id(session.user_id).await? else {
+            continue;
+        };
+        let mut v = session_dto(&session, &user, &settings);
+        if let Some(live) = s.sessions.get(&session.token).await {
+            if !live.capabilities.is_null() {
+                v["Capabilities"] = live.capabilities.clone();
+                for k in [
+                    "PlayableMediaTypes",
+                    "SupportedCommands",
+                    "SupportsMediaControl",
+                ] {
+                    if let Some(x) = live.capabilities.get(k) {
+                        v[k] = x.clone();
+                    }
+                }
+            }
+            if let Some(p) = live.playing
+                && let Some(item) = s.db.item(p.item_id).await?
+            {
+                let dto = item_dtos(
+                    &s,
+                    Some(user.id),
+                    std::slice::from_ref(&item),
+                    &DtoOptions::default(),
+                )
+                .await?;
+                v["NowPlayingItem"] = dto.into_iter().next().unwrap_or_default();
+                v["PlayState"] = serde_json::json!({
+                    "PositionTicks": p.position_ticks,
+                    "CanSeek": true,
+                    "IsPaused": p.is_paused,
+                    "IsMuted": false,
+                    "MediaSourceId": p.media_source_id,
+                    "AudioStreamIndex": p.audio_stream_index,
+                    "SubtitleStreamIndex": p.subtitle_stream_index,
+                    "PlayMethod": "DirectPlay",
+                    "RepeatMode": "RepeatNone",
+                    "PlaybackOrder": "Default",
+                    "PlaySessionId": p.play_session_id,
+                });
+            }
+        }
+        out.push(v);
+    }
+    Ok(Json(Value::Array(out)))
+}
+
+async fn capabilities(State(s): State<AppState>, auth: Authed, q: Q) -> StatusCode {
+    let caps = serde_json::json!({
+        "PlayableMediaTypes": q.list("PlayableMediaTypes"),
+        "SupportedCommands": q.list("SupportedCommands"),
+        "SupportsMediaControl": q.bool("SupportsMediaControl").unwrap_or(false),
+        "SupportsPersistentIdentifier": q.bool("SupportsPersistentIdentifier").unwrap_or(true),
+    });
+    s.sessions.set_capabilities(&auth, caps).await;
+    StatusCode::NO_CONTENT
+}
+
+async fn full_capabilities(
+    State(s): State<AppState>,
+    auth: Authed,
+    body: Option<Json<Value>>,
+) -> StatusCode {
+    if let Some(Json(caps)) = body {
+        s.sessions.set_capabilities(&auth, caps).await;
+    }
+    StatusCode::NO_CONTENT
+}

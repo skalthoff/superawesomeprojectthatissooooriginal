@@ -17,6 +17,8 @@ pub struct AppState {
     pub started: Instant,
     /// Library scans and metadata refreshes.
     pub refresher: Refresher,
+    /// What each device is playing now.
+    pub sessions: crate::live::LiveSessions,
 }
 
 impl AppState {
@@ -39,6 +41,7 @@ impl AppState {
         }
         Ok(Self {
             refresher: Refresher::new(db.clone(), prober).with_providers(providers),
+            sessions: crate::live::LiveSessions::default(),
             db,
             config: Arc::new(config),
             settings: Arc::new(RwLock::new(settings)),

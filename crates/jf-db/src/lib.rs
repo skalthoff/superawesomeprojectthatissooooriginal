@@ -3,6 +3,7 @@
 //! All SQL lives in this crate. Callers get typed functions, never a raw
 //! connection, so the schema can change without touching the API layer.
 
+mod import;
 mod items;
 mod libraries;
 mod play_events;
@@ -10,6 +11,7 @@ mod refresh;
 mod remote;
 mod sessions;
 mod settings;
+mod user_data;
 mod users;
 
 use std::path::Path;
@@ -19,6 +21,7 @@ use std::time::Duration;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
+pub use import::{ImportedSession, ImportedUser};
 pub use items::{Item, ItemQuery, ItemSort};
 pub use libraries::{LibraryRecord, ScanStats, library_id_for_name};
 pub use play_events::{PlayEvent, PlayEventKind};
@@ -26,6 +29,10 @@ pub use refresh::{ImageRecord, MetadataUpdate, ProbeTarget, RefreshTarget, Store
 pub use remote::{RemoteMode, RemoteStatus, RemoteTarget};
 pub use sessions::{NewSession, Session};
 pub use settings::ServerSettings;
+pub use user_data::{
+    EpisodeCounts, MAX_RESUME_PCT, MIN_RESUME_DURATION_SECONDS, MIN_RESUME_PCT, PlaybackStop,
+    UserData,
+};
 pub use users::User;
 
 /// Errors from the storage layer.
