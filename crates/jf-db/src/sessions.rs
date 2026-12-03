@@ -102,19 +102,28 @@ impl Db {
             return Ok(None);
         };
         let now = chrono::Utc::now();
-        if now - session.last_used_at > chrono::TimeDelta::seconds(60) {
+        let due = now - session.last_used_at > chrono::TimeDelta::seconds(60)
+            && self
+                .touching
+                .lock()
+                .is_ok_and(|mut t| t.insert(token.to_owned()));
+        if due {
             session.last_used_at = now;
             let pool = self.pool.clone();
+            let touching = self.touching.clone();
             let token = token.to_owned();
             let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
             tokio::spawn(async move {
                 if let Err(e) = sqlx::query("UPDATE sessions SET last_used_at = ? WHERE token = ?")
                     .bind(stamp)
-                    .bind(token)
+                    .bind(&token)
                     .execute(&pool)
                     .await
                 {
                     tracing::debug!(error = %e, "marking a session used");
+                }
+                if let Ok(mut t) = touching.lock() {
+                    t.remove(&token);
                 }
             });
         }
