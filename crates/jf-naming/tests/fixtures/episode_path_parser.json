@@ -1,0 +1,165 @@
+{
+ "ParseEpisodesCorrectly": [
+  [
+   "/media/Foo/Foo-S01E01",
+   true,
+   "Foo",
+   1,
+   1
+  ],
+  [
+   "/media/Foo - S04E011",
+   true,
+   "Foo",
+   4,
+   11
+  ],
+  [
+   "/media/Foo/Foo s01x01",
+   true,
+   "Foo",
+   1,
+   1
+  ],
+  [
+   "/media/Foo (2019)/Season 4/Foo (2019).S04E03",
+   true,
+   "Foo (2019)",
+   4,
+   3
+  ],
+  [
+   "D:\\media\\Foo\\Foo-S01E01",
+   true,
+   "Foo",
+   1,
+   1
+  ],
+  [
+   "D:\\media\\Foo - S04E011",
+   true,
+   "Foo",
+   4,
+   11
+  ],
+  [
+   "D:\\media\\Foo\\Foo s01x01",
+   true,
+   "Foo",
+   1,
+   1
+  ],
+  [
+   "D:\\media\\Foo (2019)\\Season 4\\Foo (2019).S04E03",
+   true,
+   "Foo (2019)",
+   4,
+   3
+  ],
+  [
+   "/Season 2/Elementary - 02x03-04-15 - Ep Name.mp4",
+   false,
+   "Elementary",
+   2,
+   3
+  ],
+  [
+   "/Season 1/seriesname S01E02 blah.avi",
+   false,
+   "seriesname",
+   1,
+   2
+  ],
+  [
+   "/Running Man/Running Man S2017E368.mkv",
+   false,
+   "Running Man",
+   2017,
+   368
+  ],
+  [
+   "/Season 1/seriesname 01x02 blah.avi",
+   false,
+   "seriesname",
+   1,
+   2
+  ],
+  [
+   "/Season 25/The Simpsons.S25E09.Steal this episode.mp4",
+   false,
+   "The Simpsons",
+   25,
+   9
+  ],
+  [
+   "/Season 1/seriesname S01x02 blah.avi",
+   false,
+   "seriesname",
+   1,
+   2
+  ],
+  [
+   "/Season 2/Elementary - 02x03 - 02x04 - 02x15 - Ep Name.mp4",
+   false,
+   "Elementary",
+   2,
+   3
+  ],
+  [
+   "/Season 1/seriesname S01xE02 blah.avi",
+   false,
+   "seriesname",
+   1,
+   2
+  ],
+  [
+   "/Season 02/Elementary - 02x03 - x04 - x15 - Ep Name.mp4",
+   false,
+   "Elementary",
+   2,
+   3
+  ],
+  [
+   "/Season 02/Elementary - 02x03x04x15 - Ep Name.mp4",
+   false,
+   "Elementary",
+   2,
+   3
+  ],
+  [
+   "/Season 02/Elementary - 02x03-E15 - Ep Name.mp4",
+   false,
+   "Elementary",
+   2,
+   3
+  ],
+  [
+   "/Season 1/Elementary - S01E23-E24-E26 - The Woman.mp4",
+   false,
+   "Elementary",
+   1,
+   23
+  ],
+  [
+   "/The Wonder Years/The.Wonder.Years.S04.PDTV.x264-JCH/The Wonder Years s04e07 Christmas Party NTSC PDTV.avi",
+   false,
+   "The Wonder Years",
+   4,
+   7
+  ],
+  [
+   "/The.Sopranos/Season 3/The Sopranos Season 3 Episode 09 - The Telltale Moozadell.avi",
+   false,
+   "The Sopranos",
+   3,
+   9
+  ]
+ ],
+ "EpisodePathParserTest_DifferentExpressionsParameters": [
+  [
+   "/test/01-03.avi",
+   true,
+   true
+  ]
+ ]
+}

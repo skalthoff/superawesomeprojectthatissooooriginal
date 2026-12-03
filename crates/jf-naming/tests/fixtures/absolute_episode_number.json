@@ -1,0 +1,32 @@
+{
+ "GetEpisodeNumberFromFileTest": [
+  [
+   "The Simpsons/12.avi",
+   12
+  ],
+  [
+   "The Simpsons/The Simpsons 12.avi",
+   12
+  ],
+  [
+   "The Simpsons/The Simpsons 82.avi",
+   82
+  ],
+  [
+   "The Simpsons/The Simpsons 112.avi",
+   112
+  ],
+  [
+   "The Simpsons/Foo_ep_02.avi",
+   2
+  ],
+  [
+   "The Simpsons/The Simpsons 889.avi",
+   889
+  ],
+  [
+   "The Simpsons/The Simpsons 101.avi",
+   101
+  ]
+ ]
+}

@@ -1,0 +1,16 @@
+[package]
+name = "jf-naming"
+description = "File and folder name parsing for jellyfin-rs, ported from Jellyfin's Emby.Naming"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fancy-regex = "0.14"
+chrono.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
