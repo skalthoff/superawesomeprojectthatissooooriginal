@@ -127,6 +127,46 @@ impl Db {
         Ok(())
     }
 
+    /// Sign a device out for every user. Returns the tokens removed.
+    pub async fn delete_device(&self, device_id: &str) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> =
+            sqlx::query_as("DELETE FROM sessions WHERE device_id = ? RETURNING token")
+                .bind(device_id)
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows.into_iter().map(|(t,)| t).collect())
+    }
+
+    /// Server API keys: token, app name and creation time, oldest first.
+    pub async fn api_keys(&self) -> Result<Vec<(String, String, DateTime<Utc>)>> {
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT token, name, created_at FROM api_keys ORDER BY created_at")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(t, n, c)| (t, n, parse_time(&c)))
+            .collect())
+    }
+
+    pub async fn create_api_key(&self, token: &str, name: &str) -> Result<()> {
+        sqlx::query("INSERT INTO api_keys (token, name, created_at) VALUES (?, ?, ?)")
+            .bind(token)
+            .bind(name)
+            .bind(now())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_api_key(&self, token: &str) -> Result<()> {
+        sqlx::query("DELETE FROM api_keys WHERE token = ?")
+            .bind(token)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// True if `token` is a server API key.
     pub async fn is_api_key(&self, token: &str) -> Result<bool> {
         let row: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM api_keys WHERE token = ?")

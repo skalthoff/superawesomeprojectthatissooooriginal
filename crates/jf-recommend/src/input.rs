@@ -12,6 +12,8 @@ pub struct ItemInput {
     pub id: JfId,
     pub kind: ItemKind,
     pub parent_id: Option<JfId>,
+    /// For tracks: their album, when that isn't simply the parent folder.
+    pub album_id: Option<JfId>,
     pub series_id: Option<JfId>,
     pub library_id: Option<JfId>,
     pub name: String,
@@ -43,6 +45,7 @@ impl ItemInput {
             id,
             kind,
             parent_id: None,
+            album_id: None,
             series_id: None,
             library_id: None,
             name: name.into(),
@@ -186,4 +189,6 @@ pub struct Snapshot {
     pub user_data: Vec<UserDataInput>,
     /// In any order; the engine sorts them.
     pub events: Vec<EventInput>,
+    /// Playlists and their entries in order.
+    pub playlists: Vec<(JfId, Vec<JfId>)>,
 }

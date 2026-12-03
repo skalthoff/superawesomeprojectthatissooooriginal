@@ -112,6 +112,7 @@ pub async fn load(db: &Db) -> Result<Snapshot, DbError> {
         .map(|r| {
             let mut it = ItemInput {
                 parent_id: r.parent_id,
+                album_id: r.album_id,
                 series_id: r.series_id,
                 library_id: r.library_id,
                 production_year: r.production_year,
@@ -156,9 +157,17 @@ pub async fn load(db: &Db) -> Result<Snapshot, DbError> {
             })
         })
         .collect();
+    let mut playlists: Vec<(JfId, Vec<JfId>)> = Vec::new();
+    for (p, item) in db.rec_playlist_entries().await? {
+        match playlists.last_mut() {
+            Some((last, entries)) if *last == p => entries.push(item),
+            _ => playlists.push((p, vec![item])),
+        }
+    }
     Ok(Snapshot {
         items,
         user_data,
         events,
+        playlists,
     })
 }

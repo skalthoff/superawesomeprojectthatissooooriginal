@@ -103,7 +103,7 @@ impl ItemKind {
             Self::UserView => "MediaBrowser.Controller.Entities.UserView",
             Self::Person => "MediaBrowser.Controller.Entities.Person",
             Self::Genre => "MediaBrowser.Controller.Entities.Genre",
-            Self::MusicGenre => "MediaBrowser.Controller.Entities.MusicGenre",
+            Self::MusicGenre => "MediaBrowser.Controller.Entities.Audio.MusicGenre",
             Self::Studio => "MediaBrowser.Controller.Entities.Studio",
         }
     }
@@ -210,6 +210,9 @@ pub struct ScannedItem {
     pub season_id: Option<crate::id::JfId>,
     pub owner_id: Option<crate::id::JfId>,
     pub primary_version_id: Option<crate::id::JfId>,
+    /// For tracks: the album folder they sit in (maybe a few folders up,
+    /// for multi-disc albums).
+    pub album_id: Option<crate::id::JfId>,
     /// Jellyfin `ExtraType` name, e.g. `Trailer`.
     pub extra_type: Option<&'static str>,
     pub name: String,
@@ -249,6 +252,7 @@ impl ScannedItem {
             season_id: None,
             owner_id: None,
             primary_version_id: None,
+            album_id: None,
             extra_type: None,
             name: name.into(),
             path: None,

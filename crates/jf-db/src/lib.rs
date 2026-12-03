@@ -3,12 +3,18 @@
 //! All SQL lives in this crate. Callers get typed functions, never a raw
 //! connection, so the schema can change without touching the API layer.
 
+mod collections;
+mod edit;
 mod import;
 mod items;
 mod libraries;
+mod music;
+mod names;
 mod play_events;
+mod playlists;
 mod recommend;
 mod refresh;
+mod segments;
 mod sessions;
 mod settings;
 mod user_data;
@@ -21,12 +27,21 @@ use std::time::Duration;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
+pub use collections::collections_folder_id;
+pub use edit::{EditField, EditValue, ItemEdit};
 pub use import::{ImportedSession, ImportedUser};
 pub use items::{Item, ItemQuery, ItemSort};
 pub use libraries::{LibraryRecord, ScanStats, library_id_for_name};
+pub use music::{
+    AlbumTrackRow, AlbumUpdate, ArtTarget, Link, LinkType, LyricRow, TagTarget, TrackTagResult,
+    TrackUpdate,
+};
+pub use names::{NameQuery, name_id};
 pub use play_events::{PlayEvent, PlayEventKind};
+pub use playlists::{NewPlaylist, NewPlaylistEntry};
 pub use recommend::{RecEvent, RecItem, RecUserData};
 pub use refresh::{ImageRecord, MetadataUpdate, ProbeTarget, RefreshTarget, StoredImage};
+pub use segments::SegmentCandidate;
 pub use sessions::{NewSession, Session};
 pub use settings::ServerSettings;
 pub use user_data::{
@@ -88,6 +103,12 @@ impl Db {
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
         Ok(Self { pool })
+    }
+
+    /// Run a trivial query, to tell whether the database answers.
+    pub async fn ping(&self) -> Result<()> {
+        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        Ok(())
     }
 
     /// Close all connections, flushing the WAL.

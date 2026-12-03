@@ -206,6 +206,7 @@ fn abandoned_and_disliked_movies_are_not_suggested_again() {
                 is_favorite: false,
                 rating: Some(1.0),
             }],
+            playlists: Vec::new(),
         },
         Params::default(),
         now(),
@@ -239,6 +240,7 @@ fn movie_recommendation_rows() {
                 is_favorite: true,
                 rating: None,
             }],
+            playlists: Vec::new(),
         },
         Params::default(),
         now(),
@@ -662,4 +664,67 @@ fn suggestions_report_how_many_were_eligible() {
     let (ids, total) = m.suggestions_counted(&[ItemKind::Movie], &scope, 3);
     assert_eq!(ids.len(), 3);
     assert_eq!(total, 9);
+}
+
+#[test]
+fn playlist_mixes_follow_the_playlist_entries() {
+    let lib = music_library();
+    let mut items = lib.items.clone();
+    items.push(ItemInput::new(
+        id("my playlist"),
+        ItemKind::Playlist,
+        "Folk evening",
+    ));
+    let m = Model::build(
+        Snapshot {
+            items,
+            playlists: vec![(
+                id("my playlist"),
+                vec![id("Nick Drake 0-1"), id("Joni Mitchell 1-2")],
+            )],
+            ..Snapshot::default()
+        },
+        Params::default(),
+        now(),
+    );
+    let mix = m.instant_mix(&MixSeed::Item(id("my playlist")), &Scope::default(), 20, 4);
+    assert!(!mix.is_empty());
+    let artists: Vec<String> = mix.iter().map(|&t| lib.artist_of(t)).collect();
+    let folk = ["Nick Drake", "Joni Mitchell", "Vashti Bunyan"];
+    assert!(
+        artists.iter().all(|a| folk.contains(&a.as_str())),
+        "{artists:?}"
+    );
+}
+
+#[test]
+fn tracks_find_their_album_through_album_id() {
+    // Tracks in a disc folder: the parent is "CD1", the album is linked.
+    let mut items = vec![
+        ItemInput {
+            album_artists: vec!["Nick Drake".into()],
+            genres: vec!["Folk".into()],
+            ..ItemInput::new(id("Pink Moon"), ItemKind::MusicAlbum, "Pink Moon")
+        },
+        ItemInput::new(id("cd1"), ItemKind::Folder, "CD1"),
+    ];
+    for t in 0..3 {
+        items.push(ItemInput {
+            parent_id: Some(id("cd1")),
+            album_id: Some(id("Pink Moon")),
+            artists: vec!["Nick Drake".into()],
+            run_time_ticks: Some(4 * MIN),
+            ..ItemInput::new(id(&format!("pm{t}")), ItemKind::Audio, format!("Song {t}"))
+        });
+    }
+    let m = Model::build(
+        Snapshot {
+            items,
+            ..Snapshot::default()
+        },
+        Params::default(),
+        now(),
+    );
+    let mix = m.instant_mix(&MixSeed::Item(id("Pink Moon")), &Scope::default(), 10, 2);
+    assert_eq!(mix.len(), 3);
 }

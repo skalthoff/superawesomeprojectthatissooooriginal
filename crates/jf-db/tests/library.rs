@@ -161,3 +161,64 @@ async fn recursive_query_under_non_ascii_folder() {
         .unwrap();
     assert_eq!(movies.len(), 2);
 }
+
+/// A folder that becomes an artist (new id at the same path) takes its
+/// children with it when the old row goes; children whose own scan output
+/// didn't change must still be written back.
+#[tokio::test]
+async fn folder_changing_kind_keeps_unchanged_children() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path();
+    touch(r, "Label/Sub/Singles/01 One.flac");
+    let root = r.to_str().unwrap().to_owned();
+    let db = Db::open_in_memory().await.unwrap();
+    let lib = db
+        .create_library(
+            "Music",
+            Some("music"),
+            std::slice::from_ref(&root),
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    let l = Library {
+        id: lib.id,
+        collection_type: CollectionType::Music,
+        paths: vec![root.clone()],
+    };
+    db.apply_scan(lib.id, &scan(&l).unwrap()).await.unwrap();
+    let label = db
+        .item_by_path(r.join("Label").to_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let album = r.join("Label/Sub/Singles");
+    let album_before = db
+        .item_by_path(album.to_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // artist.nfo makes Label an artist.
+    touch(r, "Label/artist.nfo");
+    db.apply_scan(lib.id, &scan(&l).unwrap()).await.unwrap();
+    let label_after = db
+        .item_by_path(r.join("Label").to_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(label.kind, ItemKind::Folder);
+    assert_eq!(label_after.kind, ItemKind::MusicArtist);
+    let album_after = db
+        .item_by_path(album.to_str().unwrap())
+        .await
+        .unwrap()
+        .expect("album survives its parent changing kind");
+    assert_eq!(album_after.id, album_before.id);
+    assert!(
+        db.item_by_path(r.join("Label/Sub/Singles/01 One.flac").to_str().unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

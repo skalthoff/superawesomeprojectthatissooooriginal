@@ -4,7 +4,7 @@ use std::time::Instant;
 use jf_core::config::Config;
 use jf_db::{Db, ServerSettings};
 use jf_media::Prober;
-use jf_service::{Recommender, Refresher};
+use jf_service::{MusicOptions, Recommender, Refresher};
 use tokio::sync::RwLock;
 
 /// Shared state for request handlers. Cheap to clone.
@@ -25,6 +25,10 @@ pub struct AppState {
     pub recommender: Recommender,
     /// Open `/socket` connections.
     pub hub: crate::hub::Hub,
+    /// When people/genre/studio names were last re-read (epoch seconds).
+    pub names_synced: Arc<std::sync::atomic::AtomicI64>,
+    /// Video transcoding: encodes, the segment cache, the GPU.
+    pub transcoder: jf_transcode::Transcoder,
 }
 
 impl AppState {
@@ -33,13 +37,45 @@ impl AppState {
         let default_name = hostname();
         let settings = db.server_settings(&default_name).await?;
         let prober = Prober::new(&config.ffprobe, config.probe_concurrency);
-        let refresher = Refresher::new(db.clone(), prober);
+        let refresher = Refresher::new(db.clone(), prober).with_music(MusicOptions {
+            art_dir: config.data_dir.join("metadata").join("music-art"),
+            concurrency: config.music_scan_concurrency,
+        });
         let hub = crate::hub::Hub::default();
         hub.follow_refreshes(&refresher);
+        // Keep the name table current so new people resolve at once.
+        let mut events = refresher.subscribe();
+        let names_db = db.clone();
+        tokio::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            loop {
+                match events.recv().await {
+                    Ok(jf_service::RefreshEvent::Finished { .. }) | Err(RecvError::Lagged(_)) => {
+                        if let Err(e) = names_db.sync_names().await {
+                            tracing::warn!(error = %e, "recording names");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        });
+        let hw = jf_transcode::detect(&config.ffmpeg, &config.transcoding).await;
+        for note in &hw.notes {
+            tracing::info!(target: "transcode", "{note}");
+        }
+        let transcoder = jf_transcode::Transcoder::new(
+            config.ffmpeg.clone(),
+            config.cache_dir.join("transcode"),
+            hw,
+            config.transcoding.clone(),
+        );
         Ok(Self {
+            transcoder,
             refresher,
             recommender: Recommender::new(db.clone()),
             hub,
+            names_synced: Arc::default(),
             sessions: crate::live::LiveSessions::default(),
             subtitles: jf_subtitles::extract::Extractor::new(&config.ffmpeg, &config.cache_dir),
             db,

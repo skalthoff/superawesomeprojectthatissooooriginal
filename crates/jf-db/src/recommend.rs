@@ -16,6 +16,8 @@ pub struct RecItem {
     pub id: JfId,
     pub kind: ItemKind,
     pub parent_id: Option<JfId>,
+    /// For tracks: the album they belong to.
+    pub album_id: Option<JfId>,
     pub series_id: Option<JfId>,
     pub library_id: Option<JfId>,
     pub name: String,
@@ -66,6 +68,7 @@ type ItemRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
     String,
     Option<i64>,
     Option<f64>,
@@ -79,7 +82,7 @@ impl Db {
     /// alternate versions.
     pub async fn rec_items(&self) -> Result<Vec<RecItem>> {
         let sql = format!(
-            "SELECT id, kind, parent_id, series_id, library_id, name, production_year,
+            "SELECT id, kind, parent_id, album_id, series_id, library_id, name, production_year,
                     community_rating, run_time_ticks, created_at, metadata
              FROM items
              WHERE owner_id IS NULL AND primary_version_id IS NULL AND kind IN {KINDS}"
@@ -92,15 +95,16 @@ impl Db {
                     id: r.0.parse().ok()?,
                     kind: r.1.parse().ok()?,
                     parent_id: id(r.2),
-                    series_id: id(r.3),
-                    library_id: id(r.4),
-                    name: r.5,
-                    production_year: r.6.and_then(|y| i32::try_from(y).ok()),
-                    community_rating: r.7,
-                    run_time_ticks: r.8,
-                    created_at: parse_time(&r.9),
+                    album_id: id(r.3),
+                    series_id: id(r.4),
+                    library_id: id(r.5),
+                    name: r.6,
+                    production_year: r.7.and_then(|y| i32::try_from(y).ok()),
+                    community_rating: r.8,
+                    run_time_ticks: r.9,
+                    created_at: parse_time(&r.10),
                     metadata: r
-                        .10
+                        .11
                         .and_then(|m| serde_json::from_str(&m).ok())
                         .unwrap_or(serde_json::Value::Null),
                 })
@@ -140,6 +144,19 @@ impl Db {
                     .collect();
                 Some((i.parse().ok()?, v))
             })
+            .collect())
+    }
+
+    /// Every playlist's entries, in order.
+    pub async fn rec_playlist_entries(&self) -> Result<Vec<(JfId, JfId)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT playlist_id, item_id FROM playlist_items ORDER BY playlist_id, position",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(p, i)| Some((p.parse().ok()?, i.parse().ok()?)))
             .collect())
     }
 

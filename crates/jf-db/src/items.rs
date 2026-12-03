@@ -47,6 +47,8 @@ pub struct Item {
     pub file_modified_at: Option<DateTime<Utc>>,
     /// ffprobe result.
     pub media_info: Option<serde_json::Value>,
+    /// Fields kept from metadata refreshes; `All` locks everything.
+    pub locked_fields: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -88,6 +90,7 @@ struct ItemRow {
     size: Option<i64>,
     file_modified_at: Option<String>,
     media_info: Option<String>,
+    locked_fields: Option<String>,
     created_at: String,
     updated_at: String,
 }
@@ -98,7 +101,7 @@ pub(crate) const ITEM_COLUMNS: &str = "i.id, i.kind, i.parent_id, i.library_id, 
     i.forced_sort_name, i.overview, i.tagline, i.official_rating, i.community_rating,
     i.critic_rating, i.production_year, i.premiere_date, i.end_date, i.index_number,
     i.index_number_end, i.parent_index_number, i.run_time_ticks, i.metadata, i.container,
-    i.size, i.file_modified_at, i.media_info, i.created_at, i.updated_at";
+    i.size, i.file_modified_at, i.media_info, i.locked_fields, i.created_at, i.updated_at";
 
 fn id(s: Option<String>) -> Option<JfId> {
     s.and_then(|s| s.parse().ok())
@@ -156,6 +159,10 @@ impl From<ItemRow> for Item {
             size: r.size,
             file_modified_at: r.file_modified_at.as_deref().map(parse_time),
             media_info: r.media_info.and_then(|s| serde_json::from_str(&s).ok()),
+            locked_fields: r
+                .locked_fields
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default(),
             created_at: parse_time(&r.created_at),
             updated_at: parse_time(&r.updated_at),
         }
@@ -240,9 +247,17 @@ pub struct ItemQuery {
     pub search_term: Option<String>,
     /// Names starting with this (case-insensitive).
     pub name_starts_with: Option<String>,
+    /// Sort name before this (the alphabet picker's "before S").
+    pub name_less_than: Option<String>,
+    /// Sort name from this on.
+    pub name_starts_with_or_greater: Option<String>,
     pub years: Vec<i32>,
     /// Items with any of these genres (case-insensitive).
     pub genres: Vec<String>,
+    /// Items with any of these people (by name, case-insensitive).
+    pub people: Vec<String>,
+    /// Items from any of these studios (case-insensitive).
+    pub studios: Vec<String>,
     /// Items with any of these official ratings.
     pub official_ratings: Vec<String>,
     /// Only items added after this time.
@@ -278,7 +293,12 @@ impl ItemQuery {
         }
         if let Some(p) = parent {
             push_where(q, &mut first);
-            if !self.recursive {
+            if p.kind == ItemKind::BoxSet {
+                // A collection's children are its members.
+                q.push("i.id IN (SELECT item_id FROM collection_items WHERE collection_id = ")
+                    .push_bind(p.id.to_n())
+                    .push(")");
+            } else if !self.recursive {
                 q.push("i.parent_id = ").push_bind(p.id.to_n());
             } else {
                 match p.kind {
@@ -367,6 +387,14 @@ impl ItemQuery {
                 .push_bind(format!("{}%", escape_like(&t.to_lowercase())))
                 .push(" ESCAPE '\\'");
         }
+        if let Some(t) = &self.name_less_than {
+            push_where(q, &mut first);
+            q.push("i.sort_name < ").push_bind(t.to_lowercase());
+        }
+        if let Some(t) = &self.name_starts_with_or_greater {
+            push_where(q, &mut first);
+            q.push("i.sort_name >= ").push_bind(t.to_lowercase());
+        }
         if !self.years.is_empty() {
             push_where(q, &mut first);
             q.push("i.production_year IN (");
@@ -382,6 +410,30 @@ impl ItemQuery {
             let mut sep = q.separated(", ");
             for g in &self.genres {
                 sep.push_bind(g.to_lowercase());
+            }
+            q.push("))");
+        }
+        if !self.people.is_empty() {
+            push_where(q, &mut first);
+            q.push(
+                "EXISTS (SELECT 1 FROM json_each(i.metadata, '$.People') p \
+                 WHERE lower(json_extract(p.value, '$.Name')) IN (",
+            );
+            let mut sep = q.separated(", ");
+            for p in &self.people {
+                sep.push_bind(p.to_lowercase());
+            }
+            q.push("))");
+        }
+        if !self.studios.is_empty() {
+            push_where(q, &mut first);
+            q.push(
+                "EXISTS (SELECT 1 FROM json_each(i.metadata, '$.Studios') s \
+                 WHERE lower(s.value) IN (",
+            );
+            let mut sep = q.separated(", ");
+            for s in &self.studios {
+                sep.push_bind(s.to_lowercase());
             }
             q.push("))");
         }

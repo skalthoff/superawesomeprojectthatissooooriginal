@@ -8,5 +8,7 @@ web_dir = "/usr/share/jellyfin/web"
 ffmpeg = "/usr/lib/jellyfin-ffmpeg/ffmpeg"
 ffprobe = "/usr/lib/jellyfin-ffmpeg/ffprobe"
 probe_concurrency = 4
+# Audio files read at once while scanning music on the HDD pool.
+music_scan_concurrency = 8
 # Rescan every library twice a day (0 turns automatic scans off).
 scan_interval_minutes = 720

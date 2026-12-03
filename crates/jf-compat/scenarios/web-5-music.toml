@@ -1,0 +1,88 @@
+client = "jellyfin-web"
+title = "Browse music, play a track, lyrics and a playlist"
+source = "jellyfin-web 12.4: music library tabs, album / artist pages, audio player, lyrics page, add-to-playlist dialog"
+identity = 'MediaBrowser Client="Jellyfin Web", Device="Chrome", DeviceId="TW96aWxsYS81LjAgY29tcGF0", Version="12.4.0"'
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+
+[[step]]
+name = "albums tab"
+req = "GET /Items?SortBy=SortName&SortOrder=Ascending&IncludeItemTypes=MusicAlbum&Recursive=true&Fields=PrimaryImageAspectRatio,SortName&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Banner,Thumb&StartIndex=0&ParentId=${music_view}&Limit=100&userId=${user_id}"
+expect = { min_items = { Items = 1 }, equals = { "Items.0.AlbumArtist" = "Test Artist" } }
+
+[[step]]
+name = "album artists tab"
+req = "GET /Artists/AlbumArtists?SortBy=SortName&SortOrder=Ascending&Recursive=true&Fields=PrimaryImageAspectRatio,SortName&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Banner,Thumb&StartIndex=0&ParentId=${music_view}&Limit=100&userId=${user_id}"
+# No name check: with internet access Jellyfin renames the artist from MusicBrainz.
+expect = { min_items = { Items = 1 } }
+
+[[step]]
+name = "artists tab"
+req = "GET /Artists?SortBy=SortName&SortOrder=Ascending&Recursive=true&Fields=PrimaryImageAspectRatio,SortName&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Banner,Thumb&StartIndex=0&ParentId=${music_view}&Limit=100&userId=${user_id}"
+expect = { min_items = { Items = 1 } }
+
+[[step]]
+name = "genres tab"
+req = "GET /MusicGenres?SortBy=SortName&SortOrder=Ascending&Recursive=true&Fields=PrimaryImageAspectRatio,ItemCounts&StartIndex=0&ParentId=${music_view}&userId=${user_id}"
+expect = { min_items = { Items = 1 } }
+
+[[step]]
+name = "album details"
+req = "GET /Items/${album_id}?userId=${user_id}"
+expect = { equals = { Type = "MusicAlbum", ProductionYear = 2021 }, present = ["AlbumArtists.0.Id"] }
+
+[[step]]
+name = "album tracks"
+req = "GET /Items?ParentId=${album_id}&Fields=ItemCounts,PrimaryImageAspectRatio,CanDelete,MediaSourceCount&SortBy=ParentIndexNumber,IndexNumber,SortName&userId=${user_id}"
+expect = { equals = { "Items.0.IndexNumber" = 1, "Items.1.IndexNumber" = 2, "Items.0.Type" = "Audio" }, present = ["Items.0.RunTimeTicks", "Items.0.ArtistItems.0.Id", "Items.0.AlbumId"] }
+
+[[step]]
+name = "artist details"
+req = "GET /Items/${artist_id}?userId=${user_id}"
+expect = { equals = { Type = "MusicArtist" } }
+
+[[step]]
+name = "artist discography"
+req = "GET /Items?ArtistIds=${artist_id}&IncludeItemTypes=MusicAlbum&Recursive=true&SortBy=PremiereDate,ProductionYear,SortName&SortOrder=Descending&Fields=PrimaryImageAspectRatio&userId=${user_id}"
+expect = { min_items = { Items = 1 } }
+
+[[step]]
+name = "album cover"
+req = "GET /Items/${album_id}/Images/Primary?fillHeight=300&fillWidth=300&quality=96"
+expect = { content_type = "image/" }
+
+[[step]]
+name = "stream a track"
+req = "GET /Audio/${track_id}/universal?UserId=${user_id}&DeviceId=TW96aWxsYS81LjAgY29tcGF0&MaxStreamingBitrate=140000000&Container=opus,webm|opus,ts|mp3,mp3,aac,m4a|aac,m4b|aac,flac,webma,webm|webma,wav,ogg&TranscodingContainer=mp4&TranscodingProtocol=hls&AudioCodec=aac&ApiKey=${token}&StartTimeTicks=0&EnableRedirection=true&EnableRemoteMedia=false&EnableAudioVbrEncoding=true"
+headers = { Range = "bytes=0-" }
+expect = { content_type = "audio/", min_bytes = 1000 }
+
+[[step]]
+name = "lyrics"
+req = "GET /Audio/${track_id}/Lyrics"
+expect = { min_items = { Lyrics = 2 }, equals = { "Lyrics.0.Text" = "First line" } }
+
+[[step]]
+req = "GET /Items/${album_id}/InstantMix?userId=${user_id}&Limit=200&Fields=PrimaryImageAspectRatio"
+
+[[step]]
+name = "create playlist"
+req = "POST /Playlists"
+json = { Name = "Compat mix", Ids = ["${track_id}"], UserId = "${user_id}", MediaType = "Audio" }
+save = { playlist_id = "Id" }
+
+[[step]]
+name = "add to playlist"
+req = "POST /Playlists/${playlist_id}/Items?ids=${track2_id}&userId=${user_id}"
+
+[[step]]
+name = "playlist items"
+req = "GET /Playlists/${playlist_id}/Items?userId=${user_id}&Fields=PrimaryImageAspectRatio"
+expect = { min_items = { Items = 2 }, present = ["Items.0.PlaylistItemId"] }
+
+[[step]]
+name = "delete playlist"
+req = "DELETE /Items/${playlist_id}"

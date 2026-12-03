@@ -56,7 +56,19 @@ pub(crate) async fn session_list(
         v["SupportsRemoteControl"] = json!(remote);
         if let Some(live) = s.sessions.get(&session.token).await {
             if !live.capabilities.is_null() {
-                v["Capabilities"] = live.capabilities.clone();
+                // What the client sent, over defaults for what it left out.
+                if let (Some(caps), Some(sent)) = (
+                    v["Capabilities"].as_object_mut(),
+                    live.capabilities.as_object(),
+                ) {
+                    for (k, x) in sent {
+                        if !x.is_null() || !caps.contains_key(k) {
+                            caps.insert(k.clone(), x.clone());
+                        }
+                    }
+                } else {
+                    v["Capabilities"] = live.capabilities.clone();
+                }
                 for k in [
                     "PlayableMediaTypes",
                     "SupportedCommands",

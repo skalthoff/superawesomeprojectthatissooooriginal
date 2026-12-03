@@ -1,0 +1,73 @@
+client = "jellyfin-web"
+title = "Browse movies, open one, favourite and search"
+source = "jellyfin-web 12.4: movies library page, item details page, search page"
+identity = 'MediaBrowser Client="Jellyfin Web", Device="Chrome", DeviceId="TW96aWxsYS81LjAgY29tcGF0", Version="12.4.0"'
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+
+[[step]]
+name = "movie grid"
+req = "GET /Items?SortBy=SortName,ProductionYear&SortOrder=Ascending&IncludeItemTypes=Movie&Recursive=true&Fields=PrimaryImageAspectRatio,MediaSourceCount&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Banner,Thumb&StartIndex=0&ParentId=${movies_view}&Limit=100&userId=${user_id}"
+expect = { min_items = { Items = 2 }, equals = { TotalRecordCount = 2 } }
+
+[[step]]
+req = "GET /Items/Filters?userId=${user_id}&ParentId=${movies_view}&IncludeItemTypes=Movie"
+why = "filter dialog"
+
+[[step]]
+req = "GET /Genres?SortBy=SortName&SortOrder=Ascending&IncludeItemTypes=Movie&Recursive=true&EnableTotalRecordCount=false&ParentId=${movies_view}&userId=${user_id}"
+why = "genres tab"
+
+[[step]]
+name = "movie details"
+req = "GET /Items/${movie_id}?userId=${user_id}"
+expect = { equals = { Type = "Movie" }, present = ["MediaSources.0.Id", "MediaStreams", "UserData.Key", "RunTimeTicks"] }
+
+[[step]]
+req = "GET /Items/${movie_id}/Similar?userId=${user_id}&limit=12&fields=PrimaryImageAspectRatio,CanDelete"
+
+[[step]]
+req = "GET /Items/${movie_id}/SpecialFeatures?userId=${user_id}"
+
+[[step]]
+req = "GET /Items/${movie_id}/ThemeMedia?userId=${user_id}&InheritFromParent=true"
+
+[[step]]
+req = "GET /Items/${movie_id}/LocalTrailers?userId=${user_id}"
+
+[[step]]
+req = "GET /Items/${movie_id}/Images"
+why = "image editor and backdrop picker"
+
+[[step]]
+name = "favourite"
+req = "POST /UserFavoriteItems/${movie_id}?userId=${user_id}"
+expect = { equals = { IsFavorite = true } }
+
+[[step]]
+name = "favourites list"
+req = "GET /Items?SortBy=SortName&SortOrder=Ascending&Filters=IsFavorite&Recursive=true&Fields=PrimaryImageAspectRatio&IncludeItemTypes=Movie&userId=${user_id}"
+expect = { min_items = { Items = 1 } }
+
+[[step]]
+name = "unfavourite"
+req = "DELETE /UserFavoriteItems/${movie_id}?userId=${user_id}"
+expect = { equals = { IsFavorite = false } }
+
+[[step]]
+name = "mark played"
+req = "POST /UserPlayedItems/${movie2_id}?userId=${user_id}"
+expect = { equals = { Played = true } }
+
+[[step]]
+name = "mark unplayed"
+req = "DELETE /UserPlayedItems/${movie2_id}?userId=${user_id}"
+expect = { equals = { Played = false } }
+
+[[step]]
+name = "search"
+req = "GET /Items?userId=${user_id}&searchTerm=night&Limit=24&Fields=PrimaryImageAspectRatio,CanDelete,MediaSourceCount&Recursive=true&EnableTotalRecordCount=false&ImageTypeLimit=1&IncludePeople=false&IncludeMedia=true&IncludeGenres=false&IncludeStudios=false&IncludeArtists=false&IncludeItemTypes=Movie"
+expect = { min_items = { Items = 1 } }

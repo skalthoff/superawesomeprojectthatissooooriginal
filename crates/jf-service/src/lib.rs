@@ -6,13 +6,16 @@
 //!    touch the database when a folder is missing or unreadable.
 //! 2. **Local metadata**: NFO files and images next to the media, re-read
 //!    only for items whose files changed.
-//! 3. **Probe** new or changed media files with ffprobe for their streams,
-//!    chapters and runtime.
+//! 3. **Music** (music libraries only): tags, lyrics files, album
+//!    roll-ups and embedded cover art; see [`music`].
+//! 4. **Probe** new or changed media files with ffprobe for their streams,
+//!    chapters and runtime. Tracks whose tags were read are skipped.
 
 mod local;
 mod recommend;
 
 pub use recommend::{RecommendError, Recommender};
+pub mod music;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -22,6 +25,7 @@ use jf_core::id::JfId;
 use jf_db::{Db, DbError, LibraryRecord, ScanStats};
 use jf_library::{CollectionType, Library, ScanError};
 use jf_media::Prober;
+pub use music::{MusicOptions, MusicReport};
 use tokio::sync::broadcast;
 
 /// Why a refresh did not run or stopped.
@@ -47,6 +51,7 @@ pub struct RefreshReport {
     pub scan: ScanStats,
     /// Items whose NFO or images were read again.
     pub local_updated: usize,
+    pub music: MusicReport,
     pub probed: usize,
     pub probe_failed: usize,
     /// Items whose metadata or streams changed (not counting added ones).
@@ -75,6 +80,7 @@ pub enum RefreshEvent {
 pub struct Refresher {
     db: Db,
     prober: Prober,
+    music: MusicOptions,
     running: Arc<Mutex<HashSet<JfId>>>,
     events: broadcast::Sender<RefreshEvent>,
 }
@@ -99,6 +105,7 @@ impl Refresher {
         Self {
             db,
             prober,
+            music: MusicOptions::default(),
             running: Arc::new(Mutex::new(HashSet::new())),
             events: broadcast::channel(64).0,
         }
@@ -109,6 +116,13 @@ impl Refresher {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<RefreshEvent> {
         self.events.subscribe()
+    }
+
+    /// Use these settings for music libraries.
+    #[must_use]
+    pub fn with_music(mut self, music: MusicOptions) -> Self {
+        self.music = music;
+        self
     }
 
     /// Whether a library is being refreshed now.
@@ -196,6 +210,8 @@ impl Refresher {
                 updated = r.scan.updated,
                 removed = r.scan.removed,
                 local = r.local_updated,
+                tags_read = r.music.tags_read,
+                albums = r.music.albums_rolled_up,
                 probed = r.probed,
                 probe_failed = r.probe_failed,
                 "library refreshed"
@@ -211,9 +227,8 @@ impl Refresher {
         probe: bool,
     ) -> Result<RefreshReport, RefreshError> {
         let ct = record.collection_type.as_deref().unwrap_or("");
-        let collection_type = CollectionType::parse(ct)
-            .filter(|c| *c != CollectionType::Music)
-            .ok_or_else(|| RefreshError::Unsupported(ct.to_owned()))?;
+        let collection_type =
+            CollectionType::parse(ct).ok_or_else(|| RefreshError::Unsupported(ct.to_owned()))?;
         let library = Library {
             id: record.id,
             collection_type,
@@ -227,8 +242,16 @@ impl Refresher {
         let scan = self.db.apply_scan(record.id, &items).await?;
         drop(items);
 
-        let mut updated = self.local_pass(record.id).await?;
+        let is_music = collection_type == CollectionType::Music;
+        let mut updated = self.local_pass(record.id, is_music).await?;
         let local_updated = updated.len();
+        let music = if is_music {
+            let (report, ids) = music::music_pass(&self.db, &self.music, record).await?;
+            updated.extend(ids);
+            report
+        } else {
+            MusicReport::default()
+        };
         let (probed, probe_failed) = if probe {
             let (ids, failed) = self.probe_pass(record.id).await?;
             let n = ids.len();
@@ -243,14 +266,24 @@ impl Refresher {
         Ok(RefreshReport {
             scan,
             local_updated,
+            music,
             probed,
             probe_failed,
             updated_ids: updated,
         })
     }
 
-    async fn local_pass(&self, library_id: JfId) -> Result<Vec<JfId>, RefreshError> {
-        let targets = self.db.refresh_targets(library_id).await?;
+    async fn local_pass(
+        &self,
+        library_id: JfId,
+        is_music: bool,
+    ) -> Result<Vec<JfId>, RefreshError> {
+        let mut targets = self.db.refresh_targets(library_id).await?;
+        if is_music {
+            // Tracks have no NFO files or images of their own; looking
+            // would list the album folder once per track.
+            targets.retain(|t| t.kind != jf_core::item::ItemKind::Audio);
+        }
         let found = tokio::task::spawn_blocking(move || local::local_pass(&targets))
             .await
             .map_err(|e| RefreshError::Task(e.to_string()))?;

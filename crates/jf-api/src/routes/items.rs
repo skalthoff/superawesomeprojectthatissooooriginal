@@ -171,12 +171,16 @@ fn item_query(q: &Q, v: &Viewer) -> ApiResult<ItemQuery> {
         parent_index_number: q.int("ParentIndexNumber"),
         search_term: q.str("SearchTerm").map(str::to_owned),
         name_starts_with: q.str("NameStartsWith").map(str::to_owned),
+        name_less_than: q.str("NameLessThan").map(str::to_owned),
+        name_starts_with_or_greater: q.str("NameStartsWithOrGreater").map(str::to_owned),
         years: q
             .list("Years")
             .iter()
             .filter_map(|y| y.parse().ok())
             .collect(),
         genres: q.list("Genres"),
+        people: q.list("Person"),
+        studios: q.list("Studios"),
         official_ratings: q.list("OfficialRatings"),
         min_date_created: None,
         library_ids: v.libraries.clone(),
@@ -198,6 +202,9 @@ fn item_query(q: &Q, v: &Viewer) -> ApiResult<ItemQuery> {
 
 async fn list(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Value>> {
     let mut query = item_query(q, v)?;
+    if !crate::routes::names::apply_id_filters(state, q, &mut query).await? {
+        return Ok(result(Vec::new(), 0, query.start_index));
+    }
     // Searching from the top level means the whole library.
     if query.search_term.is_some() && query.parent_id.is_none() {
         query.recursive = true;
@@ -249,7 +256,18 @@ pub async fn visible_item(state: &AppState, v: &Viewer, id: JfId) -> ApiResult<I
 }
 
 async fn single(state: &AppState, v: &Viewer, id: JfId) -> ApiResult<Json<Value>> {
-    let item = visible_item(state, v, id).await?;
+    let item = match visible_item(state, v, id).await {
+        Err(ApiError::NotFound) => {
+            // People, genres and studios are names, not stored items.
+            return match crate::routes::names::lookup(state, id).await? {
+                Some((kind, name)) => Ok(Json(
+                    crate::routes::names::name_dto(state, kind, &name).await,
+                )),
+                None => Err(ApiError::NotFound),
+            };
+        }
+        other => other?,
+    };
     let mut dtos = item_dtos(
         state,
         v.user,
@@ -280,13 +298,21 @@ async fn user_item(
 }
 
 /// The user's libraries as `CollectionFolder` items.
-async fn view_items(state: &AppState, v: &Viewer) -> ApiResult<Vec<Item>> {
+async fn view_items(state: &AppState, v: &Viewer, collections: bool) -> ApiResult<Vec<Item>> {
     let libs = state.db.libraries().await?;
-    let ids: Vec<JfId> = libs
+    let mut ids: Vec<JfId> = libs
         .iter()
         .map(|l| l.id)
         .filter(|id| v.libraries.as_ref().is_none_or(|a| a.contains(id)))
         .collect();
+    // Collections show as their own view once there are any.
+    let folder = jf_db::collections_folder_id();
+    if collections
+        && v.libraries.as_ref().is_none_or(|a| a.contains(&folder))
+        && state.db.has_collections().await?
+    {
+        ids.push(folder);
+    }
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -303,7 +329,16 @@ async fn view_items(state: &AppState, v: &Viewer) -> ApiResult<Vec<Item>> {
 }
 
 async fn views_result(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Value>> {
-    let items = view_items(state, v).await?;
+    views_with(state, v, q, true).await
+}
+
+async fn views_with(
+    state: &AppState,
+    v: &Viewer,
+    q: &Q,
+    collections: bool,
+) -> ApiResult<Json<Value>> {
+    let items = view_items(state, v, collections).await?;
     let total = items.len() as u64;
     let mut opts = DtoOptions::from_query(q, v.is_admin);
     opts.fields.insert("childcount".into());
@@ -332,7 +367,8 @@ async fn media_folders(
     q: Q,
 ) -> ApiResult<Json<Value>> {
     let v = viewer(&auth, None)?;
-    views_result(&state, &v, &q).await
+    // Only real libraries here; this feeds library management screens.
+    views_with(&state, &v, &q, false).await
 }
 
 /// Recently added: newest first, episodes grouped under their series.

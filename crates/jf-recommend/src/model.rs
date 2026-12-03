@@ -163,6 +163,7 @@ impl Model {
             items,
             user_data,
             events,
+            playlists,
         } = snapshot;
 
         let index: HashMap<JfId, Ix> = items
@@ -201,7 +202,9 @@ impl Model {
         let mut nodes: Vec<Node> = Vec::with_capacity(items.len());
         for it in &items {
             let parent = ix(it.parent_id);
-            let album = parent.filter(|&p| items[p as usize].kind == ItemKind::MusicAlbum);
+            let album = ix(it.album_id)
+                .or(parent)
+                .filter(|&p| items[p as usize].kind == ItemKind::MusicAlbum);
             let mut names: Vec<&str> = Vec::new();
             match it.kind {
                 ItemKind::Audio => {
@@ -261,11 +264,28 @@ impl Model {
             if let Some(p) = n.parent {
                 children.entry(p).or_default().push(i as Ix);
             }
+            if let Some(a) = n.album
+                && Some(a) != n.parent
+            {
+                children.entry(a).or_default().push(i as Ix);
+            }
             if n.kind == ItemKind::Episode
                 && let Some(s) = n.series
                 && Some(s) != n.parent
             {
                 children.entry(s).or_default().push(i as Ix);
+            }
+        }
+        // A playlist's children are its entries, not what sits under it.
+        for (p, entries) in &playlists {
+            if let Some(&pi) = index.get(p) {
+                children.insert(
+                    pi,
+                    entries
+                        .iter()
+                        .filter_map(|e| index.get(e).copied())
+                        .collect(),
+                );
             }
         }
         // Artist items and tracks.

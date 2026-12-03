@@ -48,6 +48,27 @@ pub struct Source {
     pub config_prefix: String,
     /// Label for logs and reports, e.g. `video` or `music`.
     pub label: String,
+    /// Media folder prefixes as the old server saw them and as they are
+    /// mounted here, for when the old container used other mount points.
+    /// Item ids are derived from paths, so mapped items get new ids and
+    /// are matched by path.
+    pub path_map: Vec<(String, String)>,
+}
+
+impl Source {
+    /// A media path from the old server, as seen here.
+    #[must_use]
+    pub fn map_media(&self, path: &str) -> String {
+        for (from, to) in &self.path_map {
+            let from = from.trim_end_matches('/');
+            if let Some(rest) = path.strip_prefix(from)
+                && (rest.is_empty() || rest.starts_with('/'))
+            {
+                return format!("{}{rest}", to.trim_end_matches('/'));
+            }
+        }
+        path.to_owned()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -59,6 +80,9 @@ pub struct Options {
     /// Where copied images go (images from the old server's own metadata
     /// folder, which won't stay mounted).
     pub image_dir: PathBuf,
+    /// The time zone the old servers ran in. Playback Reporting stores
+    /// local times; UTC when not given (the official image's default).
+    pub timezone: Option<chrono_tz::Tz>,
 }
 
 /// What an import did, per source.
@@ -74,9 +98,15 @@ pub struct Report {
     pub images: usize,
     pub user_data: usize,
     pub user_data_unattached: usize,
+    /// Rows Jellyfin had detached from their item, matched again by key.
+    pub user_data_recovered: usize,
+    /// Detached rows whose key matched nothing.
+    pub user_data_dropped: usize,
     pub display_preferences: usize,
     pub segments: usize,
     pub play_events: usize,
+    pub collections: usize,
+    pub collection_items: usize,
 }
 
 /// Import every source, in order. The first source's users keep their ids;
@@ -99,6 +129,9 @@ pub async fn import(
     let mut opened = Vec::new();
     for src in sources {
         opened.push(OldServer::open(&src.config_dir).await?);
+    }
+    if let Some(first) = sources.first() {
+        adopt_identity(db, &first.config_dir).await?;
     }
     let mut out = Vec::new();
     for (src, old) in sources.iter().zip(opened) {
@@ -153,7 +186,12 @@ async fn import_one(
 
     // Libraries, with their original ids so views, user access lists and
     // display preferences keep pointing at them.
-    let libs = old.libraries(&src.config_dir, &src.config_prefix).await?;
+    let mut libs = old.libraries(&src.config_dir, &src.config_prefix).await?;
+    for lib in &mut libs {
+        for p in &mut lib.paths {
+            *p = src.map_media(p);
+        }
+    }
     let existing: HashSet<JfId> = db.libraries().await?.iter().map(|l| l.id).collect();
     for lib in &libs {
         if existing.contains(&lib.id) {
@@ -186,10 +224,25 @@ async fn import_one(
         }
     }
 
+    // Collections keep their old ids. Created before metadata is matched,
+    // so their overview and artwork come across like any item's.
+    let boxsets = old
+        .linked_lists(BOXSET_TYPE, &src.config_dir, &src.config_prefix)
+        .await?;
+    for b in &boxsets {
+        db.create_collection(Some(b.id), &b.name).await?;
+        r.collections += 1;
+    }
+
     // Item metadata and images, for items the scan found.
     let ours = db.all_item_ids().await?;
     let by_path = db.item_ids_by_path().await?;
-    let old_items = old.items().await?;
+    let mut old_items = old.items().await?;
+    for it in &mut old_items {
+        if let Some(p) = &it.path {
+            it.path = Some(src.map_media(p));
+        }
+    }
     let mut id_map: HashMap<JfId, JfId> = HashMap::new();
     for it in &old_items {
         let new = if ours.contains(&it.id) {
@@ -266,6 +319,40 @@ async fn import_one(
         }
     }
 
+    // Collection members, in order: by old id, then by path. Members not
+    // found keep their old id and attach when they appear.
+    let resolve = |item: Option<JfId>, path: Option<&str>| -> Option<JfId> {
+        if let Some(i) = item {
+            if let Some(&n) = id_map.get(&i) {
+                return Some(n);
+            }
+            if ours.contains(&i) {
+                return Some(i);
+            }
+        }
+        if let Some(p) = path
+            && let Some(&n) = by_path.get(&src.map_media(p))
+        {
+            return Some(n);
+        }
+        item.or_else(|| {
+            let p = src.map_media(path?);
+            old_items
+                .iter()
+                .find(|i| i.path.as_deref() == Some(p.as_str()))
+                .map(|i| i.id)
+        })
+    };
+    for b in &boxsets {
+        let members: Vec<JfId> = b
+            .entries
+            .iter()
+            .filter_map(|(i, p)| resolve(*i, p.as_deref()))
+            .collect();
+        r.collection_items += members.len();
+        db.add_to_collection(b.id, &members).await?;
+    }
+
     // Watch history and favourites. Several rows per item and user (one per
     // custom data key) collapse into one.
     let paths: HashMap<JfId, &str> = old_items
@@ -273,9 +360,26 @@ async fn import_one(
         .filter_map(|i| Some((i.id, i.path.as_deref()?)))
         .collect();
     let mut merged: HashMap<(JfId, JfId), UserData> = HashMap::new();
-    for (old_item, old_user, d) in old.user_data().await? {
+    let keys = data_keys(&old_items, &providers);
+    for (old_item, old_user, key, d) in old.user_data().await? {
         let Some(&user) = user_map.get(&old_user) else {
             continue;
+        };
+        // Jellyfin 10.11 parked rows it couldn't match to an item on a
+        // placeholder; their user-data key still names the item.
+        let old_item = if old_item == DETACHED {
+            match key.as_deref().and_then(|k| resolve_key(k, &keys)) {
+                Some(i) => {
+                    r.user_data_recovered += 1;
+                    i
+                }
+                None => {
+                    r.user_data_dropped += 1;
+                    continue;
+                }
+            }
+        } else {
+            old_item
         };
         let item = id_map.get(&old_item).copied().unwrap_or_else(|| {
             paths
@@ -345,7 +449,10 @@ async fn import_one(
     }
 
     // Playback Reporting's log, if the plugin was installed.
-    for p in old.playback_reporting(&src.config_dir).await? {
+    for p in old
+        .playback_reporting(&src.config_dir, opts.timezone.unwrap_or(chrono_tz::UTC))
+        .await?
+    {
         let Some(&user) = user_map.get(&p.user) else {
             continue;
         };
@@ -374,6 +481,106 @@ async fn import_one(
     Ok(r)
 }
 
+/// Take over the first server's id and name, so its clients see the same
+/// server (some check the id they stored at login).
+async fn adopt_identity(db: &Db, config_dir: &Path) -> Result<(), ImportError> {
+    let id = std::fs::read_to_string(config_dir.join("data").join("device.txt"))
+        .ok()
+        .and_then(|s| s.trim().parse::<JfId>().ok());
+    let system =
+        std::fs::read_to_string(config_dir.join("config").join("system.xml")).unwrap_or_default();
+    let mut settings = db.server_settings("Jellyfin").await?;
+    // The old server was set up: clients must not land in the setup wizard.
+    settings.startup_wizard_completed = true;
+    for (tag, field) in [
+        (
+            "PreferredMetadataLanguage",
+            &mut settings.preferred_metadata_language,
+        ),
+        ("MetadataCountryCode", &mut settings.metadata_country_code),
+        ("UICulture", &mut settings.ui_culture),
+    ] {
+        if let Some(v) = xml_value(&system, tag) {
+            *field = v;
+        }
+    }
+    let name = xml_value(&system, "ServerName");
+    if let Some(id) = id {
+        tracing::info!(server_id = %id, "keeping the old server id");
+        settings.server_id = id;
+    } else {
+        tracing::warn!(
+            "old server id not found (data/device.txt); clients may ask to sign in again"
+        );
+    }
+    if let Some(n) = name {
+        settings.server_name = n;
+    }
+    db.save_server_settings(&settings).await?;
+    Ok(())
+}
+
+/// The text of the first `<tag>` element, unescaped. Enough for
+/// Jellyfin's flat `system.xml`.
+fn xml_value(xml: &str, tag: &str) -> Option<String> {
+    let start = xml.find(&format!("<{tag}>"))? + tag.len() + 2;
+    let end = start + xml[start..].find(&format!("</{tag}>"))?;
+    let v = xml[start..end]
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    let v = v.trim().to_owned();
+    (!v.is_empty()).then_some(v)
+}
+
+const BOXSET_TYPE: &str = "MediaBrowser.Controller.Entities.Movies.BoxSet";
+
+/// The placeholder item Jellyfin 10.11 moves unmatched user data to.
+const DETACHED: JfId = JfId(uuid::Uuid::from_u128(1));
+
+/// User-data keys Jellyfin derives from items (`BaseItem.GetUserDataKeys`):
+/// the item id, and for videos the IMDb or TMDB id. Keys shared by several
+/// items are ambiguous and left out.
+fn data_keys(
+    items: &[OldItem],
+    providers: &HashMap<JfId, Vec<(String, String)>>,
+) -> HashMap<String, JfId> {
+    let mut seen: HashMap<String, Option<JfId>> = HashMap::new();
+    for it in items {
+        let Some(list) = providers.get(&it.id) else {
+            continue;
+        };
+        if !matches!(it.kind, Some(ItemKind::Movie | ItemKind::Video)) {
+            continue;
+        }
+        for (p, v) in list {
+            if p.eq_ignore_ascii_case("Imdb") || p.eq_ignore_ascii_case("Tmdb") {
+                seen.entry(v.clone())
+                    .and_modify(|e| {
+                        if *e != Some(it.id) {
+                            *e = None;
+                        }
+                    })
+                    .or_insert(Some(it.id));
+            }
+        }
+    }
+    seen.into_iter()
+        .filter_map(|(k, v)| Some((k, v?)))
+        .collect()
+}
+
+fn resolve_key(key: &str, keys: &HashMap<String, JfId>) -> Option<JfId> {
+    if let Ok(id) = key.parse::<JfId>()
+        && id != DETACHED
+    {
+        return Some(id);
+    }
+    keys.get(key).copied()
+}
+
 /// A path the old server stored, as seen from here.
 fn translate(path: &str, src: &Source) -> Option<String> {
     let prefix = src.config_prefix.trim_end_matches('/');
@@ -386,8 +593,8 @@ fn translate(path: &str, src: &Source) -> Option<String> {
             src.config_dir.to_string_lossy().trim_end_matches('/')
         ));
     }
-    // Media paths stay as they are (the media is mounted at the same path).
-    path.starts_with('/').then(|| path.to_owned())
+    // Media paths stay as they are unless remapped.
+    path.starts_with('/').then(|| src.map_media(path))
 }
 
 /// Copy an image out of the old config folder, so the import doesn't
@@ -459,7 +666,13 @@ mod tests {
             config_dir: "/old/video".into(),
             config_prefix: "/config".into(),
             label: "video".into(),
+            path_map: vec![("/media".into(), "/mnt/speedy".into())],
         };
+        assert_eq!(
+            translate("/media/plex/movies/A/poster.jpg", &src).as_deref(),
+            Some("/mnt/speedy/plex/movies/A/poster.jpg")
+        );
+        assert_eq!(src.map_media("/mediax/a"), "/mediax/a");
         assert_eq!(
             translate("/config/metadata/library/ab/x/poster.jpg", &src).as_deref(),
             Some("/old/video/metadata/library/ab/x/poster.jpg")

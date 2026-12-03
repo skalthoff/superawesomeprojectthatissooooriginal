@@ -1,0 +1,55 @@
+client = "android-tv"
+title = "Play the next episode of a series"
+source = "jellyfin-androidtv 0.19: series details, season rows, next-up / play-next overlay"
+identity = 'MediaBrowser Client="Android%20TV", Version="0.19.4", DeviceId="YW5kcm9pZHR2LWNvbXBhdA", Device="SHIELD%20Android%20TV"'
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+
+[[step]]
+name = "series details"
+req = "GET /Items/${series_id}?userId=${user_id}"
+
+[[step]]
+name = "next up for the series"
+req = "GET /Shows/NextUp?seriesId=${series_id}&userId=${user_id}&fields=PrimaryImageAspectRatio,MediaSourceCount"
+expect = { equals = { "Items.0.Id" = "${episode_id}" } }
+
+[[step]]
+name = "seasons"
+req = "GET /Shows/${series_id}/Seasons?userId=${user_id}&fields=PrimaryImageAspectRatio,ChildCount"
+
+[[step]]
+name = "season episodes"
+req = "GET /Shows/${series_id}/Episodes?seasonId=${season_id}&userId=${user_id}&fields=PrimaryImageAspectRatio,Overview,MediaSourceCount"
+expect = { min_items = { Items = 2 } }
+
+[[step]]
+name = "episodes from here (play-next queue)"
+req = "GET /Shows/${series_id}/Episodes?userId=${user_id}&startItemId=${episode_id}&limit=50&fields=MediaSources"
+expect = { equals = { "Items.0.Id" = "${episode_id}", "Items.1.Id" = "${episode2_id}" } }
+
+[[step]]
+req = "POST /Items/${episode_id}/PlaybackInfo?userId=${user_id}&maxStreamingBitrate=120000000&startTimeTicks=0&enableDirectPlay=true&enableDirectStream=true&enableTranscoding=true&autoOpenLiveStream=true"
+save = { play_session = "PlaySessionId", source_id = "MediaSources.0.Id" }
+json = { DeviceProfile = { Name = "AndroidTV-ExoPlayer", MaxStreamingBitrate = 120000000, DirectPlayProfiles = [{ Type = "Video", Container = "mkv,mp4", VideoCodec = "h264,hevc", AudioCodec = "aac,ac3,eac3" }], TranscodingProfiles = [{ Type = "Video", Context = "Streaming", Protocol = "hls", Container = "ts", VideoCodec = "h264", AudioCodec = "aac" }] } }
+
+[[step]]
+name = "episode markers"
+req = "GET /MediaSegments/${episode_id}"
+
+[[step]]
+name = "report stopped near the end"
+req = "POST /Sessions/Playing/Stopped"
+json = { ItemId = "${episode_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 59000000 }
+
+[[step]]
+name = "next up moves on"
+req = "GET /Shows/NextUp?seriesId=${series_id}&userId=${user_id}"
+expect = { equals = { "Items.0.Id" = "${episode2_id}" } }
+
+[[step]]
+name = "reset"
+req = "DELETE /UserPlayedItems/${episode_id}?userId=${user_id}"

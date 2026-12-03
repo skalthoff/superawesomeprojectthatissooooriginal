@@ -1,0 +1,70 @@
+# jellyfin-rs on kenmore. One server for movies, TV and music, replacing the
+# `jellyfin` and `jellyfin-music` containers. See RUNBOOK.md before first use.
+#
+#   docker compose up -d                      # the server
+#   docker compose run --rm importer          # one-off import (changeover)
+
+x-common: &common
+  image: ghcr.io/skalthoff/jellyfin-rs:${JF_TAG:-edge}
+  user: "${JF_UID:-1000}:${JF_GID:-1000}"
+  group_add:
+    - "${RENDER_GID:?set RENDER_GID in .env (getent group render)}"
+  devices:
+    - /dev/dri/renderD128:/dev/dri/renderD128   # Intel Arc A380
+  # Secrets that must never be in the repo (S's TMDB key, Discogs token),
+  # kept in secrets.env next to this file on kenmore (RUNBOOK.md, P6).
+  env_file:
+    - path: secrets.env
+      required: false
+  environment:
+    RUST_LOG: info
+    TZ: ${TZ:-Etc/UTC}
+  # Never let watchtower swap this image: a new build can migrate the
+  # database, so upgrades are done by hand (RUNBOOK.md, "Upgrades").
+  labels:
+    com.centurylinklabs.watchtower.enable: "false"
+
+x-volumes: &volumes
+  - /mnt/jellyfin-ssd/jellyfin-rs/config.toml:/etc/jellyfin-rs/config.toml:ro
+  - /mnt/jellyfin-ssd/jellyfin-rs/data:/data     # SQLite database, metadata (NVMe)
+  - /mnt/jellyfin-ssd/jellyfin-rs/cache:/cache   # images, transcode segments (NVMe)
+  # Media, read-only, at the SAME path the old containers used: item ids are
+  # a hash of the path, so history only lines up if the paths match.
+  - /mnt/speedy:/mnt/speedy:ro
+
+services:
+  jellyfin-rs:
+    <<: *common
+    container_name: jellyfin-rs
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${JF_PORT:-8097}:8096"
+    volumes: *volumes
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # One-off importer: reads both old servers' config dirs read-only and
+  # fills a fresh /data. Only runs when asked (`docker compose run`).
+  importer:
+    <<: *common
+    profiles: ["import"]
+    restart: "no"
+    healthcheck:
+      disable: true
+    command:
+      - import
+      - --video
+      - /old/jellyfin
+      - --music
+      - /old/jellyfin-music
+    volumes:
+      - /mnt/jellyfin-ssd/jellyfin-rs/config.toml:/etc/jellyfin-rs/config.toml:ro
+      - /mnt/jellyfin-ssd/jellyfin-rs/data:/data
+      - /mnt/jellyfin-ssd/jellyfin-rs/cache:/cache
+      - /mnt/speedy:/mnt/speedy:ro
+      - ${OLD_VIDEO_CONFIG:?set OLD_VIDEO_CONFIG in .env}:/old/jellyfin:ro
+      - ${OLD_MUSIC_CONFIG:?set OLD_MUSIC_CONFIG in .env}:/old/jellyfin-music:ro
