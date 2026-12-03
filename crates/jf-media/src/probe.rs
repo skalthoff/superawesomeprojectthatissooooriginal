@@ -206,6 +206,19 @@ fn container(format_name: Option<&str>, path: &Path) -> Option<String> {
     }
 }
 
+/// Upstream's `NormalizeSubtitleCodec`: the names clients put in their
+/// subtitle profiles for bitmap formats.
+fn subtitle_codec(codec: &str) -> String {
+    match codec {
+        "dvb_subtitle" => "DVBSUB",
+        "dvb_teletext" => "DVBTXT",
+        "dvd_subtitle" => "DVDSUB",
+        "hdmv_pgs_subtitle" => "PGSSUB",
+        other => other,
+    }
+    .to_owned()
+}
+
 fn normalize(raw: Raw, path: &Path) -> MediaInfo {
     let mut streams = Vec::with_capacity(raw.streams.len());
     for s in raw.streams {
@@ -232,7 +245,11 @@ fn normalize(raw: Raw, path: &Path) -> MediaInfo {
         let mut m = MediaStream {
             kind: kind.to_owned(),
             index: s.index,
-            codec: s.codec_name.clone(),
+            codec: if kind == "Subtitle" {
+                s.codec_name.as_deref().map(subtitle_codec)
+            } else {
+                s.codec_name.clone()
+            },
             codec_tag: s
                 .codec_tag_string
                 .filter(|t| !t.starts_with('[') && !t.is_empty()),

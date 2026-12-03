@@ -10,6 +10,7 @@ jf-core.workspace = true
 jf-db.workspace = true
 jf-media.workspace = true
 jf-service.workspace = true
+jf-subtitles.workspace = true
 image.workspace = true
 jf-providers.workspace = true
 md-5.workspace = true
