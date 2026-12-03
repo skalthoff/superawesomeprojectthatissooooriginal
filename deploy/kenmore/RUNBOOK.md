@@ -105,6 +105,22 @@ docker exec jellyfin-rs jellyfin-rs transcode-selftest   # once the transcoding 
 `vainfo` should list `iHD` and HEVC/AV1 encode entrypoints. The selftest
 tries QSV, VAAPI and CPU pipelines and checks keyframe alignment.
 
+**P6. Metadata keys.** New items get metadata from TMDB with your own key
+(not Jellyfin's built-in one). Keep it on kenmore only, never in the repo:
+
+```sh
+cd $STACK
+install -m 600 /dev/null secrets.env
+cat >> secrets.env <<'KEYS'
+JELLYFIN_RS_TMDB_API_KEY=<your TMDB v3 API key>
+# JELLYFIN_RS_DISCOGS_TOKEN=<optional Discogs personal token>
+KEYS
+```
+
+Compose loads `secrets.env` into the container if it exists. Imported items
+are never looked up again, so the key only matters for media added after
+the changeover (and a full library refresh).
+
 ---
 
 ## Trial (side by side, nothing changes for anyone)
