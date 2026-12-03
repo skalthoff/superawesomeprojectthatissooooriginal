@@ -267,7 +267,13 @@ async fn music_library_refresh() {
     assert_eq!(again.music, jf_service::MusicReport::default(), "{again:?}");
 
     // Retag one track, delete another: only that file is read, and the
-    // album roll-up follows. Ann disappears with her track.
+    // album roll-up follows. Ann disappears with her track. The retagged
+    // track's year is locked, so the new date tag doesn't replace it.
+    let two = by_path(&db, &r.join("Hits/02.mp3")).await;
+    assert_eq!(two.production_year, None);
+    db.set_locked_fields(two.id, &["ProductionYear".to_owned()])
+        .await
+        .unwrap();
     track(
         r,
         "Hits/02.mp3",
@@ -277,6 +283,7 @@ async fn music_library_refresh() {
             ("artist", "Bob"),
             ("album_artist", "Various Artists"),
             ("track", "2"),
+            ("date", "2001"),
         ],
     );
     std::fs::remove_file(r.join("Hits/01.mp3")).unwrap();
@@ -286,6 +293,8 @@ async fn music_library_refresh() {
     assert_eq!(third.music.names_removed, 2, "Ann and the Pop genre");
     let two = by_path(&db, &r.join("Hits/02.mp3")).await;
     assert_eq!(two.name, "Two (Remix)");
+    assert_eq!(two.production_year, None, "locked");
+    assert_eq!(two.index_number, Some(2));
     let hits = by_path(&db, &r.join("Hits")).await;
     assert_eq!(hits.metadata["Artists"], serde_json::json!(["Bob"]));
     assert!(db.item(artist_id("Ann")).await.unwrap().is_none());

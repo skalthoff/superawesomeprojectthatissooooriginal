@@ -302,16 +302,19 @@ impl Db {
             set("HasEmbeddedLyrics", u.has_embedded_lyrics.into());
             merge_provider_ids(&mut meta, &u.provider_ids);
             let name = u.title.as_ref().filter(|_| !is_locked(&locked, "Name"));
+            let keep_dates = is_locked(&locked, "ProductionYear");
+            let keep_numbers = is_locked(&locked, "IndexNumber");
+            let keep_runtime = is_locked(&locked, "Runtime");
             let media_json = serde_json::to_string(&u.media)?;
             sqlx::query(
                 "UPDATE items SET
                     name = COALESCE(?, name),
                     sort_name = COALESCE(?, sort_name),
-                    index_number = ?,
-                    parent_index_number = ?,
-                    production_year = ?,
-                    premiere_date = ?,
-                    run_time_ticks = ?,
+                    index_number = CASE WHEN ? THEN index_number ELSE ? END,
+                    parent_index_number = CASE WHEN ? THEN parent_index_number ELSE ? END,
+                    production_year = CASE WHEN ? THEN production_year ELSE ? END,
+                    premiere_date = CASE WHEN ? THEN premiere_date ELSE ? END,
+                    run_time_ticks = CASE WHEN ? THEN run_time_ticks ELSE ? END,
                     container = COALESCE(?, container),
                     metadata = ?,
                     media_info = ?,
@@ -323,10 +326,15 @@ impl Db {
             )
             .bind(name)
             .bind(name.map(|n| sort_name(n)))
+            .bind(keep_numbers)
             .bind(u.track_number)
+            .bind(keep_numbers)
             .bind(u.disc_number)
+            .bind(keep_dates)
             .bind(u.year)
+            .bind(keep_dates)
             .bind(u.premiere_date.map(|d| d.to_string()))
+            .bind(keep_runtime)
             .bind(u.media.run_time_ticks)
             .bind(&u.media.container)
             .bind(serde_json::Value::Object(meta).to_string())
@@ -354,7 +362,14 @@ impl Db {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT a.id,
                     COUNT(t.id) || ':' || COALESCE(MAX(t.tags_read_at), '') || ':'
-                      || COALESCE(SUM(t.run_time_ticks), 0) AS fp
+                      || COALESCE(SUM(t.run_time_ticks), 0) || ':'
+                      -- Which tracks, and each one's tag revision: a track
+                      -- swapped for another, or re-read with an older date,
+                      -- changes these sums even when count and latest date
+                      -- stay the same.
+                      || COALESCE(SUM(t.rowid), 0) || ':'
+                      || COALESCE(SUM(CAST((julianday(t.tags_read_at) - 2440587.5)
+                                           * 86400000000 AS INTEGER)), 0) AS fp
              FROM items a LEFT JOIN items t ON t.album_id = a.id AND t.kind = 'Audio'
              WHERE a.library_id = ? AND a.kind = 'MusicAlbum'
              GROUP BY a.id

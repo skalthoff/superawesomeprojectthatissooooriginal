@@ -72,6 +72,19 @@ pub fn library_id_for_name(name: &str) -> JfId {
 }
 
 /// A hash of everything the scanner found out about an item.
+/// Each stored item of a library: id to (path, scan fingerprint).
+async fn stored_fingerprints(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    library_id: JfId,
+) -> Result<HashMap<String, (Option<String>, Option<String>)>> {
+    let rows: Vec<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT id, path, scan_fingerprint FROM items WHERE library_id = ?")
+            .bind(library_id.to_n())
+            .fetch_all(&mut **tx)
+            .await?;
+    Ok(rows.into_iter().map(|(id, p, f)| (id, (p, f))).collect())
+}
+
 fn scan_fingerprint(item: &ScannedItem) -> String {
     use md5::{Digest, Md5};
     format!("{:x}", Md5::digest(format!("{item:?}").as_bytes()))
@@ -223,12 +236,34 @@ impl Db {
             .execute(&mut *tx)
             .await?;
 
-        let existing: Vec<(String, Option<String>)> =
-            sqlx::query_as("SELECT id, scan_fingerprint FROM items WHERE library_id = ?")
-                .bind(library_id.to_n())
-                .fetch_all(&mut *tx)
-                .await?;
-        let existing: HashMap<String, Option<String>> = existing.into_iter().collect();
+        let mut existing = stored_fingerprints(&mut tx, library_id).await?;
+        // Items that changed kind (or id) at the same path go first, before
+        // any stored fingerprint is trusted: deleting a folder takes its
+        // children with it, and those must then be written again.
+        let mut replaced = Vec::new();
+        {
+            let by_path: HashMap<&str, &str> = existing
+                .iter()
+                .filter_map(|(id, (path, _))| Some((path.as_deref()?, id.as_str())))
+                .collect();
+            for item in items {
+                if let Some(path) = &item.path
+                    && let Some(old) = by_path.get(path.as_str())
+                    && *old != item.id.to_n()
+                {
+                    replaced.push((*old).to_owned());
+                }
+            }
+        }
+        if !replaced.is_empty() {
+            for id in &replaced {
+                sqlx::query("DELETE FROM items WHERE id = ?")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            existing = stored_fingerprints(&mut tx, library_id).await?;
+        }
         let mut stats = ScanStats::default();
         let ts = now();
 
@@ -237,7 +272,7 @@ impl Db {
             let fingerprint = scan_fingerprint(item);
             if existing
                 .get(&id)
-                .is_some_and(|f| f.as_deref() == Some(fingerprint.as_str()))
+                .is_some_and(|(_, f)| f.as_deref() == Some(fingerprint.as_str()))
             {
                 // Exactly what the last scan stored.
                 stats.updated += 1;
