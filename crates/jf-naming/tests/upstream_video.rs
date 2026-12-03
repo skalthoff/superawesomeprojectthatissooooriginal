@@ -2035,3 +2035,23 @@ fn video_resolver_resolve_file() {
     assert!(video::resolve_directory("Batman", true, None).is_some());
     assert!(video::resolve_directory("", true, None).is_none());
 }
+
+#[test]
+fn review_stack_parts_in_number_order() {
+    let files: Vec<String> = (1..=10).map(|n| format!("/m/Movie part{n}.mkv")).collect();
+    let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+    let result = stack::resolve_files(&refs);
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].files, files);
+}
+
+#[test]
+fn review_double_episode_is_not_a_version() {
+    let files: &[&str] = &[
+        "/TV/Show/Season 1/Show S01E01 - 1080p.mkv",
+        "/TV/Show/Season 1/Show S01E01-E02 - 720p.mkv",
+    ];
+    let result = list(files, false, true);
+    assert_eq!(result.len(), 2);
+    assert!(result.iter().all(|r| r.alternate_versions.is_empty()));
+}

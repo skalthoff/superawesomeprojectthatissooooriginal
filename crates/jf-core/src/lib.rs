@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod id;
+pub mod item;
 pub mod localization;
 
 /// Product name reported to clients.

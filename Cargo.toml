@@ -13,6 +13,8 @@ rust-version = "1.88"
 jf-core = { path = "crates/jf-core" }
 jf-db = { path = "crates/jf-db" }
 jf-api = { path = "crates/jf-api" }
+jf-library = { path = "crates/jf-library" }
+jf-naming = { path = "crates/jf-naming" }
 
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }
@@ -30,6 +32,7 @@ tower-http = { version = "0.6", features = ["fs", "trace", "cors", "compression-
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 md-5 = "0.10"
+unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 http-body-util = "0.1"
 

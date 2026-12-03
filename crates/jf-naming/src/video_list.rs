@@ -222,15 +222,19 @@ fn episode_version_key(path: &str) -> Option<String> {
         is_optimistic: Some(false),
         ..Filter::default()
     };
-    let e = episode::parse_with(path, false, filter, false)?;
+    // Extended parsing reads multi-episode ranges, which the key needs.
+    let e = episode::parse_with(path, false, filter, true)?;
     if e.is_by_date {
         return match (e.year, e.month, e.day) {
             (Some(y), Some(m), Some(d)) => Some(format!("D{y}{m:02}{d:02}")),
             _ => None,
         };
     }
-    match (e.season_number, e.episode_number) {
-        (Some(s), Some(ep)) => Some(format!("S{s}E{ep}")),
+    // Upstream keys on season and episode only, which merges `S01E01` with
+    // a double episode `S01E01-E02`; the ending keeps them apart.
+    match (e.season_number, e.episode_number, e.ending_episode_number) {
+        (Some(s), Some(ep), Some(end)) => Some(format!("S{s}E{ep}-E{end}")),
+        (Some(s), Some(ep), None) => Some(format!("S{s}E{ep}")),
         _ => None,
     }
 }
