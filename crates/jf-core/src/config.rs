@@ -4,7 +4,7 @@
 //! wizard state) live in the database instead, so the file can stay
 //! read-only and be managed by the OS or a container.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -40,6 +40,10 @@ pub struct Config {
     pub web_dir: Option<PathBuf>,
     /// Base URL path when running behind a reverse proxy, e.g. `/jellyfin`.
     pub base_url: String,
+    /// Reverse proxies whose `X-Forwarded-For` header is trusted to name
+    /// the real client. Needed for the remote-access switch to work behind
+    /// a proxy such as nginx-proxy-manager.
+    pub known_proxies: Vec<IpAddr>,
 }
 
 impl Default for Config {
@@ -50,6 +54,7 @@ impl Default for Config {
             cache_dir: PathBuf::from("data/cache"),
             web_dir: None,
             base_url: String::new(),
+            known_proxies: Vec::new(),
         }
     }
 }
@@ -113,11 +118,13 @@ mod tests {
             data_dir = "/var/lib/jellyfin-rs"
             web_dir = "/usr/share/jellyfin/web"
             base_url = "jellyfin/"
+            known_proxies = ["172.18.0.2"]
             "#,
         )
         .unwrap();
         assert_eq!(c.bind.port(), 9000);
         assert_eq!(c.base_url, "/jellyfin");
+        assert_eq!(c.known_proxies, vec![IpAddr::from([172, 18, 0, 2])]);
         assert_eq!(
             c.database_path(),
             PathBuf::from("/var/lib/jellyfin-rs/jellyfin-rs.db")

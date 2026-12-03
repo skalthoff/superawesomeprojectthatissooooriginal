@@ -10,6 +10,7 @@
 mod auth;
 mod dto;
 mod error;
+mod network;
 mod routes;
 mod state;
 
@@ -43,6 +44,10 @@ pub fn app(state: AppState) -> Router {
     }
     inner = inner
         .route("/", get(|| async { Redirect::temporary("web/") }))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            network::enforce_remote_access,
+        ))
         .layer(TraceLayer::new_for_http());
 
     let base = state.config.base_url.clone();

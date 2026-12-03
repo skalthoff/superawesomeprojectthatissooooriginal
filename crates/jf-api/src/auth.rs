@@ -240,28 +240,55 @@ where
     }
 }
 
-/// Hash a password with Argon2id.
-pub fn hash_password(password: &str) -> Result<String, ApiError> {
-    let salt = SaltString::generate(&mut OsRng);
-    Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
-        .map(|h| h.to_string())
+/// Argon2 is deliberately slow (tens of milliseconds and ~19 MB per call), so
+/// it runs on the blocking pool, at most this many at once. Without the cap a
+/// burst of login attempts could exhaust memory or starve other requests.
+const MAX_CONCURRENT_HASHES: usize = 4;
+
+static HASH_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_HASHES));
+
+async fn run_hashing<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApiError> {
+    let _permit = HASH_PERMITS
+        .acquire()
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    tokio::task::spawn_blocking(f)
+        .await
         .map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-/// Check `password` against the user's stored hash. A user with no password
-/// accepts only the empty password, matching upstream.
-pub fn verify_password(user: &User, password: &str) -> bool {
-    match &user.password_hash {
-        None => password.is_empty(),
-        Some(hash) => PasswordHash::new(hash)
+/// Hash a password with Argon2id, off the async workers.
+pub async fn hash_password(password: String) -> Result<String, ApiError> {
+    run_hashing(move || {
+        let salt = SaltString::generate(&mut OsRng);
+        Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map(|h| h.to_string())
+            .map_err(|e| ApiError::Internal(e.to_string()))
+    })
+    .await?
+}
+
+/// Check `password` against the user's stored hash, off the async workers.
+/// A user with no password accepts only the empty password, matching
+/// upstream.
+pub async fn verify_password(user: &User, password: String) -> Result<bool, ApiError> {
+    let Some(hash) = user.password_hash.clone() else {
+        return Ok(password.is_empty());
+    };
+    run_hashing(move || {
+        PasswordHash::new(&hash)
             .map(|h| {
                 Argon2::default()
                     .verify_password(password.as_bytes(), &h)
                     .is_ok()
             })
-            .unwrap_or(false),
-    }
+            .unwrap_or(false)
+    })
+    .await
 }
 
 /// A new random access token.

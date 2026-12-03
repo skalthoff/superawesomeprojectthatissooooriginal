@@ -79,6 +79,12 @@ async fn wizard_then_login() {
     let (st, user) = h.call("GET", "/Startup/User", None, None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(user["Name"].is_string());
+    let (st, _) = h.call("POST", "/Startup/Complete", None, None).await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "can't finish before the admin has a password"
+    );
     let (st, _) = h
         .call(
             "POST",

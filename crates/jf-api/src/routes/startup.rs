@@ -99,7 +99,7 @@ async fn set_user(
     }
     state
         .db
-        .set_password_hash(u.id, Some(&hash_password(&password)?))
+        .set_password_hash(u.id, Some(&hash_password(password).await?))
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -115,7 +115,20 @@ async fn set_remote_access(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Finish the wizard. Refused until an administrator with a password
+/// exists; otherwise nobody could sign in afterwards to manage the server.
 async fn complete(State(state): State<AppState>, _: SetupOrAdmin) -> ApiResult<StatusCode> {
+    let has_admin = state
+        .db
+        .users()
+        .await?
+        .iter()
+        .any(|u| crate::auth::is_admin(u) && u.password_hash.is_some());
+    if !has_admin {
+        return Err(ApiError::BadRequest(
+            "Set the administrator's name and password before completing setup".into(),
+        ));
+    }
     state
         .update_settings(|s| s.startup_wizard_completed = true)
         .await?;

@@ -41,7 +41,8 @@ cargo run --release -- --config deploy/config.toml
 ```
 
 Config keys (all optional): `bind` (default `0.0.0.0:8096`), `data_dir`,
-`cache_dir`, `web_dir` (a jellyfin-web build to serve at `/web`), `base_url`.
+`cache_dir`, `web_dir` (a jellyfin-web build to serve at `/web`), `base_url`,
+`known_proxies` (reverse proxies trusted to report the client address).
 
 With Docker, the image bundles the official web client:
 

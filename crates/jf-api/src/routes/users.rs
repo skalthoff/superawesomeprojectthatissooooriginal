@@ -32,8 +32,10 @@ async fn authenticate_by_name(
         .db
         .user_by_name(name.trim())
         .await?
-        .filter(|u| verify_password(u, &pw))
         .ok_or(ApiError::Unauthorized)?;
+    if !verify_password(&user, pw).await? {
+        return Err(ApiError::Unauthorized);
+    }
     if user.policy.get("IsDisabled").and_then(Value::as_bool) == Some(true) {
         return Err(ApiError::Forbidden);
     }
