@@ -261,8 +261,32 @@ async fn import_one(
         .await?;
     for p in &playlists {
         // Playlist ids hash "%AppDataPath%/playlists/<name>", so a playlist
-        // with the same name on both servers has the same id: merge it.
-        if db.item(p.id).await?.is_some() {
+        // with the same name on both servers has the same id: merge it,
+        // keeping everyone's access (this owner gets an editing share).
+        if let Some(info) = db.playlist_info(p.id).await? {
+            let mut shares = info.shares.clone();
+            let owner = p.owner.and_then(|o| user_map.get(&o).copied());
+            let extra = p
+                .shares
+                .iter()
+                .filter_map(|(u, edit)| Some((*user_map.get(u)?, *edit)))
+                .chain(owner.map(|o| (o, true)));
+            for (u, edit) in extra {
+                if info.owner_user_id == Some(u) {
+                    continue;
+                }
+                match shares.iter_mut().find(|(s, _)| *s == u) {
+                    Some((_, e)) => *e |= edit,
+                    None => shares.push((u, edit)),
+                }
+            }
+            db.update_playlist(
+                p.id,
+                None,
+                Some(info.is_public || p.is_public),
+                Some(&shares),
+            )
+            .await?;
             r.playlists_merged += 1;
             continue;
         }

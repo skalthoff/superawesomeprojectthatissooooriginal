@@ -570,6 +570,9 @@ async fn imports_users_libraries_metadata_and_history() {
     );
     let (owner, _) = db.playlist_access(playlist).await.unwrap();
     assert_eq!(owner, Some(alice), "owner from playlist.xml");
+    let info = db.playlist_info(playlist).await.unwrap().unwrap();
+    assert!(info.can_edit(bob), "the music server's owner keeps editing");
+    assert!(info.can_edit(carol), "and its shares are kept");
 
     // Users keep ids, policies and settings; the old password works.
     let a = db.user_by_id(alice).await.unwrap().unwrap();

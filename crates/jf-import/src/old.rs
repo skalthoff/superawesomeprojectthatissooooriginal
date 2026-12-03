@@ -522,12 +522,7 @@ impl OldServer {
     /// A stored path with Jellyfin's virtual folder names expanded, as
     /// upstream's `ExpandVirtualPath` does.
     pub(crate) fn expand(&self, path: String) -> String {
-        for (token, real) in &self.virtual_paths {
-            if path.len() >= token.len() && path[..token.len()].eq_ignore_ascii_case(token) {
-                return format!("{real}{}", &path[token.len()..]);
-            }
-        }
-        path
+        expand_virtual(&self.virtual_paths, path)
     }
 
     /// `SELECT cols FROM table tail`, tolerating a missing table (no rows)
@@ -1499,9 +1494,38 @@ impl OldServer {
     }
 }
 
+fn expand_virtual(virtual_paths: &[(&str, String)], path: String) -> String {
+    for (token, real) in virtual_paths {
+        if path
+            .get(..token.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(token))
+        {
+            return format!("{real}{}", &path[token.len()..]);
+        }
+    }
+    path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_paths_expand() {
+        let v = [
+            ("%AppDataPath%", "/config/data".to_owned()),
+            ("%MetadataPath%", "/config/metadata".to_owned()),
+        ];
+        let e = |p: &str| expand_virtual(&v, p.to_owned());
+        assert_eq!(e("%appdatapath%/playlists/x"), "/config/data/playlists/x");
+        assert_eq!(
+            e("%MetadataPath%/library/a.jpg"),
+            "/config/metadata/library/a.jpg"
+        );
+        // A multi-byte character where a token would end must not panic.
+        assert_eq!(e("/media/films/éclair.mkv"), "/media/films/éclair.mkv");
+        assert_eq!(e("/media/é"), "/media/é");
+    }
 
     #[test]
     fn playback_reporting_times_are_local() {
