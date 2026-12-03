@@ -200,7 +200,11 @@ fn content_type(path: &std::path::Path) -> &'static str {
 }
 
 /// Serve a file with range, HEAD and conditional-request support.
-async fn serve_file(path: PathBuf, req: Request, attachment: bool) -> ApiResult<Response> {
+pub(crate) async fn serve_file(
+    path: PathBuf,
+    req: Request,
+    attachment: bool,
+) -> ApiResult<Response> {
     if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
         return Err(ApiError::NotFound);
     }

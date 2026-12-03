@@ -36,6 +36,8 @@ const MAX_AHEAD: u32 = 30;
 const JOIN_WINDOW: u32 = 4;
 /// Encodes nobody has asked anything of for this long are stopped.
 const IDLE: Duration = Duration::from_secs(45);
+/// Music transcodes at once.
+const AUDIO_JOBS: usize = 4;
 /// Longest a request waits for its segment.
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -166,6 +168,9 @@ struct Inner {
     cfg: Transcoding,
     gpu: Arc<Semaphore>,
     cpu: Arc<Semaphore>,
+    /// Music transcodes, separate from video so a few listeners skipping
+    /// tracks can't hold up a film falling back to the CPU.
+    audio: Arc<Semaphore>,
     state: Mutex<State>,
     ids: AtomicU64,
 }
@@ -192,6 +197,7 @@ impl Transcoder {
                 root: cache_root,
                 gpu: Arc::new(Semaphore::new(gpu)),
                 cpu: Arc::new(Semaphore::new(cfg.max_cpu_jobs.max(1))),
+                audio: Arc::new(Semaphore::new(AUDIO_JOBS)),
                 hw,
                 cfg,
                 state: Mutex::new(State::default()),
@@ -203,6 +209,28 @@ impl Transcoder {
     #[must_use]
     pub fn hardware(&self) -> &Hardware {
         &self.inner.hw
+    }
+
+    /// Music for `/Audio/{id}/universal`: transcoded from `start` seconds,
+    /// or from the cache.
+    ///
+    /// # Errors
+    /// If ffmpeg can't be started.
+    pub async fn audio(
+        &self,
+        input: &Path,
+        out: &crate::audio::AudioOut,
+        start: f64,
+    ) -> std::io::Result<crate::audio::AudioStream> {
+        crate::audio::stream(
+            &self.inner.ffmpeg,
+            &self.inner.root,
+            input,
+            out,
+            start,
+            &self.inner.audio,
+        )
+        .await
     }
 
     /// The best tier for this stream, ignoring load.

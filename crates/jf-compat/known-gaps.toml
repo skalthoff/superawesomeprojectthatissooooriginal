@@ -17,7 +17,6 @@
   "rename playlist",
   "reorder playlist",
   "similar artists",
-  "stream",
   "user playlists",
 ]
 "web-5-music" = [
@@ -27,5 +26,4 @@
   "delete playlist",
   "lyrics",
   "playlist items",
-  "stream a track",
 ]
