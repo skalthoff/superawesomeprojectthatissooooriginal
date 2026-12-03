@@ -641,6 +641,13 @@ async fn collections_group_movies_and_show_as_a_view() {
     let members = h.get(&format!("/Items?ParentId={c}&SortBy=SortName")).await;
     assert_eq!(names(&members), ["Aliens", "Heat"]);
 
+    // Marking the collection watched marks its members.
+    let (st, _) = h.call("POST", &format!("/UserPlayedItems/{c}"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let members = h.get(&format!("/Items?ParentId={c}&SortBy=SortName")).await;
+    assert_eq!(members["Items"][0]["UserData"]["Played"], true);
+    assert_eq!(members["Items"][1]["UserData"]["Played"], true);
+
     // A movie isn't a collection.
     let (st, _) = h
         .call(
