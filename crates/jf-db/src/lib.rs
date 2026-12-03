@@ -8,6 +8,7 @@ mod items;
 mod libraries;
 mod play_events;
 mod refresh;
+mod segments;
 mod sessions;
 mod settings;
 mod user_data;
@@ -25,6 +26,7 @@ pub use items::{Item, ItemQuery, ItemSort};
 pub use libraries::{LibraryRecord, ScanStats, library_id_for_name};
 pub use play_events::{PlayEvent, PlayEventKind};
 pub use refresh::{ImageRecord, MetadataUpdate, ProbeTarget, RefreshTarget, StoredImage};
+pub use segments::SegmentCandidate;
 pub use sessions::{NewSession, Session};
 pub use settings::ServerSettings;
 pub use user_data::{

@@ -3,6 +3,7 @@ mod images;
 pub(crate) mod items;
 mod library;
 mod localization;
+mod media_segments;
 mod playback;
 pub(crate) mod playstate;
 pub(crate) mod sessions;
@@ -33,6 +34,7 @@ pub fn router() -> Router<AppState> {
         .merge(images::router())
         .merge(playback::router())
         .merge(subtitles::router())
+        .merge(media_segments::router())
         .merge(socket::router())
         // Not implemented yet, but asked for by clients during setup and
         // login. Answer with "off" / "empty" rather than 404.

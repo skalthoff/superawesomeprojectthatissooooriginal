@@ -58,6 +58,16 @@ async fn main() -> anyhow::Result<()> {
             ))
     });
 
+    // Intro and credits detection, after each library refresh.
+    let detector = state.config.detect_segments.then(|| {
+        jf_segments::detector::Detector::new(
+            state.db.clone(),
+            &state.config.ffmpeg,
+            &state.config.cache_dir,
+        )
+        .spawn(state.refresher.subscribe())
+    });
+
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding {bind}"))?;
@@ -70,6 +80,9 @@ async fn main() -> anyhow::Result<()> {
 
     if let Some(p) = periodic {
         p.abort();
+    }
+    if let Some(d) = detector {
+        d.abort();
     }
     db.close().await;
     tracing::info!("stopped");

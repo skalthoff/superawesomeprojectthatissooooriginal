@@ -52,6 +52,9 @@ pub struct Config {
     pub probe_concurrency: usize,
     /// Minutes between automatic scans of every library; 0 turns them off.
     pub scan_interval_minutes: u64,
+    /// Find intros and credits in TV episodes after each scan (audio
+    /// fingerprints, on the CPU at low priority).
+    pub detect_segments: bool,
 }
 
 impl Default for Config {
@@ -67,6 +70,7 @@ impl Default for Config {
             ffprobe: PathBuf::from("ffprobe"),
             probe_concurrency: 4,
             scan_interval_minutes: 12 * 60,
+            detect_segments: true,
         }
     }
 }
