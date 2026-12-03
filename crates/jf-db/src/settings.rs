@@ -70,6 +70,16 @@ impl Db {
         Ok(s)
     }
 
+    /// A stored configuration document (`ServerConfiguration` or a named
+    /// section such as `network`), if one was saved.
+    pub async fn config_document(&self, key: &str) -> Result<Option<serde_json::Value>> {
+        self.get_setting(&format!("config:{key}")).await
+    }
+
+    pub async fn save_config_document(&self, key: &str, value: &serde_json::Value) -> Result<()> {
+        self.put_setting(&format!("config:{key}"), value).await
+    }
+
     pub async fn save_server_settings(&self, settings: &ServerSettings) -> Result<()> {
         self.put_setting(SERVER_SETTINGS_KEY, settings).await
     }

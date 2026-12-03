@@ -599,6 +599,13 @@ fn base(item: &Item, server_id: JfId, opts: &DtoOptions) -> Value {
     if opts.has("ProductionLocations") {
         v["ProductionLocations"] = strings(meta, "ProductionLocations").into();
     }
+    let all_locked = item.locked_fields.iter().any(|f| f == "All");
+    v["LockData"] = all_locked.into();
+    v["LockedFields"] = if all_locked {
+        json!([])
+    } else {
+        json!(item.locked_fields)
+    };
     if opts.has("ProviderIds") {
         v["ProviderIds"] = meta.get("ProviderIds").cloned().unwrap_or(json!({}));
     }
