@@ -204,7 +204,10 @@ async fn subtitle_stream(
         }
         Loaded::Text { text, format: have } => {
             let windowed = start > 0 || end.is_some_and(|e| e > 0);
-            let text = if have == format && !windowed {
+            // ASS/SSA keep their styles, positions and signs only as they
+            // are; renderers draw them against the video's own clock.
+            let styled = have == "ass" || have == "ssa";
+            let text = if have == format && (!windowed || styled) {
                 // As upstream: the original when nothing changes.
                 text
             } else {

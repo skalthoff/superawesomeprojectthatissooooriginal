@@ -173,11 +173,11 @@ fn ttml(track: &Track) -> String {
     );
     for c in &track.cues {
         let text = xml_escape(&strip_tags(&c.text)).replace('\n', "<br/>");
+        let (h1, m1, s1, f1) = hmsm(c.start);
+        let (h2, m2, s2, f2) = hmsm(c.end);
         let _ = writeln!(
             out,
-            "<p begin=\"{}\" dur=\"{}\">{text}</p>",
-            c.start,
-            c.end - c.start
+            "<p begin=\"{h1:02}:{m1:02}:{s1:02}.{f1:03}\" end=\"{h2:02}:{m2:02}:{s2:02}.{f2:03}\">{text}</p>"
         );
     }
     out.push_str("</div>\n</body>\n</tt>\n");
@@ -261,8 +261,8 @@ mod tests {
     #[test]
     fn ttml_escapes() {
         let t = write(&sample(), "ttml").unwrap();
-        assert!(
-            t.contains("<p begin=\"10000000\" dur=\"15000000\">Tom &amp; Jerry<br/>line two</p>")
-        );
+        assert!(t.contains(
+            "<p begin=\"00:00:01.000\" end=\"00:00:02.500\">Tom &amp; Jerry<br/>line two</p>"
+        ));
     }
 }

@@ -186,7 +186,13 @@ pub fn choose(
                 };
             }
         }
-        for p in profiles.iter().filter(embeddable) {
+        // Converting needs a remux or transcode; direct play sends the file
+        // as it is.
+        for p in profiles
+            .iter()
+            .filter(embeddable)
+            .filter(|_| play != PlayMethod::DirectPlay)
+        {
             let f = p.format.as_deref().unwrap_or_default();
             if converts_to(s, f) {
                 return Choice {
@@ -269,9 +275,21 @@ mod tests {
             profile("vtt", Method::External),
         ];
         let srt = sub("subrip", false);
-        // Direct play of an mkv: "subrip" isn't "srt" by name, but converts.
+        // Direct play of an mkv: "subrip" isn't "srt" by name, and the file
+        // goes out unchanged, so it can't be embedded; a remux converts it.
         assert_eq!(
             choose(&srt, &profiles, PlayMethod::DirectPlay, Some("mkv"), false).method,
+            Method::External
+        );
+        assert_eq!(
+            choose(
+                &srt,
+                &profiles,
+                PlayMethod::DirectStream,
+                Some("mkv"),
+                false
+            )
+            .method,
             Method::Embed
         );
         // HLS transcode: never embed, prefer the HLS playlist.
