@@ -33,7 +33,7 @@ const RETRY_ERROR: Duration = Duration::hours(6);
 const VARIOUS_ARTISTS: &str = "89ad4ac3-39f7-470e-963a-56509c546377";
 
 /// What a remote pass did.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteCounts {
     /// Items that got internet metadata.
     pub updated: usize,
@@ -41,6 +41,8 @@ pub struct RemoteCounts {
     pub not_found: usize,
     /// Lookups that failed (network, service errors).
     pub failed: usize,
+    /// The items that got internet metadata.
+    pub updated_ids: Vec<JfId>,
 }
 
 /// The result of looking up one item.
@@ -114,6 +116,7 @@ impl Remote<'_> {
         match r {
             Ok(Outcome::Updated) => {
                 counts.updated += 1;
+                counts.updated_ids.push(id);
                 self.db.set_remote_state(id, RemoteStatus::Ok, None).await?;
             }
             Ok(Outcome::Skipped) => {
