@@ -348,7 +348,15 @@ async fn import_one(
 
     // Collection members, in order: by old id, then by path. Members not
     // found keep their old id and attach when they appear.
-    let resolve = |item: Option<JfId>, path: Option<&str>| -> Option<JfId> {
+    // An entry not found among the scanned items gets the id the scanner
+    // will give it at its (mapped) path, using the old item's type, or
+    // Audio for an audio playlist; failing that it keeps its old id.
+    let old_by_id: HashMap<JfId, &OldItem> = old_items.iter().map(|i| (i.id, i)).collect();
+    let old_by_path: HashMap<&str, &OldItem> = old_items
+        .iter()
+        .filter_map(|i| Some((i.path.as_deref()?, i)))
+        .collect();
+    let resolve = |item: Option<JfId>, path: Option<&str>, audio: bool| -> Option<JfId> {
         if let Some(i) = item {
             if let Some(&n) = id_map.get(&i) {
                 return Some(n);
@@ -357,24 +365,30 @@ async fn import_one(
                 return Some(i);
             }
         }
-        if let Some(p) = path
-            && let Some(&n) = by_path.get(&src.map_media(p))
+        let mapped = path.map(|p| src.map_media(p));
+        if let Some(p) = &mapped
+            && let Some(&n) = by_path.get(p)
         {
             return Some(n);
         }
-        item.or_else(|| {
-            let p = src.map_media(path?);
-            old_items
-                .iter()
-                .find(|i| i.path.as_deref() == Some(p.as_str()))
-                .map(|i| i.id)
-        })
+        let old = item
+            .and_then(|i| old_by_id.get(&i))
+            .or_else(|| old_by_path.get(mapped.as_deref()?))
+            .copied();
+        let path = mapped.or_else(|| old?.path.clone());
+        let kind = old
+            .and_then(|o| o.kind)
+            .or(audio.then_some(ItemKind::Audio));
+        match (kind, path) {
+            (Some(k), Some(p)) => Some(JfId::for_item(k.type_full_name(), &p, false)),
+            _ => item.or_else(|| old.map(|o| o.id)),
+        }
     };
     for b in &boxsets {
         let members: Vec<JfId> = b
             .entries
             .iter()
-            .filter_map(|(i, p)| resolve(*i, p.as_deref()))
+            .filter_map(|(i, p)| resolve(*i, p.as_deref(), false))
             .collect();
         r.collection_items += members.len();
         db.add_to_collection(b.id, &members).await?;
@@ -388,14 +402,8 @@ async fn import_one(
             .entries
             .iter()
             .filter_map(|(i, path)| {
-                // An entry known only by a path that isn't scanned (yet)
-                // is kept with the id a track there would get; the music
-                // scanner relinks entries by path.
-                let item = resolve(*i, path.as_deref()).or_else(|| {
-                    path.as_deref().map(|p| {
-                        JfId::for_item(ItemKind::Audio.type_full_name(), &src.map_media(p), false)
-                    })
-                })?;
+                let audio = p.media_type.as_deref() == Some("Audio");
+                let item = resolve(*i, path.as_deref(), audio)?;
                 let entry_id = if seen.insert(item) {
                     item
                 } else {
