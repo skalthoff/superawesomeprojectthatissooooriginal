@@ -24,12 +24,13 @@ FROM ${JELLYFIN_WEB_IMAGE} AS web
 # ---- build -----------------------------------------------------------------
 # Cache mounts keep the cargo registry and target dir between builds on the
 # same Docker host (a developer machine, or the self-hosted CI runners), so
-# only changed crates recompile.
+# only changed crates recompile. `sharing=locked` makes concurrent builds
+# take turns, so one never copies out a binary another just overwrote.
 FROM ${RUST_IMAGE} AS build
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,id=jellyfin-rs-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=jellyfin-rs-target,target=/src/target \
+    --mount=type=cache,id=jellyfin-rs-target,target=/src/target,sharing=locked \
     cargo build --release --locked --bin jellyfin-rs \
  && cp target/release/jellyfin-rs /jellyfin-rs
 

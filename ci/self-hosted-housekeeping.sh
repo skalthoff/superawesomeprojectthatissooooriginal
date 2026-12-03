@@ -6,11 +6,14 @@ set -uo pipefail
 cache=${JF_CI_CACHE:-$HOME/.cache/jellyfin-rs-ci}
 max_target_gb=${JF_CI_MAX_TARGET_GB:-40}
 
-if [ -d "$cache/target" ]; then
-    gb=$(( $(du -sk "$cache/target" | cut -f1) / 1024 / 1024 ))
+# Only this runner's own target dir: no other job uses it while this one
+# runs (see self-hosted-setup.sh).
+target=$cache/target-${RUNNER_NAME:?}
+if [ -d "$target" ]; then
+    gb=$(( $(du -sk "$target" | cut -f1) / 1024 / 1024 ))
     if [ "$gb" -gt "$max_target_gb" ]; then
         echo "target dir is ${gb} GB (> ${max_target_gb}); clearing it"
-        rm -rf "$cache/target"
+        rm -rf "$target"
     fi
 fi
 
