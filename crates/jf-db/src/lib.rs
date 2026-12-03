@@ -40,7 +40,7 @@ pub use music::{
     TrackUpdate,
 };
 pub use names::{NameQuery, name_id};
-pub use play_events::{PlayEvent, PlayEventKind};
+pub use play_events::{Play, PlayEvent, PlayEventKind, PlaybackSoFar};
 pub use playlists::{NewPlaylist, NewPlaylistEntry, PlaylistInfo, playlists_folder_id};
 pub use recommend::{RecEvent, RecItem, RecUserData};
 pub use refresh::{ImageRecord, MetadataUpdate, ProbeTarget, RefreshTarget, StoredImage};
@@ -89,7 +89,7 @@ impl Db {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
+            .busy_timeout(Duration::from_secs(30));
         Self::connect(options, 8).await
     }
 
@@ -113,6 +113,14 @@ impl Db {
     pub async fn ping(&self) -> Result<()> {
         sqlx::query("SELECT 1").execute(&self.pool).await?;
         Ok(())
+    }
+
+    /// A transaction that takes the write lock at once. A deferred one
+    /// that reads first and writes later can't wait for another writer
+    /// (SQLite answers "database is locked" straight away), so every
+    /// writing transaction starts this way.
+    pub(crate) async fn write_tx(&self) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
     }
 
     /// Close all connections, flushing the WAL.
