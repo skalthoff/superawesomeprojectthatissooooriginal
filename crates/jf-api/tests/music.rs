@@ -296,6 +296,14 @@ async fn music_browse() {
         .await;
     assert_eq!(names(&album_artists), ["Test Artist"]);
     assert_eq!(album_artists["Items"][0]["Type"], "MusicArtist");
+    let lyrebird = h
+        .get(&format!(
+            "/Genres?userId={}&IncludeItemTypes=Audio,MusicAlbum,MusicArtist",
+            h.user
+        ))
+        .await;
+    assert_eq!(names(&lyrebird), ["Indie"]);
+    assert_eq!(lyrebird["Items"][0]["Type"], "MusicGenre");
     let genres = h.get(&format!("/MusicGenres?ParentId={lib}")).await;
     assert_eq!(names(&genres), ["Indie"]);
     assert_eq!(genres["Items"][0]["Id"], genre_id);
@@ -465,6 +473,16 @@ async fn playlists() {
     let order: Vec<&str> = e.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(order, ["Alpha", "Bravo", "Charlie", "Alpha"]);
     assert_ne!(e[3].1, e[0].1, "a repeat gets its own entry id");
+
+    // Lyrebird lists a playlist's tracks through /Items.
+    let via_items = h
+        .get(&format!(
+            "/Items?ParentId={pl}&UserId={}&IncludeItemTypes=Audio&Fields=PlaylistItemId",
+            h.user
+        ))
+        .await;
+    assert_eq!(entries(&via_items), e);
+    assert_eq!(via_items["TotalRecordCount"], 4);
 
     // Move the last entry to the top, then remove it.
     let st = h

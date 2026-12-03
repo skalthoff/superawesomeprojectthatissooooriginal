@@ -279,13 +279,31 @@ async fn items(
     q: Q,
 ) -> ApiResult<Json<Value>> {
     let v = viewer(&auth, q.id("UserId")?)?;
-    visible(&s, &v, id).await?;
+    playlist_items(&s, &v, id, &q).await
+}
+
+/// A playlist's entries in order, with `PlaylistItemId`. Also what
+/// `/Items?ParentId={playlist}` answers (Lyrebird lists tracks that way).
+pub(crate) async fn playlist_items(
+    s: &AppState,
+    v: &Viewer,
+    id: JfId,
+    q: &Q,
+) -> ApiResult<Json<Value>> {
+    let s = s.clone();
+    visible(&s, v, id).await?;
     let entries = s.db.playlist_entries(id).await?;
     let ids: Vec<JfId> = entries.iter().map(|(_, i)| *i).collect();
     let by_id = items_by_id(&s, ids, v.libraries.clone()).await?;
+    let kinds: Vec<ItemKind> = q
+        .list("IncludeItemTypes")
+        .iter()
+        .filter_map(|k| k.parse().ok())
+        .collect();
     let present: Vec<(JfId, &Item)> = entries
         .iter()
         .filter_map(|(e, i)| Some((*e, by_id.get(i)?)))
+        .filter(|(_, i)| kinds.is_empty() || kinds.contains(&i.kind))
         .collect();
     let total = present.len();
     let start: usize = q.int("StartIndex").unwrap_or(0);
@@ -296,7 +314,7 @@ async fn items(
         &s,
         v.user,
         &page_items,
-        &DtoOptions::from_query(&q, v.is_admin),
+        &DtoOptions::from_query(q, v.is_admin),
     )
     .await?;
     for (d, (e, _)) in dtos.iter_mut().zip(&page) {
