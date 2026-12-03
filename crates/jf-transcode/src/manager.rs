@@ -296,6 +296,7 @@ impl Transcoder {
         let dir = self.dir(stream, family);
         let init = dir.join("init.mp4");
         if init.exists() {
+            cache::touch(&init);
             return Ok(init);
         }
         // Any finished encode's header will do: they are identical.
@@ -303,7 +304,12 @@ impl Transcoder {
             return Ok(init);
         }
         self.segment(stream, owner, hint).await?;
-        if self.adopt_init(&dir, &init)? {
+        // The encode may have fallen back to another encoder family.
+        let (family, _) = self.family_for(stream, owner, hint);
+        let dir = self.dir(stream, family);
+        let init = dir.join("init.mp4");
+        if init.exists() || self.adopt_init(&dir, &init)? {
+            cache::touch(&init);
             return Ok(init);
         }
         Err(TranscodeError::Failed("no init segment written".into()))
@@ -352,6 +358,13 @@ impl Transcoder {
     ) -> Result<PathBuf, TranscodeError> {
         if n >= stream.spec.layout.count() {
             return Err(TranscodeError::OutOfRange(n));
+        }
+        if matches!(stream.spec.video_out, VideoOut::Copy) {
+            // Copied video can only be cut at the source's own keyframes,
+            // which the fixed grid doesn't know about.
+            return Err(TranscodeError::Failed(
+                "video copy needs a keyframe-based segment layout".into(),
+            ));
         }
         let deadline = Instant::now() + WAIT;
         let mut attempts = 0;
@@ -601,14 +614,28 @@ impl Transcoder {
         if let Err(e) = &result {
             tracing::warn!(job = job.id, tier = job.tier.name(), error = %e, "transcode failed");
         }
-        // Clean up partial files and the encoder's own playlist.
-        if let Ok(rd) = std::fs::read_dir(&job.dir) {
-            for e in rd.flatten() {
-                let name = e.file_name();
-                let name = name.to_string_lossy();
-                if name.ends_with(".tmp") || name == format!("job-{}.m3u8", job.start) {
-                    let _ = std::fs::remove_file(e.path());
+        // Clean up this encode's partial segment and its own playlist,
+        // leaving alone anything another running encode is writing.
+        {
+            let st = self.inner.state.lock().unwrap();
+            let next = job.next.load(Ordering::Relaxed);
+            for n in job.start..=next {
+                let others_writing = st.jobs.iter().any(|j| {
+                    j.id != job.id
+                        && j.dir == job.dir
+                        && !j.finished()
+                        && j.start <= n
+                        && n <= j.next.load(Ordering::Relaxed)
+                });
+                if !others_writing {
+                    let _ = std::fs::remove_file(job.dir.join(format!("{n}.{ext}.tmp")));
                 }
+            }
+            let others_same_start = st.jobs.iter().any(|j| {
+                j.id != job.id && j.dir == job.dir && j.start == job.start && !j.finished()
+            });
+            if !others_same_start {
+                let _ = std::fs::remove_file(job.dir.join(format!("job-{}.m3u8", job.start)));
             }
         }
         *job.exit.lock().unwrap() = Some(result);

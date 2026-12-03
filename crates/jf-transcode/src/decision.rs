@@ -33,7 +33,9 @@ pub struct PlaybackRequest {
     pub enable_transcoding: bool,
     pub allow_video_stream_copy: bool,
     pub allow_audio_stream_copy: bool,
-    pub always_burn_in_subtitles: bool,
+    /// Upstream's `AlwaysBurnInSubtitleWhenTranscoding`: when the file is
+    /// transcoded anyway, burn the subtitle in. It never forces a transcode.
+    pub always_burn_in_when_transcoding: bool,
 }
 
 impl Default for PlaybackRequest {
@@ -48,7 +50,7 @@ impl Default for PlaybackRequest {
             enable_transcoding: true,
             allow_video_stream_copy: true,
             allow_audio_stream_copy: true,
-            always_burn_in_subtitles: false,
+            always_burn_in_when_transcoding: false,
         }
     }
 }
@@ -428,7 +430,7 @@ pub fn decide(
     };
 
     let sub_tc = subtitle.map(|s| {
-        if req.always_burn_in_subtitles {
+        if req.always_burn_in_when_transcoding {
             None
         } else {
             subtitle_delivery(p, s, container, true)

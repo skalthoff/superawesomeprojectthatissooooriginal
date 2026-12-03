@@ -15,6 +15,7 @@ pub mod decision;
 pub mod hw;
 pub mod ladder;
 pub mod manager;
+pub mod plan;
 pub mod profile;
 pub mod reason;
 pub mod segments;

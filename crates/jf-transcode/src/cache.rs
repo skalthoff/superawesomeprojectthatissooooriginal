@@ -28,12 +28,18 @@ pub fn touch(path: &Path) {
     }
 }
 
-/// Is `name` something the cache manages (a segment or an init file)?
-fn is_cached_file(name: &str) -> bool {
+/// Is `name` a media segment the cache manages?
+fn is_segment(name: &str) -> bool {
     let Some((stem, ext)) = name.rsplit_once('.') else {
         return false;
     };
-    matches!(ext, "ts" | "mp4") && (stem.parse::<u32>().is_ok() || stem.starts_with("init"))
+    matches!(ext, "ts" | "mp4") && stem.parse::<u32>().is_ok()
+}
+
+/// Is `name` an fMP4 header? Headers are kept as long as any segment in
+/// their directory is, since none of those play without one.
+fn is_init(name: &str) -> bool {
+    name.starts_with("init") && name.ends_with(".mp4")
 }
 
 /// Delete least recently used segments until the cache under `root` is at
@@ -46,7 +52,11 @@ pub fn evict(root: &Path, budget: u64, busy: &HashSet<PathBuf>) -> u64 {
     walk(root, 0, &mut dirs, &mut |path, meta| {
         total += meta.len();
         let busy_dir = path.parent().is_some_and(|p| busy.contains(p));
-        if !busy_dir {
+        let segment = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_segment);
+        if !busy_dir && segment {
             let t = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             files.push((t, meta.len(), path.to_owned()));
         }
@@ -63,6 +73,28 @@ pub fn evict(root: &Path, budget: u64, busy: &HashSet<PathBuf>) -> u64 {
         }
         if std::fs::remove_file(&path).is_ok() {
             freed += len;
+        }
+    }
+    // Headers whose segments are all gone go too.
+    for d in &dirs {
+        if busy.contains(d) {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(d) else {
+            continue;
+        };
+        let names: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .collect();
+        if !names.iter().any(|n| is_segment(n)) {
+            for n in names.iter().filter(|n| is_init(n)) {
+                let p = d.join(n);
+                if let Ok(m) = std::fs::metadata(&p) {
+                    freed += m.len();
+                }
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
     // Drop directories left empty (deepest first).
@@ -93,7 +125,11 @@ fn walk(
         if meta.is_dir() {
             dirs.push(path.clone());
             walk(&path, depth + 1, dirs, f);
-        } else if e.file_name().to_str().is_some_and(is_cached_file) {
+        } else if e
+            .file_name()
+            .to_str()
+            .is_some_and(|n| is_segment(n) || is_init(n))
+        {
             f(&path, &meta);
         }
     }
@@ -120,12 +156,18 @@ mod tests {
                 .unwrap();
         }
         std::fs::write(a.join("notes.txt"), "not ours").unwrap();
+        std::fs::write(a.join("init.mp4"), [0u8; 10]).unwrap();
+        std::fs::write(b.join("init.mp4"), [0u8; 10]).unwrap();
 
-        // 4000 bytes, budget 3000: goal 2700, so the two oldest go.
+        // 4020 bytes, budget 3000: goal 2700, so the two oldest segments
+        // go, and with them the header no segment needs any more.
         let freed = evict(root.path(), 3000, &HashSet::new());
-        assert_eq!(freed, 2000);
+        assert_eq!(freed, 2010);
         assert!(!a.join("0.ts").exists() && !a.join("1.ts").exists());
+        assert!(!a.join("init.mp4").exists());
         assert!(b.join("2.ts").exists());
+        // Headers are never evicted ahead of their segments.
+        assert!(b.join("init.mp4").exists());
         assert!(a.join("notes.txt").exists());
 
         // Busy directories are never touched.
