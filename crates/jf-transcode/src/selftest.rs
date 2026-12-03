@@ -272,6 +272,22 @@ pub async fn run(ffmpeg: &Path, ffprobe: &Path, hw: &Hardware, work: &Path) -> R
                     continue;
                 }
                 let input = if is_hdr { &hdr } else { &sdr };
+                // Transcodes never take a full-GPU chain detection found
+                // broken; report that instead of failing on it.
+                let opencl_moves =
+                    is_hdr && hw.toolbox.gpu_tonemap == Some(command::GpuTonemap::Opencl);
+                if tier == Tier::Gpu(command::Accel::Qsv)
+                    && hw.toolbox.qsv_map.is_none()
+                    && !opencl_moves
+                {
+                    r.note(format!(
+                        "skip  {} {}{}: no full-GPU path here; CPU decode + QSV covers it",
+                        tier.name(),
+                        codec.name(),
+                        if is_hdr { " HDR10->SDR" } else { "" }
+                    ));
+                    continue;
+                }
                 let label = format!(
                     "{} {}{}",
                     tier.name(),

@@ -253,7 +253,14 @@ impl Transcoder {
         let gpu_tonemap_missing =
             *hdr == HdrHandling::Tonemap && self.inner.hw.toolbox.gpu_tonemap.is_none();
         let text_burn = spec.burn_in.as_ref().is_some_and(command::BurnIn::is_text);
+        // Only OpenCL tone mapping moves frames to QSV by itself; every
+        // other full-GPU chain needs a mapping that works here.
+        let tb = &self.inner.hw.toolbox;
+        let opencl_moves =
+            *hdr == HdrHandling::Tonemap && tb.gpu_tonemap == Some(command::GpuTonemap::Opencl);
+        let no_qsv_path = accel == command::Accel::Qsv && tb.qsv_map.is_none() && !opencl_moves;
         if !gpu_decodes(&spec.video_in)
+            || no_qsv_path
             || gpu_tonemap_missing
             || text_burn
             || st.no_gpu_decode.contains(&spec.input)

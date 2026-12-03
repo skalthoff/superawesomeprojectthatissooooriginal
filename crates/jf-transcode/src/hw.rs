@@ -13,7 +13,7 @@ use std::time::Duration;
 use jf_core::config::{HwAccel, TonemapMethod, Transcoding};
 use tokio::process::Command;
 
-use crate::command::{Accel, CpuTonemap, GpuTonemap, Toolbox};
+use crate::command::{Accel, CpuTonemap, GpuTonemap, QsvMap, Toolbox};
 use crate::decision::EncoderSupport;
 
 /// What this machine can do.
@@ -40,6 +40,7 @@ impl Hardware {
                 render_node: PathBuf::new(),
                 gpu_tonemap: None,
                 cpu_tonemap,
+                qsv_map: None,
             },
             notes: Vec::new(),
         }
@@ -172,6 +173,60 @@ async fn try_tonemap(ffmpeg: &Path, render: &str, method: GpuTonemap) -> Result<
     trial(ffmpeg, &a).await
 }
 
+/// A short H.264 file to decode on the GPU, since how decoded frames
+/// reach the encoder is what the full-GPU chain depends on.
+async fn trial_clip(ffmpeg: &Path) -> Option<PathBuf> {
+    let path = std::env::temp_dir().join(format!("jf-hw-trial-{}.mkv", std::process::id()));
+    let mut a = s(TEST_INPUT);
+    a.extend(s(&[
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+    ]));
+    a.push(path.to_string_lossy().into_owned());
+    trial(ffmpeg, &a).await.ok().map(|()| path)
+}
+
+/// Decode `clip` on the GPU and encode it with `encoder` through the
+/// same filters a full-GPU SDR transcode uses, at the same size (the
+/// case that broke on the Arc).
+async fn try_full_gpu(
+    ffmpeg: &Path,
+    render: &str,
+    clip: &Path,
+    accel: Accel,
+    map: Option<QsvMap>,
+    encoder: &str,
+) -> Result<(), String> {
+    let mut a = match accel {
+        Accel::Qsv => qsv_devices(render),
+        Accel::Vaapi => vaapi_devices(render),
+    };
+    a.extend(s(&[
+        "-hwaccel",
+        "vaapi",
+        "-hwaccel_output_format",
+        "vaapi",
+        "-hwaccel_device",
+        "va",
+        "-i",
+    ]));
+    a.push(clip.to_string_lossy().into_owned());
+    let mut vf = vec!["scale_vaapi=w=1280:h=720:format=nv12:out_range=tv:extra_hw_frames=24"];
+    if let Some(m) = map {
+        vf.extend(m.filters());
+    }
+    a.extend(s(&["-vf", &vf.join(","), "-c:v", encoder]));
+    if encoder.ends_with("_qsv") {
+        a.extend(s(&["-preset", "veryfast", "-look_ahead", "0"]));
+    }
+    a.extend(s(&["-b:v", "3000000", "-f", "null", "-"]));
+    trial(ffmpeg, &a).await
+}
+
 /// Probe the machine. Takes a few seconds with a GPU, less without.
 pub async fn detect(ffmpeg: &Path, cfg: &Transcoding) -> Hardware {
     let filters = list(ffmpeg, "-filters").await;
@@ -247,6 +302,46 @@ pub async fn detect(ffmpeg: &Path, cfg: &Transcoding) -> Hardware {
         return hw;
     }
     hw.toolbox.render_node = cfg.render_node.clone();
+    if hw.accel == Some(Accel::Qsv) {
+        match trial_clip(ffmpeg).await {
+            Some(clip) => {
+                for m in [QsvMap::Derive, QsvMap::Reverse] {
+                    match try_full_gpu(ffmpeg, &render, &clip, Accel::Qsv, Some(m), "h264_qsv")
+                        .await
+                    {
+                        Ok(()) => {
+                            hw.notes.push(format!(
+                                "full GPU (VA-API decode, QSV encode, {m:?} map): ok"
+                            ));
+                            hw.toolbox.qsv_map = Some(m);
+                            break;
+                        }
+                        Err(e) => hw.notes.push(format!(
+                            "full GPU (VA-API decode, QSV encode, {m:?} map): failed: {e}"
+                        )),
+                    }
+                }
+                if hw.toolbox.qsv_map.is_none() {
+                    // For the record: does the same chain work with
+                    // the VA-API encoder?
+                    let r = try_full_gpu(ffmpeg, &render, &clip, Accel::Vaapi, None, "h264_vaapi")
+                        .await;
+                    hw.notes.push(format!(
+                        "full GPU (VA-API decode and encode): {}",
+                        r.err().map_or("ok".into(), |e| format!("failed: {e}"))
+                    ));
+                    hw.notes
+                        .push("SDR video is decoded on the CPU and encoded on the GPU".into());
+                }
+                let _ = tokio::fs::remove_file(&clip).await;
+            }
+            None => {
+                hw.notes
+                    .push("no trial clip (libx264 missing?): assuming the usual QSV chain".into());
+                hw.toolbox.qsv_map = Some(QsvMap::Derive);
+            }
+        }
+    }
     let order: &[GpuTonemap] = match cfg.tonemap {
         TonemapMethod::Off => &[],
         TonemapMethod::Opencl => &[GpuTonemap::Opencl],
