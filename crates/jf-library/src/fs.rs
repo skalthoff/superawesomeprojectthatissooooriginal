@@ -72,9 +72,33 @@ pub fn should_ignore(name: &str, is_dir: bool) -> bool {
             .any(|w| stem == *w || stem.ends_with(&format!(".{w}")))
 }
 
+thread_local! {
+    /// Folders and files that could not be read during the current scan.
+    static ERRORS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_error(path: &Path, e: &std::io::Error) {
+    tracing::warn!(path = %path.display(), error = %e, "cannot read");
+    ERRORS.with(|errs| errs.borrow_mut().push(format!("{}: {e}", path.display())));
+}
+
+/// Start collecting read errors on this thread.
+pub(crate) fn reset_errors() {
+    ERRORS.with(|errs| errs.borrow_mut().clear());
+}
+
+/// Read errors collected since [`reset_errors`].
+pub(crate) fn take_errors() -> Vec<String> {
+    ERRORS.with(|errs| std::mem::take(&mut *errs.borrow_mut()))
+}
+
 /// List a directory, skipping ignored entries, sorted by name. A folder
-/// that holds a `.ignore` file lists as empty. Unreadable folders also list
-/// as empty, with a warning.
+/// that holds a `.ignore` file lists as empty.
+///
+/// A folder or entry that can't be read lists as empty (or is left out)
+/// and the error is recorded: a scan that hit any error must not be used to
+/// remove items, since the files are probably still there. Broken symlinks
+/// are skipped without an error.
 #[must_use]
 pub fn list(dir: &Path) -> Vec<Entry> {
     if dir.join(".ignore").exists() {
@@ -83,29 +107,47 @@ pub fn list(dir: &Path) -> Vec<Entry> {
     let read = match std::fs::read_dir(dir) {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(path = %dir.display(), error = %e, "cannot read folder");
+            record_error(dir, &e);
             return Vec::new();
         }
     };
-    let mut out: Vec<Entry> = read
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_owned();
-            // Follow symlinks, as upstream does.
-            let meta = std::fs::metadata(e.path()).ok()?;
-            let is_dir = meta.is_dir();
-            if should_ignore(&name, is_dir) {
-                return None;
+    let mut out: Vec<Entry> = Vec::new();
+    for entry in read {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                record_error(dir, &e);
+                continue;
             }
-            Some(Entry {
-                path: e.path().to_str()?.to_owned(),
-                name,
-                is_dir,
-                size: if is_dir { 0 } else { meta.len() },
-                modified: meta.modified().ok().map(DateTime::<Utc>::from),
-            })
-        })
-        .collect();
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let path = entry.path();
+        // Follow symlinks, as upstream does.
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                record_error(&path, &e);
+                continue;
+            }
+        };
+        let is_dir = meta.is_dir();
+        if should_ignore(&name, is_dir) {
+            continue;
+        }
+        let Some(path) = path.to_str().map(str::to_owned) else {
+            continue;
+        };
+        out.push(Entry {
+            path,
+            name,
+            is_dir,
+            size: if is_dir { 0 } else { meta.len() },
+            modified: meta.modified().ok().map(DateTime::<Utc>::from),
+        });
+    }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }

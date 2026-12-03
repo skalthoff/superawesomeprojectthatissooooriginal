@@ -234,3 +234,41 @@ fn missing_or_empty_folders_refuse_to_scan() {
     let gone = lib(&dir.path().join("nope"), CollectionType::Movies);
     assert!(scan(&gone).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn unreadable_subfolder_refuses_to_scan() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path();
+    touch(r, "Show/Season 1/Show S01E01.mkv");
+    touch(r, "Other/Other S01E01.mkv");
+    let season = r.join("Show/Season 1");
+    std::fs::set_permissions(&season, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root ignores permissions; only check when the folder really is locked.
+    let locked = std::fs::read_dir(&season).is_err();
+    let result = scan(&lib(r, CollectionType::TvShows));
+    std::fs::set_permissions(&season, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if locked {
+        assert!(
+            matches!(result, Err(jf_library::ScanError::ReadErrors(_))),
+            "{result:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_entry_refuses_to_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path();
+    touch(r, "Heat (1995)/Heat (1995).mkv");
+    // A symlink loop can't be read even by root.
+    std::os::unix::fs::symlink("loop", r.join("Heat (1995)/loop")).unwrap();
+    let result = scan(&lib(r, CollectionType::Movies));
+    assert!(
+        matches!(result, Err(jf_library::ScanError::ReadErrors(ref e)) if e.len() == 1),
+        "{result:?}"
+    );
+}

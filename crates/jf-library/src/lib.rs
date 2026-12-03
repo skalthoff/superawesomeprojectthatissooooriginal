@@ -65,6 +65,9 @@ pub enum ScanError {
     /// remove every item (and its watch history) when, say, a disk is not
     /// mounted, so the scan is abandoned instead.
     FolderUnavailable(String),
+    /// Some folders or files below the library folders could not be read.
+    /// A partial scan would remove their items, so it is abandoned.
+    ReadErrors(Vec<String>),
 }
 
 impl std::fmt::Display for ScanError {
@@ -72,6 +75,13 @@ impl std::fmt::Display for ScanError {
         match self {
             Self::FolderUnavailable(p) => {
                 write!(f, "library folder {p} is missing, unreadable or empty")
+            }
+            Self::ReadErrors(errs) => {
+                write!(f, "{} paths could not be read", errs.len())?;
+                if let Some(first) = errs.first() {
+                    write!(f, ", first: {first}")?;
+                }
+                Ok(())
             }
         }
     }
@@ -84,7 +94,8 @@ impl std::error::Error for ScanError {}
 ///
 /// # Errors
 /// [`ScanError::FolderUnavailable`] if any library folder can't be listed
-/// or is empty.
+/// or is empty; [`ScanError::ReadErrors`] if anything below them couldn't
+/// be read.
 pub fn scan(library: &Library) -> Result<Vec<ScannedItem>, ScanError> {
     for root in &library.paths {
         let readable = std::fs::read_dir(root).is_ok_and(|mut d| d.next().is_some());
@@ -92,6 +103,7 @@ pub fn scan(library: &Library) -> Result<Vec<ScannedItem>, ScanError> {
             return Err(ScanError::FolderUnavailable(root.clone()));
         }
     }
+    fs::reset_errors();
     let mut out = Vec::new();
     for root in &library.paths {
         let root = root.trim_end_matches('/');
@@ -102,6 +114,10 @@ pub fn scan(library: &Library) -> Result<Vec<ScannedItem>, ScanError> {
             CollectionType::TvShows => tv::scan_root(library, root, &mut out),
             CollectionType::Music => {}
         }
+    }
+    let errors = fs::take_errors();
+    if !errors.is_empty() {
+        return Err(ScanError::ReadErrors(errors));
     }
     prune_empty_folders(&mut out);
     Ok(out)

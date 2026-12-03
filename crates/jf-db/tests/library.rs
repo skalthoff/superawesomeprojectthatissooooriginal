@@ -121,3 +121,43 @@ async fn scan_store_query_rescan() {
 async fn sqlx_set_name(db: &Db, id: jf_core::id::JfId, name: &str) {
     db.set_item_metadata_for_test(id, name).await.unwrap();
 }
+
+#[tokio::test]
+async fn recursive_query_under_non_ascii_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path();
+    touch(r, "Sammlung Über/Heat (1995).mkv");
+    touch(r, "Sammlung Über/Ronin (1998).mkv");
+    let root = r.to_str().unwrap().to_owned();
+    let db = Db::open_in_memory().await.unwrap();
+    let lib = db
+        .create_library(
+            "Filme",
+            Some("movies"),
+            std::slice::from_ref(&root),
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    let l = Library {
+        id: lib.id,
+        collection_type: CollectionType::Movies,
+        paths: vec![root.clone()],
+    };
+    db.apply_scan(lib.id, &scan(&l).unwrap()).await.unwrap();
+    let folder = db
+        .item_by_path(r.join("Sammlung Über").to_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let (movies, _) = db
+        .query_items(&ItemQuery {
+            parent_id: Some(folder.id),
+            recursive: true,
+            include_kinds: vec![ItemKind::Movie],
+            ..ItemQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(movies.len(), 2);
+}

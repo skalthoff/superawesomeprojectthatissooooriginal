@@ -290,7 +290,10 @@ impl ItemQuery {
                             q.push("i.library_id = ")
                                 .push_bind(p.library_id.map(|l| l.to_n()))
                                 .push(" AND substr(i.path, 1, ")
-                                .push_bind(i64::try_from(path.len() + 1).unwrap_or(i64::MAX))
+                                // SQLite's substr counts characters, not bytes.
+                                .push_bind(
+                                    i64::try_from(path.chars().count() + 1).unwrap_or(i64::MAX),
+                                )
                                 .push(") = ")
                                 .push_bind(format!("{path}/"));
                         }
