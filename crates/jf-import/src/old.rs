@@ -113,7 +113,13 @@ pub(crate) fn parse_playlist(
     created: Option<DateTime<Utc>>,
     data: &str,
 ) -> Option<OldPlaylist> {
-    let v: Value = serde_json::from_str(data).ok()?;
+    // Older rows may have no JSON at all; their entries come from the XML
+    // file next to the item, so keep the item with what we know.
+    let v: Value = if data.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        serde_json::from_str(data).ok()?
+    };
     let gid = |v: &Value| v.as_str().and_then(|s| s.parse::<JfId>().ok());
     let entries = v
         .get("LinkedChildren")
@@ -201,29 +207,61 @@ fn split(s: Option<String>) -> Vec<String> {
     .unwrap_or_default()
 }
 
-/// Copy a database, with its `-wal` and `-shm` files, into `dir` and open
-/// the copy read-only.
+/// Size and modification time of a database and its WAL, to tell whether
+/// the server wrote to them while they were being copied.
+fn stamp(db: &Path, wal: &Path) -> Vec<Option<(u64, std::time::SystemTime)>> {
+    [db, wal]
+        .iter()
+        .map(|p| {
+            std::fs::metadata(p)
+                .ok()
+                .and_then(|m| Some((m.len(), m.modified().ok()?)))
+        })
+        .collect()
+}
+
+/// Copy a database and its `-wal` file into `dir` and open the copy.
 ///
 /// Opening the original in place would either miss changes still in the
 /// WAL (immutable mode) or need write access to the folder to replay it.
-/// A copy sees exactly what the old server last committed and can't touch
-/// its files.
+/// The two files are copied one after the other, so a server writing or
+/// checkpointing in between would leave a torn pair: the copy is retried
+/// until neither file changed while it ran. The `-shm` index is not
+/// copied; SQLite rebuilds it from the WAL.
 async fn open_snapshot(path: &Path, dir: &Path) -> Result<Pool, sqlx::Error> {
+    let err = |m: String| sqlx::Error::Configuration(m.into());
     let name = path
         .file_name()
-        .ok_or_else(|| sqlx::Error::Configuration("database path has no file name".into()))?;
+        .ok_or_else(|| err("database path has no file name".into()))?;
     let copy = dir.join(name);
-    for suffix in ["", "-wal", "-shm"] {
-        let mut from = path.as_os_str().to_owned();
-        from.push(suffix);
-        let mut to = copy.as_os_str().to_owned();
-        to.push(suffix);
-        let from = std::path::PathBuf::from(from);
-        if suffix.is_empty() || from.is_file() {
-            std::fs::copy(&from, std::path::PathBuf::from(to)).map_err(|e| {
-                sqlx::Error::Configuration(format!("copying {}: {e}", from.display()).into())
-            })?;
+    let wal = |p: &Path| {
+        let mut s = p.as_os_str().to_owned();
+        s.push("-wal");
+        std::path::PathBuf::from(s)
+    };
+    let (src_wal, dst_wal) = (wal(path), wal(&copy));
+    let mut stable = false;
+    for attempt in 0..10 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
+        let before = stamp(path, &src_wal);
+        std::fs::copy(path, &copy).map_err(|e| err(format!("copying {}: {e}", path.display())))?;
+        let _ = std::fs::remove_file(&dst_wal);
+        if src_wal.is_file() {
+            std::fs::copy(&src_wal, &dst_wal)
+                .map_err(|e| err(format!("copying {}: {e}", src_wal.display())))?;
+        }
+        if stamp(path, &src_wal) == before {
+            stable = true;
+            break;
+        }
+    }
+    if !stable {
+        return Err(err(format!(
+            "{} kept changing while being copied; stop the old server and retry",
+            path.display()
+        )));
     }
     // Opened read-write so SQLite can fold the copied WAL in; only the
     // copy is touched.
@@ -1412,6 +1450,12 @@ mod tests {
             p.entries[2].0.unwrap().to_n(),
             "bbbbbbbb000000000000000000000002"
         );
+    }
+
+    #[test]
+    fn playlist_without_data_is_kept() {
+        let p = parse_playlist(JfId::new_random(), "Old".into(), None, "").unwrap();
+        assert!(p.entries.is_empty() && p.owner.is_none());
     }
 
     #[test]
