@@ -27,6 +27,10 @@ use crate::state::AppState;
 /// How long a code stays usable, as upstream.
 const LIFETIME: Duration = Duration::from_secs(10 * 60);
 
+/// Codes waiting at once. Asking is open to anyone, so this bounds what a
+/// flood of requests can hold.
+const MAX_PENDING: usize = 64;
+
 #[derive(Debug, Clone)]
 struct Request {
     code: String,
@@ -80,6 +84,12 @@ async fn initiate(State(s): State<AppState>, client: ClientInfo) -> ApiResult<Js
         return Err(ApiError::BadRequest("a device id is required".into()));
     }
     let mut m = s.quick_connect.live().await;
+    // A device asking again replaces its earlier code.
+    let device = client.device_id.clone();
+    m.retain(|_, r| r.user.is_some() || r.client.device_id != device);
+    if m.len() >= MAX_PENDING {
+        return Err(ApiError::TooManyRequests);
+    }
     // Six digits, not already handed out.
     let code = loop {
         let n = uuid::Uuid::new_v4().as_u128() % 1_000_000;

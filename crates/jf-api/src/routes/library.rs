@@ -299,16 +299,15 @@ async fn refresh_item(
     }
     let (r, hub, lib) = (s.refresher.clone(), s.hub.clone(), item.library_id);
     tokio::spawn(async move {
-        let mut changed = Vec::new();
-        for id in ids {
-            match r.refresh_item_remote(id, mode).await {
-                Ok(Some(_)) => changed.push(id),
-                Ok(None) => {}
-                Err(e) => tracing::warn!(%id, error = %e, "metadata refresh failed"),
+        match r.refresh_items_remote(&ids, mode).await {
+            Ok(Some(counts)) => {
+                if let Some(lib) = lib {
+                    hub.library_changed(lib, &[], &counts.updated_ids, &[])
+                        .await;
+                }
             }
-        }
-        if let Some(lib) = lib {
-            hub.library_changed(lib, &[], &changed, &[]).await;
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "metadata refresh failed"),
         }
     });
     Ok(StatusCode::NO_CONTENT)
