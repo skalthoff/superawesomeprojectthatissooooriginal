@@ -1,4 +1,4 @@
-mod admin;
+pub(crate) mod admin;
 mod audio;
 mod branding;
 mod collections;

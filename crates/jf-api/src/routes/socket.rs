@@ -64,6 +64,9 @@ async fn run(
     }
     // "SessionsStart" asks for the session list every N ms.
     let mut sessions_every: Option<tokio::time::Interval> = None;
+    // "ScheduledTasksInfoStart" does the same for the task list, which the
+    // dashboard's Scheduled Tasks page and scan button show progress from.
+    let mut tasks_every: Option<tokio::time::Interval> = None;
     let mut idle = tokio::time::interval(Duration::from_secs(KEEP_ALIVE_SECS * 2));
     idle.tick().await;
     // A logged-out session loses its socket within this long.
@@ -72,6 +75,14 @@ async fn run(
     loop {
         let sessions_tick = async {
             match sessions_every.as_mut() {
+                Some(i) => {
+                    i.tick().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let tasks_tick = async {
+            match tasks_every.as_mut() {
                 Some(i) => {
                     i.tick().await;
                 }
@@ -116,7 +127,24 @@ async fn run(
                         sessions_every = Some(tokio::time::interval(Duration::from_millis(every)));
                     }
                     "SessionsStop" => sessions_every = None,
+                    "ScheduledTasksInfoStart" if auth.is_admin() => {
+                        let every = m["Data"]
+                            .as_str()
+                            .and_then(|d| d.split(',').nth(1))
+                            .and_then(|n| n.trim().parse::<u64>().ok())
+                            .unwrap_or(1500)
+                            .max(1000);
+                        tasks_every = Some(tokio::time::interval(Duration::from_millis(every)));
+                    }
+                    "ScheduledTasksInfoStop" => tasks_every = None,
                     _ => {}
+                }
+            }
+            () = tasks_tick => {
+                let list = json!([crate::routes::admin::task_dto(&s)]);
+                let msg = message("ScheduledTasksInfo", list);
+                if socket.send(Message::Text(msg.into())).await.is_err() {
+                    break;
                 }
             }
             () = sessions_tick => {

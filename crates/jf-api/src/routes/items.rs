@@ -967,6 +967,19 @@ async fn genres(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult<
             .await?
             .is_some_and(|i| i.kind == ItemKind::CollectionFolder),
     };
+    // Jellyfin Web's Genres tab in a music library asks with only the
+    // library as parent; Jellyfin answers with music genres there, and
+    // a plain genre led to an empty list of movies and shows.
+    if let Some(p) = q.id("ParentId")?
+        && state
+            .db
+            .libraries()
+            .await?
+            .iter()
+            .any(|l| l.id == p && l.collection_type.as_deref() == Some("music"))
+    {
+        return crate::routes::music::music_genre_list(&state, &auth, &q).await;
+    }
     if library_scope
         && !include.is_empty()
         && include.iter().all(|k| {
