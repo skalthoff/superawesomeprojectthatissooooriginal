@@ -6,13 +6,16 @@
 //!    touch the database when a folder is missing or unreadable.
 //! 2. **Local metadata**: NFO files and images next to the media, re-read
 //!    only for items whose files changed.
-//! 3. **Probe** new or changed media files with ffprobe for their streams,
-//!    chapters and runtime.
-//! 4. **Remote metadata** (when providers are configured): TMDB,
+//! 3. **Music** (music libraries only): tags, lyrics files, album
+//!    roll-ups and embedded cover art; see [`music`].
+//! 4. **Probe** new or changed media files with ffprobe for their streams,
+//!    chapters and runtime. Tracks whose tags were read are skipped.
+//! 5. **Remote metadata** (when providers are configured): TMDB,
 //!    MusicBrainz and friends for items never looked up, filling only what
 //!    the earlier passes and the Jellyfin import left empty.
 
 mod local;
+pub mod music;
 mod remote;
 
 pub use remote::RemoteCounts;
@@ -27,6 +30,7 @@ use jf_db::{Db, DbError, LibraryRecord, ScanStats};
 use jf_library::{CollectionType, Library, ScanError};
 use jf_media::Prober;
 use jf_providers::Providers;
+pub use music::{MusicOptions, MusicReport};
 use tokio::sync::broadcast;
 
 /// Why a refresh did not run or stopped.
@@ -48,6 +52,10 @@ pub enum RefreshError {
     Unauthorized,
 }
 
+/// Longest a library refresh spends on internet lookups before leaving the
+/// rest for the next refresh.
+const REMOTE_PASS_BUDGET: Duration = Duration::from_secs(20 * 60);
+
 fn pass_error(e: remote::PassError) -> RefreshError {
     match e {
         remote::PassError::Db(e) => RefreshError::Db(e),
@@ -61,6 +69,7 @@ pub struct RefreshReport {
     pub scan: ScanStats,
     /// Items whose NFO or images were read again.
     pub local_updated: usize,
+    pub music: MusicReport,
     pub probed: usize,
     pub probe_failed: usize,
     /// Internet metadata lookups.
@@ -92,6 +101,7 @@ pub struct Refresher {
     db: Db,
     prober: Prober,
     providers: Option<Providers>,
+    music: MusicOptions,
     running: Arc<Mutex<HashSet<JfId>>>,
     events: broadcast::Sender<RefreshEvent>,
 }
@@ -117,6 +127,7 @@ impl Refresher {
             db,
             prober,
             providers: None,
+            music: MusicOptions::default(),
             running: Arc::new(Mutex::new(HashSet::new())),
             events: broadcast::channel(64).0,
         }
@@ -165,6 +176,7 @@ impl Refresher {
                 &settings.metadata_country_code,
             ),
             mode,
+            deadline: None,
         })
     }
 
@@ -177,7 +189,8 @@ impl Refresher {
         let Some(providers) = &self.providers else {
             return Ok(counts);
         };
-        let remote = self.remote(providers, RemoteMode::FillMissing).await?;
+        let mut remote = self.remote(providers, RemoteMode::FillMissing).await?;
+        remote.deadline = Some(tokio::time::Instant::now() + REMOTE_PASS_BUDGET);
         let targets = self
             .db
             .remote_targets(Some(library_id), remote::kinds_for(collection_type))
@@ -212,6 +225,13 @@ impl Refresher {
     #[must_use]
     pub fn subscribe(&self) -> broadcast::Receiver<RefreshEvent> {
         self.events.subscribe()
+    }
+
+    /// Use these settings for music libraries.
+    #[must_use]
+    pub fn with_music(mut self, music: MusicOptions) -> Self {
+        self.music = music;
+        self
     }
 
     /// Whether a library is being refreshed now.
@@ -301,6 +321,8 @@ impl Refresher {
                 updated = r.scan.updated,
                 removed = r.scan.removed,
                 local = r.local_updated,
+                tags_read = r.music.tags_read,
+                albums = r.music.albums_rolled_up,
                 probed = r.probed,
                 probe_failed = r.probe_failed,
                 remote_updated = r.remote.updated,
@@ -319,9 +341,8 @@ impl Refresher {
         probe: bool,
     ) -> Result<RefreshReport, RefreshError> {
         let ct = record.collection_type.as_deref().unwrap_or("");
-        let collection_type = CollectionType::parse(ct)
-            .filter(|c| *c != CollectionType::Music)
-            .ok_or_else(|| RefreshError::Unsupported(ct.to_owned()))?;
+        let collection_type =
+            CollectionType::parse(ct).ok_or_else(|| RefreshError::Unsupported(ct.to_owned()))?;
         let library = Library {
             id: record.id,
             collection_type,
@@ -335,8 +356,16 @@ impl Refresher {
         let scan = self.db.apply_scan(record.id, &items).await?;
         drop(items);
 
-        let mut updated = self.local_pass(record.id).await?;
+        let is_music = collection_type == CollectionType::Music;
+        let mut updated = self.local_pass(record.id, is_music).await?;
         let local_updated = updated.len();
+        let music = if is_music {
+            let (report, ids) = music::music_pass(&self.db, &self.music, record).await?;
+            updated.extend(ids);
+            report
+        } else {
+            MusicReport::default()
+        };
         let (probed, probe_failed) = if probe {
             let (ids, failed) = self.probe_pass(record.id).await?;
             let n = ids.len();
@@ -360,6 +389,7 @@ impl Refresher {
         Ok(RefreshReport {
             scan,
             local_updated,
+            music,
             probed,
             probe_failed,
             remote,
@@ -367,8 +397,17 @@ impl Refresher {
         })
     }
 
-    async fn local_pass(&self, library_id: JfId) -> Result<Vec<JfId>, RefreshError> {
-        let targets = self.db.refresh_targets(library_id).await?;
+    async fn local_pass(
+        &self,
+        library_id: JfId,
+        is_music: bool,
+    ) -> Result<Vec<JfId>, RefreshError> {
+        let mut targets = self.db.refresh_targets(library_id).await?;
+        if is_music {
+            // Tracks have no NFO files or images of their own; looking
+            // would list the album folder once per track.
+            targets.retain(|t| t.kind != jf_core::item::ItemKind::Audio);
+        }
         let found = tokio::task::spawn_blocking(move || local::local_pass(&targets))
             .await
             .map_err(|e| RefreshError::Task(e.to_string()))?;

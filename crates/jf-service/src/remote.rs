@@ -64,6 +64,10 @@ pub(crate) struct Remote<'a> {
     pub providers: &'a Providers,
     pub locale: Locale,
     pub mode: RemoteMode,
+    /// Stop starting new lookups after this, so a huge first pass (20,000
+    /// albums at MusicBrainz's one a second) doesn't hold up refreshes of
+    /// other libraries. What's left is picked up by the next refresh.
+    pub deadline: Option<tokio::time::Instant>,
 }
 
 /// The item kinds a library of this type gets internet metadata for.
@@ -95,6 +99,9 @@ impl Remote<'_> {
             .into_iter()
             .partition(|t| matches!(t.kind, ItemKind::Season | ItemKind::Episode));
         for t in rest.iter().chain(&series) {
+            if self.out_of_time() {
+                return Ok(());
+            }
             let r = self.lookup(t).await;
             self.record(t.id, r, counts).await?;
         }
@@ -111,6 +118,11 @@ impl Remote<'_> {
             self.record(t.id, r, &mut counts).await?;
         }
         Ok(counts)
+    }
+
+    fn out_of_time(&self) -> bool {
+        self.deadline
+            .is_some_and(|d| tokio::time::Instant::now() >= d)
     }
 
     async fn record(
@@ -268,6 +280,9 @@ impl Remote<'_> {
         let series_ids: Vec<JfId> = by_series.keys().copied().collect();
         let mut series_ext = self.db.external_ids_for(&series_ids).await?;
         for (series, items) in by_series {
+            if self.out_of_time() {
+                return Ok(());
+            }
             let ids = series_ext.remove(&series).unwrap_or_default();
             // Only the series' own lookup searches by name; children of a
             // series that wasn't found wait for it.

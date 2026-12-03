@@ -250,7 +250,46 @@ async fn imports_users_libraries_metadata_and_history() {
     ] {
         conn.execute(sql.as_str()).await.unwrap();
     }
+    conn.execute(
+        format!(
+            "INSERT INTO UserData (ItemId, UserId, CustomDataKey, IsFavorite, PlayCount, Played,
+                PlaybackPositionTicks)
+             VALUES ('00000000-0000-0000-0000-000000000001', '{b}', 'tt0078748', 1, 1, 1, 0),
+                    ('00000000-0000-0000-0000-000000000001', '{b}', 'nothing-matches', 1, 1, 1, 0)",
+            b = g(bob)
+        )
+        .as_str(),
+    )
+    .await
+    .unwrap();
+    // A collection whose second entry is only known by path, and a third
+    // entry that is gone.
+    let boxset = JfId::new_random();
+    conn.execute(
+        format!(
+            "ALTER TABLE BaseItems ADD COLUMN Data TEXT;
+             INSERT INTO BaseItems (Id, Type, Path, Name, Overview, Data) VALUES ('{}',
+               'MediaBrowser.Controller.Entities.Movies.BoxSet',
+               '/config/data/collections/Alien Collection [boxset]', 'Alien Collection',
+               'All the Alien films.',
+               '{{\"LinkedChildren\":[{{\"Path\":\"{}\",\"Type\":\"Manual\"}},
+                  {{\"ItemId\":\"{}\",\"Type\":\"Manual\"}}]}}')",
+            g(boxset),
+            movie_path.display(),
+            g(gone)
+        )
+        .as_str(),
+    )
+    .await
+    .unwrap();
     conn.close().await.unwrap();
+    let server_id = JfId::new_random();
+    touch(&cfg, "data/device.txt", server_id.0.to_string().as_bytes());
+    touch(
+        &cfg,
+        "config/system.xml",
+        b"<?xml version=\"1.0\"?>\n<ServerConfiguration>\n  <ServerName>kenmore &amp; co</ServerName>\n  <PreferredMetadataLanguage>de</PreferredMetadataLanguage>\n</ServerConfiguration>\n",
+    );
 
     // Playback Reporting's own database.
     let mut pr = SqliteConnectOptions::new()
@@ -280,13 +319,29 @@ async fn imports_users_libraries_metadata_and_history() {
     std::fs::create_dir_all(mcfg.join("data")).unwrap();
     let bob_music = JfId::new_random();
     let carol = JfId::new_random();
+    // Written in WAL mode and copied while still open, so carol and the
+    // history exist only in the -wal file, as on a server that hasn't
+    // checkpointed. An older fork schema: no MediaSegments, fewer columns.
+    let live = tmp.path().join("live");
+    std::fs::create_dir_all(&live).unwrap();
     let mut m = SqliteConnectOptions::new()
-        .filename(mcfg.join("data/jellyfin.db"))
+        .filename(live.join("jellyfin.db"))
         .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .connect()
         .await
         .unwrap();
+    m.execute("PRAGMA wal_autocheckpoint = 0").await.unwrap();
     m.execute(SCHEMA).await.unwrap();
+    m.execute(
+        "DROP TABLE MediaSegments;
+         ALTER TABLE Users DROP COLUMN CastReceiverId;
+         ALTER TABLE DisplayPreferences DROP COLUMN TvHome;
+         ALTER TABLE UserData DROP COLUMN Likes;",
+    )
+    .await
+    .unwrap();
+    m.execute("PRAGMA wal_checkpoint(TRUNCATE)").await.unwrap();
     m.execute(
         format!(
             "INSERT INTO Users (Id, Username, SubtitleMode, SyncPlayAccess)
@@ -307,6 +362,17 @@ async fn imports_users_libraries_metadata_and_history() {
     )
     .await
     .unwrap();
+    for f in ["jellyfin.db", "jellyfin.db-wal", "jellyfin.db-shm"] {
+        if live.join(f).exists() {
+            std::fs::copy(live.join(f), mcfg.join("data").join(f)).unwrap();
+        }
+    }
+    assert!(
+        std::fs::metadata(mcfg.join("data/jellyfin.db-wal"))
+            .unwrap()
+            .len()
+            > 0
+    );
     m.close().await.unwrap();
 
     let db = Db::open_in_memory().await.unwrap();
@@ -323,16 +389,19 @@ async fn imports_users_libraries_metadata_and_history() {
                 config_dir: cfg.clone(),
                 config_prefix: "/config".into(),
                 label: "video".into(),
+                path_map: Vec::new(),
             },
             Source {
                 config_dir: tmp.path().join("nowhere"),
                 config_prefix: "/config".into(),
                 label: "music".into(),
+                path_map: Vec::new(),
             },
         ],
         &Options {
             scan: true,
             image_dir: image_dir.clone(),
+            timezone: None,
         },
     )
     .await;
@@ -346,16 +415,19 @@ async fn imports_users_libraries_metadata_and_history() {
                 config_dir: cfg.clone(),
                 config_prefix: "/config".into(),
                 label: "video".into(),
+                path_map: Vec::new(),
             },
             Source {
                 config_dir: mcfg.clone(),
                 config_prefix: "/config".into(),
                 label: "music".into(),
+                path_map: Vec::new(),
             },
         ],
         &Options {
             scan: true,
             image_dir: image_dir.clone(),
+            timezone: Some(chrono_tz::America::Los_Angeles),
         },
     )
     .await
@@ -369,6 +441,20 @@ async fn imports_users_libraries_metadata_and_history() {
     assert_eq!(
         video.user_data_unattached, 1,
         "the deleted item's history is kept"
+    );
+    assert_eq!((video.user_data_recovered, video.user_data_dropped), (1, 1));
+    assert_eq!((video.collections, video.collection_items), (1, 2));
+    let members = db.collection_members(boxset).await.unwrap();
+    assert_eq!(members, [movie, gone], "found by path; missing member kept");
+    let c = db.item(boxset).await.unwrap().unwrap();
+    assert_eq!(c.overview.as_deref(), Some("All the Alien films."));
+    let settings = db.server_settings("x").await.unwrap();
+    assert_eq!(settings.server_id, server_id, "clients see the same server");
+    assert_eq!(settings.server_name, "kenmore & co");
+    assert_eq!(settings.preferred_metadata_language, "de");
+    assert!(
+        settings.startup_wizard_completed,
+        "no setup wizard after import"
     );
     let music = &reports[1].1;
     assert_eq!((music.users, music.users_merged), (1, 1));
@@ -447,6 +533,10 @@ async fn imports_users_libraries_metadata_and_history() {
     assert_eq!(
         d[&movie].last_played_at.unwrap().to_rfc3339(),
         "2026-11-02T21:00:00+00:00"
+    );
+    assert!(
+        d[&movie].is_favorite,
+        "detached row found its movie by IMDb id"
     );
     assert!(
         d[&song].is_favorite && d[&song].play_count == 12,

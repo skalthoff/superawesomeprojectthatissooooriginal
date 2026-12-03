@@ -45,7 +45,13 @@ docker inspect jellyfin jellyfin-music \
   container mounts media somewhere else (for example `/mnt/speedy/plex/movies`
   at `/media/movies`), add the same mapping to both services in
   `compose.yml` before importing. If the two old containers disagree on a
-  path, tell Claude: the importer has to remap one of them.
+  path, mount the media once and remap the odd one out with
+  `--map-path OLD=NEW` on the import command (for example
+  `--map-path /music=/mnt/speedy/Music`, repeatable). Remapped items get new
+  ids; their history is matched by path.
+- Time zone: Playback Reporting stores the old servers' local time. The
+  importer reads `TZ` from `.env`; set it to the zone the old containers ran
+  in (`docker exec jellyfin date` shows it), or pass `--timezone`.
 - Config: note the host dir mounted at `/config` for each. Those go in `.env`
   as `OLD_VIDEO_CONFIG` and `OLD_MUSIC_CONFIG`.
 - User: note `user=`. Empty means the old servers ran as root.
@@ -104,6 +110,22 @@ docker exec jellyfin-rs jellyfin-rs transcode-selftest   # once the transcoding 
 
 `vainfo` should list `iHD` and HEVC/AV1 encode entrypoints. The selftest
 tries QSV, VAAPI and CPU pipelines and checks keyframe alignment.
+
+**P6. Metadata keys.** New items get metadata from TMDB with your own key
+(not Jellyfin's built-in one). Keep it on kenmore only, never in the repo:
+
+```sh
+cd $STACK
+install -m 600 /dev/null secrets.env
+cat >> secrets.env <<'KEYS'
+JELLYFIN_RS_TMDB_API_KEY=<your TMDB v3 API key>
+# JELLYFIN_RS_DISCOGS_TOKEN=<optional Discogs personal token>
+KEYS
+```
+
+Compose loads `secrets.env` into the container if it exists. Imported items
+are never looked up again, so the key only matters for media added after
+the changeover (and a full library refresh).
 
 ---
 

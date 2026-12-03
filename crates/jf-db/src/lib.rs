@@ -8,8 +8,10 @@ mod edit;
 mod import;
 mod items;
 mod libraries;
+mod music;
 mod names;
 mod play_events;
+mod playlists;
 mod refresh;
 mod remote;
 mod segments;
@@ -30,8 +32,13 @@ pub use edit::{EditField, EditValue, ItemEdit};
 pub use import::{ImportedSession, ImportedUser};
 pub use items::{Item, ItemQuery, ItemSort};
 pub use libraries::{LibraryRecord, ScanStats, library_id_for_name};
+pub use music::{
+    AlbumTrackRow, AlbumUpdate, ArtTarget, Link, LinkType, LyricRow, TagTarget, TrackTagResult,
+    TrackUpdate,
+};
 pub use names::{NameQuery, name_id};
 pub use play_events::{PlayEvent, PlayEventKind};
+pub use playlists::{NewPlaylist, NewPlaylistEntry};
 pub use refresh::{ImageRecord, MetadataUpdate, ProbeTarget, RefreshTarget, StoredImage};
 pub use remote::{RemoteMode, RemoteStatus, RemoteTarget};
 pub use segments::SegmentCandidate;

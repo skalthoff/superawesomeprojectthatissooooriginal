@@ -153,7 +153,7 @@ async fn refresh_refuses_missing_folder_and_keeps_items() {
 }
 
 #[tokio::test]
-async fn music_libraries_are_not_scanned_yet() {
+async fn unreadable_tracks_fall_back_to_ffprobe() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "Artist/Album/01 Track.flac", b"x");
     let db = Db::open_in_memory().await.unwrap();
@@ -166,8 +166,25 @@ async fn music_libraries_are_not_scanned_yet() {
         )
         .await
         .unwrap();
-    let refresher = Refresher::new(db, Prober::new("ffprobe", 1));
-    let err = refresher.refresh_library(lib.id).await.unwrap_err();
+    let refresher = Refresher::new(db.clone(), Prober::new("ffprobe", 1));
+    let report = refresher.refresh_library(lib.id).await.unwrap();
+    assert_eq!(report.scan.added, 3, "artist, album and track: {report:?}");
+    assert_eq!(report.music.tags_failed, 1);
+    // ffprobe gets the file next, and neither retries until
+    // the file changes.
+    assert_eq!(
+        report.probed + report.probe_failed,
+        usize::from(have("ffprobe"))
+    );
+    let again = refresher.refresh_library(lib.id).await.unwrap();
+    assert_eq!(again.music.tags_failed, 0);
+    assert_eq!(again.probed + again.probe_failed, 0);
+
+    let books = db
+        .create_library("Books", Some("books"), &[], &serde_json::json!({}))
+        .await
+        .unwrap();
+    let err = refresher.refresh_library(books.id).await.unwrap_err();
     assert!(matches!(err, RefreshError::Unsupported(_)), "{err}");
 }
 

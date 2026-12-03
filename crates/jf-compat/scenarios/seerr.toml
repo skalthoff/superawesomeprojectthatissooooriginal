@@ -1,0 +1,81 @@
+# Seerr (request manager): logs in as the admin, creates an API key, then
+# syncs libraries with it. Users then sign in to Seerr with their Jellyfin
+# accounts. API-key calls carry no user.
+client = "seerr"
+title = "Connect, create an API key, sync libraries, check availability"
+source = "Seerr 2.x: server/api/jellyfin.ts (login, createApiToken, getLibraries, getLibraryContents, getRecentlyAdded, getItemData, getSeasons, getEpisodes), jellyfin scanner"
+identity = 'MediaBrowser Client="Seerr", Device="Seerr", DeviceId="c2VlcnItY29tcGF0", Version="2.7.3"'
+
+[[step]]
+req = "GET /System/Info/Public"
+
+[[step]]
+name = "admin login"
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+expect = { equals = { "User.Policy.IsAdministrator" = true } }
+
+[[step]]
+req = "GET /System/Info"
+save = { server_name = "ServerName" }
+
+[[step]]
+name = "create API key"
+req = "POST /Auth/Keys?App=Seerr"
+
+[[step]]
+name = "find API key"
+req = "GET /Auth/Keys"
+save = { api_key = "Items[AppName=Seerr].AccessToken" }
+
+[[step]]
+name = "api key: libraries"
+token_var = "api_key"
+req = "GET /Library/MediaFolders"
+expect = { min_items = { Items = 3 }, present = ["Items[CollectionType=movies].Id"] }
+
+[[step]]
+name = "api key: users to import"
+token_var = "api_key"
+req = "GET /Users"
+expect = { min_items = { "" = 1 } }
+
+[[step]]
+name = "api key: library contents"
+token_var = "api_key"
+req = "GET /Items?SortBy=SortName&SortOrder=Ascending&IncludeItemTypes=Series,Movie,Others&Recursive=true&StartIndex=0&ParentId=${movies_view}&collapseBoxSetItems=false"
+expect = { min_items = { Items = 2 } }
+
+[[step]]
+name = "api key: recently added"
+token_var = "api_key"
+req = "GET /Items/Latest?Limit=12&ParentId=${movies_view}&userId=${user_id}"
+
+[[step]]
+name = "api key: item data"
+token_var = "api_key"
+req = "GET /Items?ids=${movie_id}&fields=ProviderIds,MediaSources,Width,Height,IsHD,DateCreated"
+expect = { present = ["Items.0.ProviderIds", "Items.0.MediaSources.0.MediaStreams"] }
+
+[[step]]
+name = "api key: series item data"
+token_var = "api_key"
+req = "GET /Items?ids=${series_id}&fields=ProviderIds,DateCreated"
+
+[[step]]
+name = "api key: seasons"
+token_var = "api_key"
+req = "GET /Shows/${series_id}/Seasons"
+expect = { min_items = { Items = 1 } }
+
+[[step]]
+name = "api key: episodes"
+token_var = "api_key"
+req = "GET /Shows/${series_id}/Episodes?seasonId=${season_id}"
+expect = { min_items = { Items = 2 } }
+
+[[step]]
+name = "delete API key"
+req = "DELETE /Auth/Keys/${api_key}"
+why = "cleanup; Seerr leaves its key in place"

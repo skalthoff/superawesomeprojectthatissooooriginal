@@ -11,6 +11,11 @@ x-common: &common
     - "${RENDER_GID:?set RENDER_GID in .env (getent group render)}"
   devices:
     - /dev/dri/renderD128:/dev/dri/renderD128   # Intel Arc A380
+  # Secrets that must never be in the repo (S's TMDB key, Discogs token),
+  # kept in secrets.env next to this file on kenmore (RUNBOOK.md, P6).
+  env_file:
+    - path: secrets.env
+      required: false
   environment:
     RUST_LOG: info
     TZ: ${TZ:-Etc/UTC}

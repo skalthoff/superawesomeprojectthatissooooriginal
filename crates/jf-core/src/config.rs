@@ -50,6 +50,9 @@ pub struct Config {
     pub ffprobe: PathBuf,
     /// How many files to probe at once during a scan.
     pub probe_concurrency: usize,
+    /// How many audio files to read tags (and cover art) from at once
+    /// while scanning music.
+    pub music_scan_concurrency: usize,
     /// Minutes between automatic scans of every library; 0 turns them off.
     pub scan_interval_minutes: u64,
     /// Internet metadata (TMDB, MusicBrainz, ...).
@@ -136,6 +139,7 @@ impl Default for Config {
             ffmpeg: PathBuf::from("ffmpeg"),
             ffprobe: PathBuf::from("ffprobe"),
             probe_concurrency: 4,
+            music_scan_concurrency: 8,
             scan_interval_minutes: 12 * 60,
             metadata: MetadataConfig::default(),
             detect_segments: true,

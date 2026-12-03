@@ -1,0 +1,73 @@
+# Bring a fresh server to a known state: run the first-start wizard as
+# Jellyfin Web does, then add the fixture libraries and wait for the scan.
+client = "setup"
+title = "First-start wizard and fixture libraries"
+source = "jellyfin-web wizard pages (wizardstart, wizarduser, wizardremoteaccess, wizardfinish) and the dashboard's Add Library dialog"
+identity = 'MediaBrowser Client="Jellyfin Web", Device="Firefox", DeviceId="compat-setup", Version="12.4.0"'
+
+[[step]]
+req = "GET /System/Info/Public"
+expect = { equals = { StartupWizardCompleted = false } }
+
+[[step]]
+req = "GET /Startup/Configuration"
+
+[[step]]
+req = "POST /Startup/Configuration"
+json = { ServerName = "compat", UICulture = "en-US", MetadataCountryCode = "US", PreferredMetadataLanguage = "en" }
+
+[[step]]
+req = "GET /Startup/User"
+why = "Jellyfin creates the first user here and returns its default name"
+
+[[step]]
+req = "POST /Startup/User"
+json = { Name = "${user}", Password = "${password}" }
+
+[[step]]
+req = "POST /Startup/RemoteAccess"
+json = { EnableRemoteAccess = true, EnableAutomaticPortMapping = false }
+
+[[step]]
+req = "POST /Startup/Complete"
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken" }
+
+[[step]]
+name = "add Movies library"
+req = "POST /Library/VirtualFolders?name=Movies&collectionType=movies&refreshLibrary=false"
+json = { LibraryOptions = { EnableRealtimeMonitor = false, PathInfos = [{ Path = "${media}/movies" }] } }
+
+[[step]]
+name = "add Shows library"
+req = "POST /Library/VirtualFolders?name=Shows&collectionType=tvshows&refreshLibrary=false"
+json = { LibraryOptions = { EnableRealtimeMonitor = false, PathInfos = [{ Path = "${media}/tv" }] } }
+
+[[step]]
+name = "add Music library"
+req = "POST /Library/VirtualFolders?name=Music&collectionType=music&refreshLibrary=false"
+json = { LibraryOptions = { EnableRealtimeMonitor = false, PathInfos = [{ Path = "${media}/music" }] } }
+
+[[step]]
+req = "POST /Library/Refresh"
+
+[[step]]
+name = "wait for movies"
+req = "GET /Items?Recursive=true&IncludeItemTypes=Movie"
+retry_secs = 60
+expect = { min_items = { Items = 2 } }
+
+[[step]]
+name = "wait for episodes"
+req = "GET /Items?Recursive=true&IncludeItemTypes=Episode"
+retry_secs = 60
+expect = { min_items = { Items = 2 } }
+
+[[step]]
+name = "wait for tracks"
+req = "GET /Items?Recursive=true&IncludeItemTypes=Audio"
+retry_secs = 60
+expect = { min_items = { Items = 2 } }

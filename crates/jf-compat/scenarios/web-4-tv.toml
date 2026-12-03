@@ -1,0 +1,62 @@
+client = "jellyfin-web"
+title = "Browse a series, seasons, episodes and next up"
+source = "jellyfin-web 12.4: tv library page, series / season details, next up"
+identity = 'MediaBrowser Client="Jellyfin Web", Device="Chrome", DeviceId="TW96aWxsYS81LjAgY29tcGF0", Version="12.4.0"'
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+
+[[step]]
+name = "series grid"
+req = "GET /Items?SortBy=SortName&SortOrder=Ascending&IncludeItemTypes=Series&Recursive=true&Fields=PrimaryImageAspectRatio&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Banner,Thumb&StartIndex=0&ParentId=${tv_view}&Limit=100&userId=${user_id}"
+expect = { min_items = { Items = 1 } }
+
+[[step]]
+name = "series details"
+req = "GET /Items/${series_id}?userId=${user_id}"
+expect = { equals = { Type = "Series" }, present = ["UserData.UnplayedItemCount"] }
+
+[[step]]
+name = "seasons"
+req = "GET /Shows/${series_id}/Seasons?userId=${user_id}&Fields=ItemCounts,PrimaryImageAspectRatio,CanDelete,MediaSourceCount"
+expect = { min_items = { Items = 1 }, equals = { "Items.0.IndexNumber" = 1 } }
+
+[[step]]
+name = "next up for the series"
+req = "GET /Shows/NextUp?SeriesId=${series_id}&userId=${user_id}&Fields=MediaSourceCount&EnableTotalRecordCount=false"
+expect = { equals = { "Items.0.Id" = "${episode_id}" } }
+
+[[step]]
+name = "season details"
+req = "GET /Items/${season_id}?userId=${user_id}"
+expect = { equals = { Type = "Season", SeriesId = "${series_id}" } }
+
+[[step]]
+name = "episodes of the season"
+req = "GET /Shows/${series_id}/Episodes?seasonId=${season_id}&userId=${user_id}&Fields=ItemCounts,PrimaryImageAspectRatio,CanDelete,MediaSourceCount,Overview"
+expect = { min_items = { Items = 2 }, equals = { "Items.0.IndexNumber" = 1, "Items.1.IndexNumber" = 2 } }
+
+[[step]]
+name = "episode details"
+req = "GET /Items/${episode_id}?userId=${user_id}"
+expect = { equals = { Type = "Episode", SeriesId = "${series_id}", SeasonId = "${season_id}", ParentIndexNumber = 1, IndexNumber = 1 } }
+
+[[step]]
+name = "mark episode 1 watched"
+req = "POST /UserPlayedItems/${episode_id}?userId=${user_id}"
+
+[[step]]
+name = "next up moves on"
+req = "GET /Shows/NextUp?SeriesId=${series_id}&userId=${user_id}&EnableTotalRecordCount=false"
+expect = { equals = { "Items.0.Id" = "${episode2_id}" } }
+
+[[step]]
+name = "series poster"
+req = "GET /Items/${series_id}/Images/Primary?fillHeight=446&fillWidth=297&quality=96"
+expect = { content_type = "image/" }
+
+[[step]]
+name = "reset episode 1"
+req = "DELETE /UserPlayedItems/${episode_id}?userId=${user_id}"

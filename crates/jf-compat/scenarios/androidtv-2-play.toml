@@ -1,0 +1,84 @@
+client = "android-tv"
+title = "Open a movie and play it"
+source = "jellyfin-androidtv 0.19: FullDetailsFragment, PlaybackManager / ExoPlayer (direct play), PlaybackReporter, MediaSegmentRepository"
+identity = 'MediaBrowser Client="Android%20TV", Version="0.19.4", DeviceId="YW5kcm9pZHR2LWNvbXBhdA", Device="SHIELD%20Android%20TV"'
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+
+[[step]]
+name = "details"
+req = "GET /Items/${movie_id}?userId=${user_id}"
+expect = { present = ["MediaSources.0.MediaStreams", "UserData", "RunTimeTicks"] }
+
+[[step]]
+name = "more like this"
+req = "GET /Items/${movie_id}/Similar?userId=${user_id}&limit=10&fields=PrimaryImageAspectRatio,ChildCount"
+
+[[step]]
+name = "extras"
+req = "GET /Items/${movie_id}/SpecialFeatures?userId=${user_id}"
+
+[[step]]
+name = "intro and credit markers"
+req = "GET /MediaSegments/${movie_id}?includeSegmentTypes=Intro&includeSegmentTypes=Outro&includeSegmentTypes=Preview&includeSegmentTypes=Recap&includeSegmentTypes=Commercial"
+why = "skip-intro button; replaces the Intro Skipper plugin"
+
+[[step]]
+req = "POST /Items/${movie_id}/PlaybackInfo?userId=${user_id}&maxStreamingBitrate=120000000&startTimeTicks=0&enableDirectPlay=true&enableDirectStream=true&enableTranscoding=true&allowVideoStreamCopy=true&allowAudioStreamCopy=true&autoOpenLiveStream=true"
+save = { play_session = "PlaySessionId", source_id = "MediaSources.0.Id" }
+expect = { equals = { "MediaSources.0.SupportsDirectPlay" = true } }
+
+[step.json]
+DeviceProfile = { Name = "AndroidTV-ExoPlayer", MaxStreamingBitrate = 120000000, MaxStaticBitrate = 100000000, MusicStreamingTranscodingBitrate = 640000, DirectPlayProfiles = [
+  { Type = "Video", Container = "m4v,mov,xvid,vob,mkv,wmv,asf,ogm,ogv,mp4,webm,ts,hls", VideoCodec = "h264,hevc,vp8,vp9,mpeg,mpeg2video,av1", AudioCodec = "aac,ac3,eac3,dts,mp3,mp2,truehd,opus,flac,vorbis,pcm_s16le" },
+  { Type = "Audio", Container = "mp3,flac,aac,m4a,ogg,opus,wav,webma,mka" },
+], TranscodingProfiles = [
+  { Type = "Video", Context = "Streaming", Protocol = "hls", Container = "ts", VideoCodec = "hevc,h264", AudioCodec = "aac,mp3,ac3,eac3", CopyTimestamps = false, EnableSubtitlesInManifest = true },
+  { Type = "Audio", Context = "Streaming", Protocol = "http", Container = "mp3", AudioCodec = "mp3" },
+], CodecProfiles = [
+  { Type = "Video", Codec = "h264", Conditions = [
+    { Condition = "EqualsAny", Property = "VideoProfile", Value = "high|main|baseline|constrained baseline", IsRequired = false },
+    { Condition = "LessThanEqual", Property = "VideoLevel", Value = "51", IsRequired = false },
+  ] },
+], SubtitleProfiles = [
+  { Format = "srt", Method = "Embed" }, { Format = "subrip", Method = "Embed" }, { Format = "ass", Method = "Encode" }, { Format = "ssa", Method = "Encode" },
+  { Format = "pgs", Method = "Embed" }, { Format = "pgssub", Method = "Embed" }, { Format = "dvdsub", Method = "Embed" }, { Format = "vtt", Method = "Embed" }, { Format = "srt", Method = "External" },
+] }
+
+[[step]]
+name = "direct play"
+req = "GET /Videos/${movie_id}/stream?static=true&mediaSourceId=${source_id}&playSessionId=${play_session}&deviceId=YW5kcm9pZHR2LWNvbXBhdA"
+headers = { Range = "bytes=0-" }
+expect = { content_type = "video/", min_bytes = 1000 }
+
+[[step]]
+name = "seek (range from the middle)"
+req = "HEAD /Videos/${movie_id}/stream?static=true&mediaSourceId=${source_id}"
+why = "ExoPlayer probes length before seeking"
+
+[[step]]
+name = "report start"
+req = "POST /Sessions/Playing"
+json = { ItemId = "${movie_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 0, CanSeek = true, IsPaused = false, IsMuted = false, PlayMethod = "DirectPlay", RepeatMode = "RepeatNone", PlaybackOrder = "Default", AudioStreamIndex = 1, SubtitleStreamIndex = -1 }
+
+[[step]]
+name = "report progress"
+req = "POST /Sessions/Playing/Progress"
+json = { ItemId = "${movie_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 20000000, CanSeek = true, IsPaused = false, IsMuted = false, PlayMethod = "DirectPlay", RepeatMode = "RepeatNone", PlaybackOrder = "Default" }
+
+[[step]]
+name = "report stopped"
+req = "POST /Sessions/Playing/Stopped"
+json = { ItemId = "${movie_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 20000000, Failed = false }
+
+[[step]]
+name = "refresh user data"
+req = "GET /UserItems/${movie_id}/UserData?userId=${user_id}"
+expect = { equals = { Played = true } }
+
+[[step]]
+name = "reset watched"
+req = "DELETE /UserPlayedItems/${movie_id}?userId=${user_id}"
