@@ -9,6 +9,7 @@
 
 mod auth;
 pub mod backup;
+mod downloads;
 mod dto;
 mod error;
 mod events;
@@ -20,6 +21,7 @@ mod network;
 mod query;
 mod routes;
 mod state;
+mod stream_select;
 
 use std::path::Path;
 
