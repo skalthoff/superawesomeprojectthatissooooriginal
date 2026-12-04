@@ -317,6 +317,29 @@ async fn mkv_on_ios_gets_hls_with_levels_and_seekable_segments() {
     // Master playlist: several levels, all advertising codecs.
     let master = h.text(&url).await;
     assert!(master.starts_with("#EXTM3U"));
+    assert!(!master.contains("IMAGE-STREAM"), "{master}");
+    // With trickplay tiles, the master playlist lists them, as upstream.
+    let jid: jf_core::id::JfId = id.parse().unwrap();
+    let set = jf_db::TrickplayInfo {
+        width: 320,
+        height: 180,
+        tile_width: 10,
+        tile_height: 10,
+        thumbnail_count: 12,
+        interval_ms: 10_000,
+        bandwidth: 5000,
+    };
+    h.state.db.save_trickplay(jid, &[set]).await.unwrap();
+    let with = h.text(&url).await;
+    assert!(
+        with.contains(&format!(
+            "#EXT-X-IMAGE-STREAM-INF:BANDWIDTH=5000,RESOLUTION=320x180,CODECS=\"jpeg\",URI=\"Trickplay/320/tiles.m3u8?MediaSourceId={}&ApiKey=",
+            jid.to_n()
+        )),
+        "{with}"
+    );
+    let without = h.text(&format!("{url}&EnableTrickplay=false")).await;
+    assert!(!without.contains("IMAGE-STREAM"), "{without}");
     let variants: Vec<&str> = master.lines().filter(|l| l.starts_with("hls1/")).collect();
     assert!(variants.len() >= 2, "{master}");
     assert!(master.contains("CODECS=\"avc1."));

@@ -173,7 +173,24 @@ async fn master(
             });
         }
     }
-    Ok(playlist(segments::master_playlist(&variants, &subs)))
+    let mut body = segments::master_playlist(&variants, &subs);
+    // Trickplay tile playlists, for players that show them from the
+    // stream (Apple's), as upstream does unless EnableTrickplay=false.
+    if q.bool("EnableTrickplay").unwrap_or(true) {
+        let token = auth.client.token.clone().unwrap_or_default();
+        let sets = s.db.trickplay_infos(&[src.id]).await?;
+        for t in sets.get(&src.id).into_iter().flatten() {
+            body.push_str(&format!(
+                "#EXT-X-IMAGE-STREAM-INF:BANDWIDTH={},RESOLUTION={}x{},CODECS=\"jpeg\",URI=\"Trickplay/{}/tiles.m3u8?MediaSourceId={}&ApiKey={token}\"\n",
+                t.bandwidth,
+                t.width,
+                t.height,
+                t.width,
+                src.id.to_n(),
+            ));
+        }
+    }
+    Ok(playlist(body))
 }
 
 /// The playlist of one level, with segment URLs relative to `prefix`.
