@@ -17,6 +17,8 @@ mod playlists;
 mod recommend;
 mod refresh;
 mod remote;
+#[cfg(test)]
+mod scale_tests;
 mod segments;
 mod sessions;
 mod settings;
@@ -96,7 +98,15 @@ impl Db {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(30));
+            .busy_timeout(Duration::from_secs(30))
+            // Rows cross from SQLite's worker thread in batches; the default
+            // of 50 makes reading a big table mostly thread hand-offs.
+            .row_buffer_size(1024)
+            // 16 MiB of pages per connection, up from 2: library pages and
+            // name lists stay in memory between requests.
+            .pragma("cache_size", "-16384")
+            // Keep the planner's statistics current as the library grows.
+            .optimize_on_close(true, 400);
         Self::connect(options, 8).await
     }
 

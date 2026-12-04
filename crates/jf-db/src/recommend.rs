@@ -74,20 +74,33 @@ type ItemRow = (
     Option<f64>,
     Option<i64>,
     String,
-    Option<String>,
+    Option<serde_json::Value>,
 );
 
 impl Db {
+    /// The rows of a `SELECT json_group_array(json_array(...))` query.
+    ///
+    /// sqlx hands SQLite rows over one at a time, at about 10 µs each:
+    /// seconds for a full-library read. One JSON row parses in a fraction
+    /// of that.
+    async fn json_rows<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
+        let (json,): (String,) = sqlx::query_as(sql).fetch_one(&self.pool).await?;
+        Ok(serde_json::from_str(&json)?)
+    }
+
     /// Every item worth recommending or recommending from: no extras and no
     /// alternate versions.
     pub async fn rec_items(&self) -> Result<Vec<RecItem>> {
-        let sql = format!(
-            "SELECT id, kind, parent_id, album_id, series_id, library_id, name, production_year,
-                    community_rating, run_time_ticks, created_at, metadata
-             FROM items
-             WHERE owner_id IS NULL AND primary_version_id IS NULL AND kind IN {KINDS}"
-        );
-        let rows: Vec<ItemRow> = sqlx::query_as(&sql).fetch_all(&self.pool).await?;
+        let rows: Vec<ItemRow> = self
+            .json_rows(&format!(
+                "SELECT json_group_array(json_array(id, kind, parent_id, album_id, series_id,
+                     library_id, name, production_year, community_rating, run_time_ticks,
+                     created_at,
+                     CASE WHEN json_valid(metadata) THEN json(metadata) END))
+                 FROM items
+                 WHERE owner_id IS NULL AND primary_version_id IS NULL AND kind IN {KINDS}"
+            ))
+            .await?;
         Ok(rows
             .into_iter()
             .filter_map(|r| {
@@ -103,10 +116,7 @@ impl Db {
                     community_rating: r.8,
                     run_time_ticks: r.9,
                     created_at: parse_time(&r.10),
-                    metadata: r
-                        .11
-                        .and_then(|m| serde_json::from_str(&m).ok())
-                        .unwrap_or(serde_json::Value::Null),
+                    metadata: r.11.unwrap_or(serde_json::Value::Null),
                 })
             })
             .collect())
@@ -114,10 +124,12 @@ impl Db {
 
     /// Outside ids (`MusicBrainzArtist`, `Tmdb`, ...) of every item.
     pub async fn rec_external_ids(&self) -> Result<Vec<(JfId, String, String)>> {
-        let rows: Vec<(String, String, String)> =
-            sqlx::query_as("SELECT item_id, provider, value FROM item_external_ids")
-                .fetch_all(&self.pool)
-                .await?;
+        let rows: Vec<(String, String, String)> = self
+            .json_rows(
+                "SELECT json_group_array(json_array(item_id, provider, value))
+                 FROM item_external_ids",
+            )
+            .await?;
         Ok(rows
             .into_iter()
             .filter_map(|(i, p, v)| Some((i.parse().ok()?, p, v)))

@@ -134,12 +134,14 @@ impl Db {
         }
         let mut q = QueryBuilder::new(
             "WITH found AS (SELECT min(n.name) AS name, n.lname AS k
-             FROM item_names n JOIN items i ON i.id = n.item_id
+             FROM item_names n
              WHERE n.kind = ",
         );
-        q.push_bind(kind.as_str()).push(" AND i.owner_id IS NULL");
+        // The item's kind, library and extra-ness are copied onto
+        // item_names, so this reads an index and never the items.
+        q.push_bind(kind.as_str()).push(" AND n.is_extra = 0");
         if let Some(libs) = &nq.library_ids {
-            q.push(" AND i.library_id IN (");
+            q.push(" AND n.library_id IN (");
             let mut sep = q.separated(", ");
             sep.push("NULL");
             for l in libs {
@@ -148,7 +150,7 @@ impl Db {
             q.push(")");
         }
         if !nq.item_kinds.is_empty() {
-            q.push(" AND i.kind IN (");
+            q.push(" AND n.item_kind IN (");
             let mut sep = q.separated(", ");
             for k in &nq.item_kinds {
                 sep.push_bind(k.as_str());
@@ -172,7 +174,7 @@ impl Db {
             q.push(")");
         }
         if !nq.exclude_item_kinds.is_empty() {
-            q.push(" AND i.kind NOT IN (");
+            q.push(" AND n.item_kind NOT IN (");
             let mut sep = q.separated(", ");
             for k in &nq.exclude_item_kinds {
                 sep.push_bind(k.as_str());
@@ -334,6 +336,30 @@ mod tests {
         );
         assert_eq!(
             db.names(ItemKind::Person, &NameQuery::default())
+                .await
+                .unwrap()
+                .1,
+            0
+        );
+        // Names follow their item into an extra or another kind.
+        let movies = NameQuery {
+            item_kinds: vec![ItemKind::Movie],
+            ..NameQuery::default()
+        };
+        assert_eq!(db.names(ItemKind::Genre, &movies).await.unwrap().1, 1);
+        sqlx::query("UPDATE items SET kind = 'Series' WHERE id = ?")
+            .bind(id.to_n())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(db.names(ItemKind::Genre, &movies).await.unwrap().1, 0);
+        sqlx::query("UPDATE items SET owner_id = id WHERE id = ?")
+            .bind(id.to_n())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.names(ItemKind::Genre, &NameQuery::default())
                 .await
                 .unwrap()
                 .1,

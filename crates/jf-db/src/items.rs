@@ -1,5 +1,7 @@
 //! Reading library items.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, NaiveDate, Utc};
 use jf_core::id::JfId;
 use jf_core::item::ItemKind;
@@ -764,7 +766,9 @@ impl ItemQuery {
                 q.push("))");
             }
         }
-        if let Some(u) = self.user_id {
+        let may_hold_playlists =
+            self.include_kinds.is_empty() || self.include_kinds.contains(&ItemKind::Playlist);
+        if let Some(u) = self.user_id.filter(|_| may_hold_playlists) {
             // Playlists only for their owner, the users they are shared
             // with, or everyone when public.
             push_where(q, &mut first);
@@ -785,22 +789,27 @@ impl ItemQuery {
             push_where(q, &mut first);
             q.push("i.is_virtual = 0");
         }
-        if self.user_id.is_some() {
-            if let Some(played) = self.is_played {
+        if let Some(u) = self.user_id {
+            // As sets of the user's rows rather than per-item lookups: the
+            // sets are small, the libraries are not.
+            let mut in_set = |q: &mut QueryBuilder<'a, Sqlite>, want: bool, cond: &str| {
                 push_where(q, &mut first);
-                if played {
-                    q.push("COALESCE(u.played, 0) = 1");
-                } else {
-                    q.push("COALESCE(u.played, 0) = 0");
-                }
+                q.push(if want { "i.id IN" } else { "i.id NOT IN" })
+                    .push(" (SELECT item_id FROM user_item_data WHERE user_id = ")
+                    .push_bind(u.to_n())
+                    .push(" AND ")
+                    .push(cond)
+                    .push(")");
+            };
+            if let Some(played) = self.is_played {
+                in_set(q, played, "played = 1");
             }
             if let Some(fav) = self.is_favorite {
-                push_where(q, &mut first);
-                q.push("COALESCE(u.is_favorite, 0) = ").push_bind(fav);
+                in_set(q, fav, "is_favorite = 1");
             }
             if self.is_resumable {
-                push_where(q, &mut first);
-                q.push("COALESCE(u.playback_position_ticks, 0) > 0");
+                // Matches the partial index user_item_data_resume.
+                in_set(q, true, "playback_position_ticks > 0");
             }
         }
     }
@@ -1141,7 +1150,24 @@ impl ItemQuery {
         q: &mut QueryBuilder<'a, Sqlite>,
         parent: Option<&'a Item>,
         cols: &str,
+        sorted: bool,
     ) {
+        // Join the user's data only when a filter or sort reads it: the
+        // played, favourite and resume filters are subqueries, and a join
+        // nobody reads still costs a lookup per item.
+        let user = self.user_id.filter(|_| {
+            self.is_liked.is_some()
+                || self.is_favorite_or_liked
+                || (sorted
+                    && self.sort.iter().any(|(s, _)| {
+                        matches!(
+                            s,
+                            ItemSort::DatePlayed
+                                | ItemSort::PlayCount
+                                | ItemSort::IsFavoriteOrLiked
+                        )
+                    }))
+        });
         // Collections live in their own library; a user who can't see it
         // keeps the movies themselves.
         let collapse = self.collapse_box_sets
@@ -1151,7 +1177,7 @@ impl ItemQuery {
                 .is_none_or(|l| l.contains(&crate::collections_folder_id()));
         if collapse {
             q.push("WITH m AS (SELECT i.id AS id, i.kind AS kind");
-            push_from(q, self.user_id);
+            push_from(q, user);
             self.build(q, parent);
             q.push(format!(
                 "), picked AS (SELECT id FROM m WHERE kind NOT IN ('Movie', 'Series') \
@@ -1159,11 +1185,11 @@ impl ItemQuery {
                  UNION SELECT ci.collection_id FROM collection_items ci \
                  JOIN m ON m.id = ci.item_id WHERE m.kind IN ('Movie', 'Series')) SELECT {cols}"
             ));
-            push_from(q, self.user_id);
+            push_from(q, user);
             q.push(" WHERE i.id IN (SELECT id FROM picked)");
         } else {
             q.push(format!("SELECT {cols}"));
-            push_from(q, self.user_id);
+            push_from(q, user);
             self.build(q, parent);
         }
     }
@@ -1200,12 +1226,11 @@ impl Db {
             None => None,
         };
 
-        let mut count = QueryBuilder::<Sqlite>::new("");
-        query.push_matching(&mut count, parent.as_ref(), "COUNT(*)");
-        let (total,): (i64,) = count.build_query_as().fetch_one(&self.pool).await?;
-
+        // Item rows are wide (ffprobe and metadata JSON), and SQLite's
+        // sorter carries whole result rows: sort and page the ids alone,
+        // then read the rows of the page.
         let mut q = QueryBuilder::<Sqlite>::new("");
-        query.push_matching(&mut q, parent.as_ref(), ITEM_COLUMNS);
+        query.push_matching(&mut q, parent.as_ref(), "i.id", true);
         q.push(" ORDER BY ");
         let sorts: Vec<(ItemSort, bool)> = if query.sort.is_empty() {
             vec![(ItemSort::SortName, false)]
@@ -1254,17 +1279,52 @@ impl Db {
             };
             q.push(col).push(if *desc { " DESC" } else { "" });
         }
-        q.push(", i.sort_name, i.id");
+        // Ties by name, then id, for a stable order across pages.
+        if !sorts.iter().any(|(s, _)| *s == ItemSort::SortName) {
+            q.push(", ").push(ItemSort::SortName.sql());
+        }
+        q.push(", i.id");
         if let Some(limit) = query.limit {
             q.push(" LIMIT ").push_bind(i64::from(limit));
         } else {
             q.push(" LIMIT -1");
         }
         q.push(" OFFSET ").push_bind(i64::from(query.start_index));
-        let rows: Vec<ItemRow> = q.build_query_as().fetch_all(&self.pool).await?;
+        let ids: Vec<(String,)> = q.build_query_as().fetch_all(&self.pool).await?;
+
+        // The total only needs counting when this page doesn't settle it.
+        let got = u64::try_from(ids.len()).unwrap_or(u64::MAX);
+        let settled =
+            query.limit.is_none_or(|l| got < u64::from(l)) && (got > 0 || query.start_index == 0);
+        let total = if settled {
+            u64::from(query.start_index) + got
+        } else {
+            let mut count = QueryBuilder::<Sqlite>::new("");
+            query.push_matching(&mut count, parent.as_ref(), "COUNT(*)", false);
+            let (n,): (i64,) = count.build_query_as().fetch_one(&self.pool).await?;
+            u64::try_from(n).unwrap_or(0)
+        };
+
+        let ids: Vec<String> = ids.into_iter().map(|(id,)| id).collect();
+        let mut by_id: HashMap<String, Item> = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let mut q = QueryBuilder::<Sqlite>::new(format!(
+                "SELECT {ITEM_COLUMNS} FROM items i WHERE i.id IN ("
+            ));
+            let mut sep = q.separated(", ");
+            for id in chunk {
+                sep.push_bind(id.as_str());
+            }
+            q.push(")");
+            let rows: Vec<ItemRow> = q.build_query_as().fetch_all(&self.pool).await?;
+            for r in rows {
+                let item = Item::from(r);
+                by_id.insert(item.id.to_n(), item);
+            }
+        }
         Ok((
-            rows.into_iter().map(Item::from).collect(),
-            u64::try_from(total).unwrap_or(0),
+            ids.iter().filter_map(|id| by_id.remove(id)).collect(),
+            total,
         ))
     }
 
@@ -1278,7 +1338,7 @@ impl Db {
             None => None,
         };
         let mut q = QueryBuilder::<Sqlite>::new("SELECT DISTINCT y FROM (");
-        query.push_matching(&mut q, parent.as_ref(), "i.production_year AS y");
+        query.push_matching(&mut q, parent.as_ref(), "i.production_year AS y", false);
         q.push(") WHERE y IS NOT NULL AND y > 0 ORDER BY y");
         let rows: Vec<(i64,)> = q.build_query_as().fetch_all(&self.pool).await?;
         Ok(rows
