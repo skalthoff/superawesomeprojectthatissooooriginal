@@ -6,7 +6,8 @@
 use std::path::Path as FsPath;
 
 use axum::extract::{Path, State};
-use axum::routing::get;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use jf_core::id::JfId;
 use jf_core::item::ItemKind;
@@ -35,6 +36,7 @@ pub fn router() -> Router<AppState> {
         .route("/users/{uid}/groupingoptions", get(user_grouping_options))
         .route("/items/{id}/metadataeditor", get(metadata_editor))
         .route("/items/{id}/externalidinfos", get(external_id_infos))
+        .route("/items/{id}/contenttype", post(set_content_type))
         .route("/items/{id}/remoteimages", get(remote_images))
         .route(
             "/items/{id}/remoteimages/providers",
@@ -280,13 +282,132 @@ async fn metadata_editor(
 ) -> ApiResult<Json<Value>> {
     let v = viewer(&auth.0, None)?;
     let item = visible_item(&s, &v, id).await?;
-    Ok(Json(json!({
+    let mut info = json!({
         "ParentalRatingOptions": parental_ratings(),
         "Countries": localization::countries(),
         "Cultures": localization::cultures(),
         "ExternalIdInfos": external_ids(item.kind),
         "ContentTypeOptions": [],
-    })))
+    });
+    // A folder in a library without a content type (or one already set)
+    // can be given one, as in Jellyfin.
+    if item.is_folder && item.kind != ItemKind::CollectionFolder {
+        let inherited = library_type(&s, &item).await?;
+        let configured = match containing_folder(&item) {
+            Some(p) => configured_type(&s, &p).await?,
+            None => None,
+        };
+        if inherited.is_none() || configured.is_some() {
+            let narrow = matches!(inherited.as_deref(), None | Some("tvshows" | "movies"));
+            let options: Vec<Value> = CONTENT_TYPES
+                .iter()
+                .filter(|(_, v)| !narrow || matches!(*v, "" | "tvshows" | "movies"))
+                .map(|(n, v)| json!({ "Name": n, "Value": v }))
+                .collect();
+            info["ContentTypeOptions"] = options.into();
+            info["ContentType"] = json!(configured);
+        }
+    }
+    Ok(Json(info))
+}
+
+/// What a folder can be set to show (Jellyfin's `GetContentTypeOptions`
+/// for an item).
+const CONTENT_TYPES: [(&str, &str); 7] = [
+    ("Inherit", ""),
+    ("Movies", "movies"),
+    ("Music", "music"),
+    ("Shows", "tvshows"),
+    ("HomeVideos", "homevideos"),
+    ("MusicVideos", "musicvideos"),
+    ("Photos", "photos"),
+];
+
+/// Jellyfin's `ContainingFolderPath`: a folder's own path, a file's
+/// directory.
+fn containing_folder(item: &jf_db::Item) -> Option<String> {
+    let p = item.path.as_deref()?;
+    if item.is_folder {
+        return Some(p.to_owned());
+    }
+    FsPath::new(p)
+        .parent()
+        .map(|d| d.to_string_lossy().into_owned())
+}
+
+/// The content type of the item's library, if it has one.
+async fn library_type(s: &AppState, item: &jf_db::Item) -> ApiResult<Option<String>> {
+    let Some(lib) = item.library_id else {
+        return Ok(None);
+    };
+    Ok(s.db
+        .libraries()
+        .await?
+        .into_iter()
+        .find(|l| l.id == lib)
+        .and_then(|l| l.collection_type)
+        .filter(|t| !t.is_empty()))
+}
+
+/// The content type set for a folder path (`ServerConfiguration.ContentTypes`).
+async fn configured_type(s: &AppState, path: &str) -> ApiResult<Option<String>> {
+    let stored = s.db.config_document("server").await?.unwrap_or_default();
+    Ok(stored["ContentTypes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| {
+            p["Name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(path))
+        })
+        .and_then(|p| p["Value"].as_str())
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned))
+}
+
+/// `POST /Items/{id}/ContentType?contentType=`: set (or, when empty,
+/// clear) the content type of the item's folder. Kept in the server
+/// configuration's `ContentTypes`, as Jellyfin keeps it.
+async fn set_content_type(
+    State(s): State<AppState>,
+    auth: Admin,
+    Path(id): Path<JfId>,
+    q: Q,
+) -> ApiResult<StatusCode> {
+    let v = viewer(&auth.0, None)?;
+    let item = visible_item(&s, &v, id).await?;
+    let Some(path) = containing_folder(&item) else {
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    let mut stored =
+        s.db.config_document("server")
+            .await?
+            .unwrap_or_else(|| json!({}));
+    if !stored.is_object() {
+        stored = json!({});
+    }
+    let mut types: Vec<Value> = stored["ContentTypes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| {
+            p["Name"]
+                .as_str()
+                .is_some_and(|n| !n.trim().is_empty() && !n.eq_ignore_ascii_case(&path))
+        })
+        .collect();
+    if let Some(t) = q
+        .str("ContentType")
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        types.push(json!({ "Name": path, "Value": t }));
+    }
+    stored["ContentTypes"] = types.into();
+    s.db.save_config_document("server", &stored).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn external_id_infos(

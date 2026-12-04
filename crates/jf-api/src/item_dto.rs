@@ -855,6 +855,11 @@ fn base(item: &Item, server_id: JfId, opts: &DtoOptions) -> Value {
                 if let Some(r) = p.get("Role").and_then(Value::as_str) {
                     o["Role"] = r.into();
                 }
+                // A photo the metadata service named; `/Items/{id}/Images`
+                // fetches it on first use.
+                if let Some(url) = p.get("ImageUrl").and_then(Value::as_str) {
+                    o["PrimaryImageTag"] = format!("{:x}", Md5::digest(url.as_bytes())).into();
+                }
                 Some(o)
             })
             .collect();

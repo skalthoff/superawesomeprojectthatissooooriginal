@@ -89,7 +89,14 @@ async fn playback_info(
         Md5::digest(format!("{id}{token}{}", chrono::Utc::now()).as_bytes())
     );
     let mut ask = crate::routes::hls::PlaybackAsk::parse(&body, &q);
-    ask.request.max_height = max_streaming_height(&auth);
+    ask.request.max_height = max_streaming_height(&s, &auth, v.user).await?;
+    // Jellyfin Web names the browser as its device; Firefox's MSE
+    // ignores mp4 edit lists.
+    ask.request.ignores_edit_lists = auth
+        .client
+        .device
+        .as_deref()
+        .is_some_and(|d| d.to_ascii_lowercase().contains("firefox"));
     for src in &mut sources {
         let sid = src["Id"].as_str().unwrap_or_default().to_owned();
         let container = src["Container"].as_str().unwrap_or("mkv").to_owned();
@@ -366,12 +373,23 @@ async fn download(
     serve_file(path, req, true).await
 }
 
-/// The caller's "Max resolution" (Dashboard, Streaming resolution).
-fn max_streaming_height(auth: &Authed) -> Option<i32> {
-    auth.user
+/// The playback user's "Max resolution" (Dashboard, Streaming
+/// resolution): the user named by `UserId` (API keys have no user of
+/// their own), else the caller.
+async fn max_streaming_height(
+    s: &AppState,
+    auth: &Authed,
+    user: Option<JfId>,
+) -> ApiResult<Option<i32>> {
+    let config = match (user, &auth.user) {
+        (Some(id), Some((u, _))) if u.id == id => Some(u.configuration.clone()),
+        (Some(id), _) => s.db.user_by_id(id).await?.map(|u| u.configuration),
+        (None, u) => u.as_ref().map(|(u, _)| u.configuration.clone()),
+    };
+    Ok(config
         .as_ref()
-        .and_then(|(u, _)| u.configuration.get("MaxStreamingHeight"))
+        .and_then(|c| c.get("MaxStreamingHeight"))
         .and_then(Value::as_i64)
         .and_then(|h| i32::try_from(h).ok())
-        .filter(|h| *h > 0)
+        .filter(|h| *h > 0))
 }
