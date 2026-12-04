@@ -450,6 +450,27 @@ pub async fn item_dtos(
             HashMap::new()
         };
 
+    // Photos kept for the people credited on this page (imported from
+    // Jellyfin, or set by hand), in one query.
+    let person_photos = if opts.has("People") {
+        let people: HashSet<JfId> = items
+            .iter()
+            .filter_map(|i| i.metadata.get("People")?.as_array())
+            .flatten()
+            .filter_map(|p| Some(name_id(ItemKind::Person, p.get("Name")?.as_str()?)))
+            .collect();
+        if people.is_empty() {
+            HashMap::new()
+        } else {
+            state
+                .db
+                .name_primary_images(&people.into_iter().collect::<Vec<_>>())
+                .await?
+        }
+    } else {
+        HashMap::new()
+    };
+
     // Starting tracks for videos' media sources follow the user's settings.
     let wants_sources = opts.has("MediaSources") || opts.has("MediaStreams");
     let (track_prefs, track_data) = match user {
@@ -467,6 +488,17 @@ pub async fn item_dtos(
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let mut v = base(item, server_id, opts);
+        if let Some(people) = v.get_mut("People").and_then(Value::as_array_mut) {
+            for p in people {
+                if let Some(img) = p
+                    .get("Id")
+                    .and_then(|i| serde_json::from_value::<JfId>(i.clone()).ok())
+                    .and_then(|i| person_photos.get(&i))
+                {
+                    p["PrimaryImageTag"] = image_tag(img).into();
+                }
+            }
+        }
         let own = images.get(&item.id);
         let (tags, backdrops) = image_tags(own);
         let has_primary = tags.contains_key("Primary");

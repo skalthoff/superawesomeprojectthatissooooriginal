@@ -13,6 +13,7 @@ mod libraries;
 mod library_tasks;
 mod lyrics;
 mod music;
+mod name_images;
 mod names;
 mod play_events;
 mod playlists;
