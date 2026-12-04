@@ -120,8 +120,8 @@ pub(crate) async fn session_list(
                         }
                     });
                     v["TranscodingInfo"] = json!({
-                        "IsVideoDirect": false,
-                        "IsAudioDirect": false,
+                        "IsVideoDirect": job.as_ref().is_some_and(|j| j.video_direct),
+                        "IsAudioDirect": job.as_ref().is_some_and(|j| j.audio_direct),
                         "HardwareAccelerationType": accel,
                         "TranscodeReasons": [],
                     });
