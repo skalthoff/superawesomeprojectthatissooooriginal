@@ -191,9 +191,9 @@ impl Overrides {
 /// A function in `jf-api`.
 #[derive(Debug, Default, Clone)]
 struct FnInfo {
-    /// Names of functions called by path (`foo(..)`, `m::foo(..)`) and
-    /// methods on crate types.
-    calls: HashSet<String>,
+    /// Functions called: the path's qualifier (`music` for `music::list`,
+    /// empty for `list(..)` and method calls) and the name.
+    calls: HashSet<(Vec<String>, String)>,
     /// Lowercased string literals passed as call arguments: the query
     /// names it reads (`q.str("ParentId")`, `kinds(q, "IncludeItemTypes")`).
     args: HashSet<String>,
@@ -207,12 +207,15 @@ struct FnInfo {
 struct RouteReg {
     segs: Vec<Option<String>>,
     method: String,
-    handler: String,
+    /// Module that registers the route, and the handler as written there.
+    module: String,
+    handler: (Vec<String>, String),
 }
 
 /// What the jellyfin-rs source says.
 pub struct Source {
-    fns: HashMap<String, Vec<FnInfo>>,
+    /// Function name → (module, body) for every function of that name.
+    fns: HashMap<String, Vec<(String, FnInfo)>>,
     routes: Vec<RouteReg>,
     /// Lowercased string literals per file (path relative to the workspace).
     literals: BTreeMap<String, HashSet<String>>,
@@ -258,6 +261,7 @@ fn empty_body(tokens: &str) -> bool {
 }
 
 struct FnVisitor<'a> {
+    module: &'a str,
     info: &'a mut FnInfo,
     routes: &'a mut Vec<RouteReg>,
     closures: &'a mut Vec<(String, FnInfo)>,
@@ -266,10 +270,8 @@ struct FnVisitor<'a> {
 
 impl<'ast> Visit<'ast> for FnVisitor<'_> {
     fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
-        if let syn::Expr::Path(p) = &*c.func
-            && let Some(seg) = p.path.segments.last()
-        {
-            self.info.calls.insert(seg.ident.to_string());
+        if let syn::Expr::Path(p) = &*c.func {
+            self.info.calls.insert(qualified(&p.path));
         }
         for a in &c.args {
             if let syn::Expr::Lit(syn::ExprLit {
@@ -289,7 +291,7 @@ impl<'ast> Visit<'ast> for FnVisitor<'_> {
             self.route(&m.args[0], &m.args[1]);
         }
         if !COMMON.contains(&name.as_str()) {
-            self.info.calls.insert(name);
+            self.info.calls.insert((Vec::new(), name));
         }
         for a in &m.args {
             if let syn::Expr::Lit(syn::ExprLit {
@@ -319,13 +321,14 @@ impl FnVisitor<'_> {
             self.routes.push(RouteReg {
                 segs: segs.clone(),
                 method,
+                module: self.module.to_owned(),
                 handler,
             });
         }
     }
 
     /// `get(h).post(h2)` → [("GET", "h"), ("POST", "h2")].
-    fn method_router(&mut self, e: &syn::Expr, out: &mut Vec<(String, String)>) {
+    fn method_router(&mut self, e: &syn::Expr, out: &mut Vec<(String, (Vec<String>, String))>) {
         match e {
             syn::Expr::Call(c) => {
                 if let syn::Expr::Path(p) = &*c.func
@@ -353,13 +356,9 @@ impl FnVisitor<'_> {
         }
     }
 
-    fn handler(&mut self, h: &syn::Expr) -> String {
+    fn handler(&mut self, h: &syn::Expr) -> (Vec<String>, String) {
         match h {
-            syn::Expr::Path(p) => p
-                .path
-                .segments
-                .last()
-                .map_or_else(String::new, |s| s.ident.to_string()),
+            syn::Expr::Path(p) => qualified(&p.path),
             syn::Expr::Closure(c) => {
                 *self.closure_n += 1;
                 let name = format!("<closure {}>", self.closure_n);
@@ -369,6 +368,7 @@ impl FnVisitor<'_> {
                     let mut closures = Vec::new();
                     let mut n = 0;
                     let mut v = FnVisitor {
+                        module: self.module,
                         info: &mut info,
                         routes: &mut routes,
                         closures: &mut closures,
@@ -378,11 +378,71 @@ impl FnVisitor<'_> {
                 }
                 info.looks_empty = empty_body(&c.body.to_token_stream().to_string());
                 self.closures.push((name.clone(), info));
-                name
+                (vec![CLOSURE_MODULE.to_owned()], name)
             }
-            _ => String::new(),
+            _ => (Vec::new(), String::new()),
         }
     }
+}
+
+/// Closures registered as handlers live in their own namespace.
+const CLOSURE_MODULE: &str = "<closures>";
+
+/// `crate::routes::music::list` → (["crate", "routes", "music"], "list").
+fn qualified(p: &syn::Path) -> (Vec<String>, String) {
+    let mut segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
+    let name = segs.pop().unwrap_or_default();
+    (segs, name)
+}
+
+/// The module of a `jf-api` source file: `src/routes/music.rs` → `routes::music`.
+fn module_of(rel: &str) -> String {
+    let inner = rel.split("/src/").nth(1).unwrap_or(rel);
+    let inner = inner.trim_end_matches(".rs");
+    let inner = inner
+        .trim_end_matches("/mod")
+        .trim_end_matches("lib")
+        .trim_end_matches('/');
+    inner.replace('/', "::")
+}
+
+/// Blank out the bodies of `fn default_*` (defaults name every key without
+/// acting on any of them) and of `#[cfg(test)]` items.
+fn strip_defaults(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(at) = ["fn default_", "#[cfg(test)]"]
+        .iter()
+        .filter_map(|m| rest.find(m))
+        .min()
+    {
+        let (head, tail) = rest.split_at(at);
+        out.push_str(head);
+        let Some(open) = tail.find('{') else {
+            out.push_str(tail);
+            return out;
+        };
+        out.push_str(&tail[..open]);
+        let mut depth = 0usize;
+        let mut end = tail.len();
+        for (i, ch) in tail[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push_str("{}");
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The path of a route registration, from a literal or `&format!(..)`.
@@ -508,7 +568,7 @@ const NOT_BEHAVIOR: [&str; 2] = ["jf-import", "jf-compat"];
 
 impl Source {
     pub fn scan(root: &Path) -> anyhow::Result<Self> {
-        let mut fns: HashMap<String, Vec<FnInfo>> = HashMap::new();
+        let mut fns: HashMap<String, Vec<(String, FnInfo)>> = HashMap::new();
         let mut routes = Vec::new();
         let mut closures = Vec::new();
         let mut closure_n = 0;
@@ -528,14 +588,16 @@ impl Source {
                 continue;
             }
             let src = std::fs::read_to_string(f)?;
-            literals_by_file.insert(rel.clone(), literals(&src));
+            literals_by_file.insert(rel.clone(), literals(&strip_defaults(&src)));
             if krate != "jf-api" {
                 continue;
             }
             let file = syn::parse_file(&src).map_err(|e| anyhow::anyhow!("{rel}: {e}"))?;
+            let module = module_of(&rel);
             let mut add = |name: String, body: &dyn Fn(&mut FnVisitor<'_>), tokens: String| {
                 let mut info = FnInfo::default();
                 let mut v = FnVisitor {
+                    module: &module,
                     info: &mut info,
                     routes: &mut routes,
                     closures: &mut closures,
@@ -543,7 +605,7 @@ impl Source {
                 };
                 body(&mut v);
                 info.looks_empty = empty_body(&tokens);
-                fns.entry(name).or_default().push(info);
+                fns.entry(name).or_default().push((module.clone(), info));
             };
             for item in all_fns(&file.items) {
                 match item {
@@ -561,7 +623,9 @@ impl Source {
             }
         }
         for (name, info) in closures {
-            fns.entry(name).or_default().push(info);
+            fns.entry(name)
+                .or_default()
+                .push((CLOSURE_MODULE.to_owned(), info));
         }
         Ok(Self {
             fns,
@@ -571,7 +635,7 @@ impl Source {
     }
 
     /// The handler registered for an upstream route, most specific first.
-    fn handler_for(&self, method: &str, path: &str) -> Option<&str> {
+    fn handler_for(&self, method: &str, path: &str) -> Option<(String, String)> {
         let want = path_segments(path);
         let methods: &[&str] = if method == "HEAD" {
             &["HEAD", "GET"]
@@ -591,32 +655,82 @@ impl Source {
                 })
             })
             .min_by_key(|r| r.segs.iter().filter(|s| s.is_none()).count())
-            .map(|r| r.handler.as_str())
+            .map(|r| {
+                // A handler bound locally (`let empty_page = || ..`) has no
+                // function to resolve to: keep its name, without a module.
+                let m = self
+                    .resolve(&r.module, &r.handler.0, &r.handler.1)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                (m, r.handler.1.clone())
+            })
+    }
+
+    /// The modules defining the function a call names: the one its path
+    /// points at (`music::list`), else the caller's own, else every module
+    /// with a function of that name.
+    fn resolve(&self, caller: &str, qual: &[String], name: &str) -> Vec<String> {
+        let Some(defs) = self.fns.get(name) else {
+            return Vec::new();
+        };
+        let has = |m: &str| defs.iter().any(|(dm, _)| dm == m);
+        let last = qual.last().map(String::as_str);
+        match last {
+            Some(m) if m == CLOSURE_MODULE => return vec![CLOSURE_MODULE.to_owned()],
+            Some("super") => {
+                let parent = caller.rsplit_once("::").map_or("", |(p, _)| p);
+                if has(parent) {
+                    return vec![parent.to_owned()];
+                }
+            }
+            Some("self" | "crate") | None => {}
+            // A module path (lowercase); a type (`Self`, `ItemDtoOpts`)
+            // falls through to the caller's module.
+            Some(m) if m.starts_with(|c: char| c.is_ascii_lowercase()) => {
+                let hits: Vec<String> = defs
+                    .iter()
+                    .filter(|(dm, _)| dm == m || dm.ends_with(&format!("::{m}")))
+                    .map(|(dm, _)| dm.clone())
+                    .collect();
+                if !hits.is_empty() {
+                    return hits;
+                }
+            }
+            Some(_) => {}
+        }
+        if has(caller) {
+            return vec![caller.to_owned()];
+        }
+        let mut all: Vec<String> = defs.iter().map(|(m, _)| m.clone()).collect();
+        all.sort();
+        all.dedup();
+        all
     }
 
     /// Every function reachable from `handler`, merged.
-    fn closure(&self, handler: &str) -> FnInfo {
+    fn closure(&self, handler: &(String, String)) -> FnInfo {
         let mut out = FnInfo::default();
         let mut seen = HashSet::new();
-        let mut queue = VecDeque::from([handler.to_owned()]);
+        let mut queue = VecDeque::from([handler.clone()]);
         let mut first = true;
-        while let Some(n) = queue.pop_front() {
-            if !seen.insert(n.clone()) {
+        while let Some((module, name)) = queue.pop_front() {
+            if !seen.insert((module.clone(), name.clone())) {
                 continue;
             }
-            let Some(infos) = self.fns.get(&n) else {
+            let Some(defs) = self.fns.get(&name) else {
                 continue;
             };
-            for i in infos {
+            for (_, i) in defs.iter().filter(|(m, _)| *m == module) {
                 if first {
                     out.looks_empty = i.looks_empty;
                 }
                 out.awaits |= i.awaits;
                 out.args.extend(i.args.iter().cloned());
-                for c in &i.calls {
-                    if self.fns.contains_key(c) {
-                        out.calls.insert(c.clone());
-                        queue.push_back(c.clone());
+                for (qual, callee) in &i.calls {
+                    for m in self.resolve(&module, qual, callee) {
+                        out.calls.insert((vec![m.clone()], callee.clone()));
+                        queue.push_back((m, callee.clone()));
                     }
                 }
             }
@@ -736,9 +850,8 @@ fn scope(item: &Item) -> fn(&str) -> bool {
         },
         ("enum", Some("ItemFilter")) => |f| f.ends_with("jf-api/src/routes/items.rs"),
         ("ws" | "enum", _) => |f| f.contains("crates/jf-api/") || f.contains("crates/jf-service/"),
-        // Settings and policy keys count where code reads them, not where
-        // the defaults are spelled out.
-        ("setting" | "policy", _) => |f| !f.ends_with("jf-api/src/dto.rs"),
+        // Settings and policy keys count where code reads them; `fn
+        // default_*` bodies, which spell out every key, are skipped.
         _ => |_| true,
     }
 }
@@ -760,15 +873,28 @@ pub fn classify(
             (Status::Missing, None, "no route".to_owned())
         } else {
             match src.handler_for(method, path) {
-                Some(h) => {
-                    let c = src.closure(h);
-                    let stubby = c.looks_empty && !c.awaits;
-                    let st = if stubby || is_stub_name(h) {
+                Some(h) if h.0.is_empty() => {
+                    let st = if is_stub_name(&h.1) {
                         Status::Stub
                     } else {
                         Status::Implemented
                     };
-                    (st, Some(c), h.to_owned())
+                    (st, None, format!("{} (local handler)", h.1))
+                }
+                Some(h) => {
+                    let c = src.closure(&h);
+                    let stubby = c.looks_empty && !c.awaits;
+                    let st = if stubby || is_stub_name(&h.1) {
+                        Status::Stub
+                    } else {
+                        Status::Implemented
+                    };
+                    let name = if h.0 == CLOSURE_MODULE {
+                        h.1
+                    } else {
+                        format!("{}::{}", h.0, h.1)
+                    };
+                    (st, Some(c), name)
                 }
                 // Routed, but the registration isn't a literal path.
                 None => (
