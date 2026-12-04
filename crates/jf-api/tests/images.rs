@@ -424,8 +424,8 @@ async fn kept_person_photos_are_served_and_tagged() {
         .put_name_images(
             pid,
             "imported",
-            &[jf_db::ImageRecord {
-                image_type: "Primary".into(),
+            &["Primary", "Thumb"].map(|t| jf_db::ImageRecord {
+                image_type: t.into(),
                 path: m
                     .join("photos/sigourney.jpg")
                     .to_string_lossy()
@@ -434,7 +434,7 @@ async fn kept_person_photos_are_served_and_tagged() {
                 height: Some(600),
                 blurhash: None,
                 modified_at: "2024-01-01T00:00:00Z".into(),
-            }],
+            }),
         )
         .await
         .unwrap();
@@ -471,4 +471,9 @@ async fn kept_person_photos_are_served_and_tagged() {
     assert_eq!((st, ct.as_str()), (StatusCode::OK, "image/jpeg"));
     let p = h.get("/Persons/Sigourney%20Weaver").await;
     assert!(p["ImageTags"]["Primary"].is_string(), "{p}");
+    assert!(p["ImageTags"]["Thumb"].is_string(), "{p}");
+    let (st, _, _) = h
+        .raw("GET", "/Persons/Sigourney%20Weaver/Images/Thumb/0", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "every kept type is served");
 }

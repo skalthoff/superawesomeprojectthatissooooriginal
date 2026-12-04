@@ -360,12 +360,21 @@ async fn serve(
     q: &Q,
 ) -> ApiResult<Response> {
     let kind = image_type(kind).ok_or(ApiError::NotFound)?;
-    let found = state
+    let mut found = state
         .db
         .item_images(id)
         .await?
         .into_iter()
         .find(|i| i.image_type == kind && i.idx == index);
+    // People, genres and studios keep theirs by name id.
+    if found.is_none() {
+        found = state
+            .db
+            .name_images(id)
+            .await?
+            .into_iter()
+            .find(|i| i.image_type == kind && i.idx == index);
+    }
     let img = match found {
         Some(i) => i,
         None if kind == "Primary" && index == 0 => {
@@ -424,16 +433,6 @@ async fn serve(
 /// A person's photo: one stored for them, else the one a metadata service
 /// named when crediting them (downloaded once into the image store).
 async fn person_photo(state: &AppState, id: JfId) -> ApiResult<Option<StoredImage>> {
-    // One kept for them (imported from Jellyfin, or set by hand).
-    if let Some(img) = state
-        .db
-        .name_images(id)
-        .await?
-        .into_iter()
-        .find(|i| i.image_type == "Primary" && i.idx == 0)
-    {
-        return Ok(Some(img));
-    }
     let Some((ItemKind::Person, name)) = crate::routes::names::lookup(state, id).await? else {
         return Ok(None);
     };
