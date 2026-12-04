@@ -358,11 +358,14 @@ async fn imports_users_libraries_metadata_and_history() {
                WHERE Id = '{m}';
              UPDATE BaseItems SET Size = 999 WHERE Id = '{e}';
              INSERT INTO MediaStreamInfos VALUES
-               ('{m}', 0, 1, 'hevc', NULL, NULL, 1920, 1080, 10, 23.976, 'smpte2084', 1, NULL, 0),
-               ('{m}', 1, 0, 'eac3', 'eng', '5.1', NULL, NULL, NULL, NULL, NULL, 1, 6, 0),
-               ('{m}', 2, 2, 'srt', 'eng', NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, 1),
+               ('{m}', 0, 2, 'srt', 'eng', NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, 1),
+               ('{m}', 1, 1, 'hevc', NULL, NULL, 1920, 1080, 10, 23.976, 'smpte2084', 1, NULL, 0),
+               ('{m}', 2, 0, 'eac3', 'eng', '5.1', NULL, NULL, NULL, NULL, NULL, 1, 6, 0),
                ('{e}', 0, 1, 'h264', NULL, NULL, 1280, 720, 8, 25.0, NULL, 1, NULL, 0);
-             INSERT INTO Chapters VALUES ('{m}', 0, 0, 'Opening'), ('{m}', 1, 6000000000, 'Nostromo');",
+             INSERT INTO Chapters VALUES ('{m}', 0, 0, 'Opening'), ('{m}', 1, 6000000000, 'Nostromo');
+             UPDATE UserData SET AudioStreamIndex = 2, SubtitleStreamIndex = 0
+               WHERE ItemId = '{m}' AND UserId = '{a}' AND CustomDataKey = 'k1';",
+            a = g(alice),
             m = g(movie),
             e = g(episode)
         )
@@ -644,6 +647,12 @@ async fn imports_users_libraries_metadata_and_history() {
     assert_eq!(info.streams.len(), 2, "the sidecar subtitle isn't stored");
     assert_eq!(info.streams[0].video_range_type.as_deref(), Some("HDR10"));
     assert_eq!(info.streams[1].channels, Some(6));
+    // Jellyfin numbered the sidecar subtitle 0 and the file's streams from 1.
+    assert_eq!(
+        (info.streams[0].index, info.streams[1].index),
+        (0, 1),
+        "the file's streams keep ffmpeg's numbering"
+    );
     assert_eq!(info.chapters[1].name.as_deref(), Some("Nostromo"));
     assert_eq!(m.container.as_deref(), Some("mkv"));
     let movies_needing_probe = db.items_needing_probe(movies_lib).await.unwrap();
@@ -790,6 +799,15 @@ async fn imports_users_libraries_metadata_and_history() {
     let d = db.user_data(alice, &[movie, gone]).await.unwrap();
     assert!(d[&movie].played && d[&movie].is_favorite && d[&movie].play_count == 2);
     assert!(d[&gone].played);
+    // Remembered tracks follow the renumbering: the audio was Jellyfin's 2,
+    // the sidecar subtitle its 0.
+    assert_eq!(
+        (
+            d[&movie].audio_stream_index,
+            d[&movie].subtitle_stream_index
+        ),
+        (Some(1), Some(2))
+    );
     let d = db.user_data(bob, &[movie, song]).await.unwrap();
     // The music server's older row for the movie doesn't erase the newer
     // resume point, but fills in the subtitle choice the video server lacked.
