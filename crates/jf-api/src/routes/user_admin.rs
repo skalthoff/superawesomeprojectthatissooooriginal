@@ -62,6 +62,14 @@ async fn user_event(s: &AppState, kind: jf_webhook::NotificationType, u: &User) 
     crate::events::emit(s, d).await;
 }
 
+/// Push the user as they are now to their devices (`UserUpdated`).
+async fn notify_updated(s: &AppState, id: JfId) {
+    if let Ok(Some(u)) = s.db.user_by_id(id).await {
+        let dto = user_dto(&u, &s.settings().await);
+        s.hub.user_updated(id, dto).await;
+    }
+}
+
 /// How many other enabled admins there are.
 async fn other_admins(s: &AppState, id: JfId) -> ApiResult<usize> {
     Ok(s.db
@@ -113,6 +121,8 @@ pub(crate) async fn delete_user(
             "the last administrator can't be deleted".into(),
         ));
     }
+    // Before signing out, so their devices hear why.
+    s.hub.user_deleted(id).await;
     sign_out(&s, &auth, id).await?;
     s.db.delete_user(id).await?;
     user_event(&s, jf_webhook::NotificationType::UserDeleted, &u).await;
@@ -154,6 +164,7 @@ async fn store_user(s: &AppState, auth: &Authed, id: JfId, b: &Value) -> ApiResu
     if let Some(c) = b.get("Configuration").filter(|c| c.is_object()) {
         s.db.set_user_configuration(id, c).await?;
     }
+    notify_updated(s, id).await;
     user_event(s, jf_webhook::NotificationType::UserUpdated, &u).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -186,6 +197,7 @@ async fn set_policy(
         merged = policy.clone();
     }
     s.db.set_user_policy(id, &merged).await?;
+    notify_updated(&s, id).await;
     if flag("IsDisabled") == Some(true) {
         sign_out(&s, &auth, id).await?;
     }
@@ -220,6 +232,7 @@ async fn store_configuration(
         }
     }
     s.db.set_user_configuration(id, &config).await?;
+    notify_updated(s, id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -267,6 +280,7 @@ async fn change_password(
             return Err(ApiError::Forbidden);
         }
         s.db.set_password_hash(id, None).await?;
+        notify_updated(s, id).await;
         sign_out(s, auth, id).await?;
         user_event(s, jf_webhook::NotificationType::UserPasswordChanged, &u).await;
         return Ok(StatusCode::NO_CONTENT);
@@ -282,6 +296,7 @@ async fn change_password(
         Some(hash_password(new).await?)
     };
     s.db.set_password_hash(id, hash.as_deref()).await?;
+    notify_updated(s, id).await;
     // Other devices must sign in with the new password.
     sign_out(s, auth, id).await?;
     user_event(s, jf_webhook::NotificationType::UserPasswordChanged, &u).await;
