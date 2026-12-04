@@ -809,7 +809,12 @@ fn encoder_args(
         let g = frames.to_string();
         push(a, &["-g:v:0", &g, "-keyint_min:v:0", &g]);
     }
-    if hdr == HdrHandling::Keep {
+    if tier == Tier::Gpu(Accel::Vaapi) {
+        // Output colour options make ffmpeg add a software conversion after
+        // scale_vaapi, which can't take VA-API frames ("Impossible to
+        // convert between the formats"). The frames keep the source's
+        // colour description, and the encoder writes it from them.
+    } else if hdr == HdrHandling::Keep {
         push(a, &hdr_tags(vin));
     } else {
         push(a, &SDR_TAGS);
@@ -1014,6 +1019,29 @@ mod tests {
         assert!(a.contains(
             "format=nv12:out_range=tv:extra_hw_frames=24,hwmap=derive_device=qsv:mode=write:reverse=1:extra_hw_frames=16,format=qsv"
         ), "{a}");
+    }
+
+    #[test]
+    fn full_vaapi_has_no_output_colour_options() {
+        let mut t = tb(None);
+        t.qsv_map = None;
+        let a = joined(&build(
+            &spec(),
+            Tier::Gpu(Accel::Vaapi),
+            &t,
+            0,
+            Path::new("/c"),
+        ));
+        assert!(a.contains("scale_vaapi="), "{a}");
+        assert!(!a.contains("-color_primaries"), "{a}");
+        let a = joined(&build(
+            &spec(),
+            Tier::CpuDecode(Accel::Qsv),
+            &t,
+            0,
+            Path::new("/c"),
+        ));
+        assert!(a.contains("-color_primaries"), "{a}");
     }
 
     #[test]
