@@ -60,8 +60,32 @@ impl Marks {
 /// # Errors
 /// When ffmpeg can't read the file.
 pub async fn marks(ffmpeg: &Path, file: &Path) -> Result<Marks, String> {
+    marks_with(ffmpeg, file, false).await
+}
+
+/// The A/V offsets in `file` as players place them. For fMP4 that is
+/// both with and without its edit lists: MSE players (Firefox through
+/// hls.js) ignore them.
+///
+/// # Errors
+/// When ffmpeg can't read the file.
+pub async fn offsets(ffmpeg: &Path, file: &Path) -> Result<Vec<f64>, String> {
+    let mut o = marks_with(ffmpeg, file, false).await?.offsets();
+    if file.extension().is_some_and(|e| e == "mp4") {
+        o.extend(marks_with(ffmpeg, file, true).await?.offsets());
+    }
+    Ok(o)
+}
+
+async fn marks_with(ffmpeg: &Path, file: &Path, ignore_editlist: bool) -> Result<Marks, String> {
     let out = Command::new(ffmpeg)
-        .args(["-hide_banner", "-nostdin", "-nostats", "-copyts", "-i"])
+        .args(["-hide_banner", "-nostdin", "-nostats", "-copyts"])
+        .args(if ignore_editlist {
+            &["-ignore_editlist", "1"][..]
+        } else {
+            &[][..]
+        })
+        .arg("-i")
         .arg(file)
         .args([
             "-filter_complex",

@@ -499,8 +499,7 @@ async fn av_check(
             {
                 s.seek_hole = (start - end).abs();
             }
-            let m = crate::avsync::marks(ffmpeg, &f).await?;
-            for o in m.offsets() {
+            for o in crate::avsync::offsets(ffmpeg, &f).await? {
                 s.marks += 1;
                 s.min_offset = s.min_offset.min(o);
                 s.max_offset = s.max_offset.max(o);

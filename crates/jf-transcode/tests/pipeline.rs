@@ -656,14 +656,83 @@ async fn audio_holes_are_filled() {
             .await
             .unwrap();
         worst_gap = worst_gap.max(s.audio_gap);
-        let m = jf_transcode::avsync::marks(Path::new("ffmpeg"), &seg)
+        for o in jf_transcode::avsync::offsets(Path::new("ffmpeg"), &seg)
             .await
-            .unwrap();
-        for o in m.offsets() {
+            .unwrap()
+        {
             worst_offset = worst_offset.max(o.abs());
         }
     }
     tc.stop_owner("h");
     assert!(worst_gap < 0.03, "audio hole of {worst_gap} s left");
     assert!(worst_offset < 0.045, "A/V offset {worst_offset} s");
+}
+
+/// fMP4 encodes keep sound and picture together even for players that
+/// ignore edit lists (Firefox's MSE through hls.js).
+#[tokio::test(flavor = "multi_thread")]
+async fn fmp4_encodes_need_no_edit_list() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("marked.mkv");
+    let (v, a) = jf_transcode::avsync::marked_sources("testsrc2=size=320x180:rate=24000/1001");
+    let ok = Command::new("ffmpeg")
+        .args([
+            "-v", "error", "-f", "lavfi", "-i", &v, "-f", "lavfi", "-i", &a,
+        ])
+        .args([
+            "-t",
+            "30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "48",
+        ])
+        .args(["-pix_fmt", "yuv420p", "-c:a", "flac"])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let hw = jf_transcode::detect(Path::new("ffmpeg"), &cpu_config()).await;
+    let tc = Transcoder::new("ffmpeg".into(), tmp.path().join("cache"), hw, cpu_config());
+    let mut sp = spec(input, SegmentContainer::Mp4);
+    sp.video_in.width = 320;
+    sp.video_in.height = 180;
+    sp.video_out = VideoOut::Encode {
+        codec: VideoCodec::Hevc,
+        hdr: HdrHandling::Sdr,
+        level: Level {
+            width: 320,
+            height: 180,
+            video_bitrate: 500_000,
+        },
+    };
+    let stream = Stream::new(sp);
+    let mut worst: f64 = 0.0;
+    let mut marks = 0;
+    // From the start and from a seek.
+    for start in [0, 5] {
+        let init = tc.init_segment(&stream, "f", start).await.unwrap();
+        for n in start..start + 2 {
+            let seg = tc.segment(&stream, "f", n).await.unwrap();
+            let mut bytes = std::fs::read(&init).unwrap();
+            bytes.extend(std::fs::read(&seg).unwrap());
+            let j = tmp.path().join(format!("j-{start}-{n}.mp4"));
+            std::fs::write(&j, bytes).unwrap();
+            for o in jf_transcode::avsync::offsets(Path::new("ffmpeg"), &j)
+                .await
+                .unwrap()
+            {
+                marks += 1;
+                worst = worst.max(o.abs());
+            }
+        }
+        tc.stop_owner("f");
+    }
+    assert!(marks > 4, "{marks} marks");
+    assert!(worst < 0.045, "A/V offset {worst} s");
 }
