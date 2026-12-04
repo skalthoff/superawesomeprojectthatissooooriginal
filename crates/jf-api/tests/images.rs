@@ -1,0 +1,405 @@
+//! The image editor, end to end: upload, delete and reorder images, and
+//! the effects and by-name image URLs clients use.
+
+use std::path::Path;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use base64::Engine;
+use http_body_util::BodyExt;
+use jf_api::{AppState, app, service};
+use jf_core::config::Config;
+use jf_db::{Db, NewSession};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const CLIENT: &str =
+    r#"MediaBrowser Client="Jellyfin Web", Device="Firefox", DeviceId="dev-1", Version="10.11.0""#;
+
+struct Harness {
+    state: AppState,
+    svc: jf_api::Service,
+    token: String,
+    user: String,
+    _cache: tempfile::TempDir,
+}
+
+impl Harness {
+    async fn new() -> Self {
+        let db = Db::open_in_memory().await.unwrap();
+        let user = db
+            .create_user("admin", None, &json!({"IsAdministrator": true}), &json!({}))
+            .await
+            .unwrap();
+        let token = "t0k3n".to_owned();
+        db.create_session(
+            &token,
+            &NewSession {
+                user_id: user.id,
+                device_id: "dev-1",
+                device_name: "Firefox",
+                client: "Jellyfin Web",
+                app_version: "10.11.0",
+            },
+        )
+        .await
+        .unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let config = Config {
+            cache_dir: cache.path().join("cache"),
+            data_dir: cache.path().join("data"),
+            ..Config::default()
+        };
+        let state = AppState::new(db, config).await.unwrap();
+        Self {
+            svc: service(app(state.clone())),
+            state,
+            token,
+            user: user.id.to_string(),
+            _cache: cache,
+        }
+    }
+
+    async fn raw(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Vec<u8>, String) {
+        let req = Request::builder().method(method).uri(uri).header(
+            header::AUTHORIZATION,
+            format!(r#"{CLIENT}, Token="{}""#, self.token),
+        );
+        let req = match body {
+            Some(b) => req
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(b.to_string())),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        let resp = self.svc.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, bytes, ct)
+    }
+
+    async fn send(&self, method: &str, uri: &str, ct: &str, body: Vec<u8>) -> StatusCode {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(
+                header::AUTHORIZATION,
+                format!(r#"{CLIENT}, Token="{}""#, self.token),
+            )
+            .header(header::CONTENT_TYPE, ct)
+            .body(Body::from(body))
+            .unwrap();
+        self.svc.clone().oneshot(req).await.unwrap().status()
+    }
+
+    async fn call(&self, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let (st, bytes, _) = self.raw(method, uri, body).await;
+        (st, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn get(&self, uri: &str) -> Value {
+        let (st, v) = self.call("GET", uri, None).await;
+        assert_eq!(st, StatusCode::OK, "GET {uri}: {v}");
+        v
+    }
+}
+
+fn touch(root: &Path, rel: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, b"x").unwrap();
+}
+
+/// A solid-colour PNG, base64-encoded as Jellyfin Web uploads it.
+fn png_b64(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    image::RgbImage::from_pixel(w, h, image::Rgb(rgb))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    base64::engine::general_purpose::STANDARD
+        .encode(bytes)
+        .into_bytes()
+}
+
+fn poster(root: &Path, rel: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    image::RgbImage::from_pixel(400, 600, image::Rgb([200, 30, 30]))
+        .save(p)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn image_editor_uploads_deletes_and_reorders() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    poster(m, "movies/Alien (1979)/poster.jpg");
+    let h = Harness::new().await;
+    let movies_path = m.join("movies").to_string_lossy().into_owned();
+    let (st, _) = h
+        .call(
+            "POST",
+            "/Library/VirtualFolders?collectionType=movies&refreshLibrary=false&name=Movies",
+            Some(json!({"LibraryOptions": {"PathInfos": [{"Path": movies_path}]}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let lib = h.get("/Library/VirtualFolders").await[0]["ItemId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+    let movies = h.get("/Items?IncludeItemTypes=Movie&Recursive=true").await;
+    let id = movies["Items"][0]["Id"].as_str().unwrap().to_owned();
+    let infos = |v: &Value| -> Vec<(String, i64, i64)> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["ImageType"].as_str().unwrap().to_owned(),
+                    i["ImageIndex"].as_i64().unwrap(),
+                    i["Width"].as_i64().unwrap_or(0),
+                )
+            })
+            .collect()
+    };
+
+    // Two backdrops are added after each other; widths tell them apart.
+    for w in [640, 800] {
+        let st = h
+            .send(
+                "POST",
+                &format!("/Items/{id}/Images/Backdrop"),
+                "image/png",
+                png_b64(w, 360, [10, 200, 10]),
+            )
+            .await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+    }
+    // A new poster replaces the one next to the media.
+    let st = h
+        .send(
+            "POST",
+            &format!("/Items/{id}/Images/Primary"),
+            "image/png",
+            png_b64(300, 450, [0, 0, 255]),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let list = h.get(&format!("/Items/{id}/Images")).await;
+    assert_eq!(
+        infos(&list),
+        [
+            ("Backdrop".into(), 0, 640),
+            ("Backdrop".into(), 1, 800),
+            ("Primary".into(), 0, 300)
+        ]
+    );
+    let (st, bytes, ct) = h
+        .raw("GET", &format!("/Items/{id}/Images/Primary"), None)
+        .await;
+    assert_eq!((st, ct.as_str()), (StatusCode::OK, "image/png"));
+    let px = image::load_from_memory(&bytes).unwrap().to_rgb8();
+    assert_eq!(px.get_pixel(5, 5).0, [0, 0, 255]);
+
+    // Wrong content type, or not an image.
+    let st = h
+        .send(
+            "POST",
+            &format!("/Items/{id}/Images/Primary"),
+            "text/plain",
+            png_b64(4, 4, [0, 0, 0]),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let st = h
+        .send(
+            "POST",
+            &format!("/Items/{id}/Images/Primary"),
+            "image/png",
+            b"aGVsbG8=".to_vec(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // A truncated PNG (right header, no image) is refused and the poster
+    // stays.
+    let st = h
+        .send(
+            "POST",
+            &format!("/Items/{id}/Images/Primary"),
+            "image/png",
+            base64::engine::general_purpose::STANDARD
+                .encode(b"\x89PNG\r\n\x1a\n")
+                .into_bytes(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let list = h.get(&format!("/Items/{id}/Images")).await;
+    assert_eq!(infos(&list)[2], ("Primary".into(), 0, 300));
+
+    // Swap the backdrops, then delete the first.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Items/{id}/Images/Backdrop/0/Index?newIndex=1"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let list = h.get(&format!("/Items/{id}/Images")).await;
+    assert_eq!(infos(&list)[0], ("Backdrop".into(), 0, 800));
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Items/{id}/Images/Primary/0/Index?newIndex=1"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = h
+        .call("DELETE", &format!("/Items/{id}/Images/Backdrop/0"), None)
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = h
+        .call(
+            "DELETE",
+            &format!("/Items/{id}/Images/Primary?imageIndex=0"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let list = h.get(&format!("/Items/{id}/Images")).await;
+    assert_eq!(infos(&list), [("Backdrop".into(), 0, 640)]);
+    // The uploaded poster's file is gone too; the item's tags say so.
+    let item = h.get(&format!("/Users/{}/Items/{id}", h.user)).await;
+    assert!(item["ImageTags"].get("Primary").is_none(), "{item}");
+    assert_eq!(item["BackdropImageTags"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn image_effects_and_by_name_urls() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    poster(m, "movies/Alien (1979)/poster.jpg");
+    let h = Harness::new().await;
+    let movies_path = m.join("movies").to_string_lossy().into_owned();
+    h.call(
+        "POST",
+        "/Library/VirtualFolders?collectionType=movies&refreshLibrary=false&name=Movies",
+        Some(json!({"LibraryOptions": {"PathInfos": [{"Path": movies_path}]}})),
+    )
+    .await;
+    let lib = h.get("/Library/VirtualFolders").await[0]["ItemId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+    let movies = h.get("/Items?IncludeItemTypes=Movie&Recursive=true").await;
+    let id = movies["Items"][0]["Id"].as_str().unwrap().to_owned();
+
+    // A played bar along the bottom, in Jellyfin blue up to 50%.
+    let (st, bytes, ct) = h
+        .raw(
+            "GET",
+            &format!("/Items/{id}/Images/Primary?maxWidth=200&percentPlayed=50"),
+            None,
+        )
+        .await;
+    assert_eq!((st, ct.as_str()), (StatusCode::OK, "image/jpeg"));
+    let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
+    assert_eq!(img.dimensions(), (200, 300));
+    let blue = img.get_pixel(20, 296).0;
+    assert!(blue[2] > 180 && blue[0] < 40, "{blue:?}");
+    let poster_px = img.get_pixel(20, 100).0;
+    assert!(poster_px[0] > 170, "{poster_px:?}");
+
+    // Darkened and re-encoded as PNG.
+    let (st, bytes, ct) = h
+        .raw(
+            "GET",
+            &format!("/Items/{id}/Images/Primary/0?maxWidth=40&foregroundLayer=0.5&format=Png"),
+            None,
+        )
+        .await;
+    assert_eq!((st, ct.as_str()), (StatusCode::OK, "image/png"));
+    let px = image::load_from_memory(&bytes).unwrap().to_rgb8();
+    let p = px.get_pixel(10, 10).0;
+    assert!((90..=110).contains(&p[0]), "{p:?}");
+
+    // The legacy path form carries the count in the path.
+    let (st, _, _) = h
+        .raw(
+            "GET",
+            &format!("/Items/{id}/Images/Primary/0/tag/Jpg/100/150/0/4"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // A folder's content type lands in the server configuration, and
+    // clearing it removes it.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Items/{id}/ContentType?contentType=homevideos"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let conf = h.get("/System/Configuration").await;
+    assert_eq!(conf["ContentTypes"][0]["Value"], "homevideos");
+    assert!(
+        conf["ContentTypes"][0]["Name"]
+            .as_str()
+            .unwrap()
+            .ends_with("Alien (1979)")
+    );
+    h.call("POST", &format!("/Items/{id}/ContentType"), None)
+        .await;
+    let conf = h.get("/System/Configuration").await;
+    assert_eq!(conf["ContentTypes"], json!([]));
+
+    // By name: no studio images here (404, routed), and a person with no
+    // photo is the same.
+    for uri in [
+        "/Studios/Fox/Images/Primary",
+        "/Persons/Nobody/Images/Primary/0",
+        "/Genres/Horror/Images/Primary",
+        "/MusicGenres/Rock/Images/Primary",
+        "/Artists/Nobody/Images/Primary/0",
+    ] {
+        let (st, _, _) = h.raw("GET", uri, None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{uri}");
+    }
+}
