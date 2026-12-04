@@ -385,13 +385,19 @@ async fn set_named_config(
 
 // --------------------------------------------------------- Scheduled tasks
 
-/// The one task the dashboard can run here: scan every library.
+/// The scan task's id.
 fn scan_task_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| JfId::for_item("", "RefreshMediaLibraryTask", false).to_n())
 }
 
-pub(crate) fn task_dto(s: &AppState) -> Value {
+/// The trickplay task's id.
+fn trickplay_task_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| JfId::for_item("", "TrickplayImagesTask", false).to_n())
+}
+
+fn scan_task(s: &AppState) -> Value {
     let running = s.refresher.any_running();
     json!({
         "Name": "Scan Media Library",
@@ -405,8 +411,31 @@ pub(crate) fn task_dto(s: &AppState) -> Value {
     })
 }
 
+fn trickplay_task(s: &AppState) -> Value {
+    let p = s.trickplay.progress();
+    let mut t = json!({
+        "Name": "Generate Trickplay Images",
+        "State": if p.running { "Running" } else { "Idle" },
+        "Id": trickplay_task_id(),
+        "Key": "RefreshTrickplayImages",
+        "Category": "Library",
+        "Description": "Creates trickplay previews for videos in enabled libraries.",
+        "IsHidden": false,
+        "Triggers": [],
+    });
+    if let Some(pct) = p.percent {
+        t["CurrentProgressPercentage"] = pct.into();
+    }
+    t
+}
+
+/// The tasks the dashboard can run here.
+pub(crate) fn task_list(s: &AppState) -> Value {
+    json!([scan_task(s), trickplay_task(s)])
+}
+
 async fn tasks(State(s): State<AppState>, _: Admin) -> Json<Value> {
-    Json(json!([task_dto(&s)]))
+    Json(task_list(&s))
 }
 
 async fn task(
@@ -414,10 +443,13 @@ async fn task(
     _: Admin,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    if id != scan_task_id() {
-        return Err(ApiError::NotFound);
+    if id == scan_task_id() {
+        Ok(Json(scan_task(&s)))
+    } else if id == trickplay_task_id() {
+        Ok(Json(trickplay_task(&s)))
+    } else {
+        Err(ApiError::NotFound)
     }
-    Ok(Json(task_dto(&s)))
 }
 
 async fn run_task(
@@ -425,18 +457,27 @@ async fn run_task(
     _: Admin,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    if id != scan_task_id() {
+    if id == scan_task_id() {
+        let r = s.refresher.clone();
+        tokio::spawn(async move {
+            r.refresh_all().await;
+        });
+    } else if id == trickplay_task_id() {
+        s.trickplay.trigger();
+    } else {
         return Err(ApiError::NotFound);
     }
-    let r = s.refresher.clone();
-    tokio::spawn(async move {
-        r.refresh_all().await;
-    });
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn stop_task(_: Admin, Path(id): Path<String>) -> ApiResult<StatusCode> {
-    if id != scan_task_id() {
+async fn stop_task(
+    State(s): State<AppState>,
+    _: Admin,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    if id == trickplay_task_id() {
+        s.trickplay.stop();
+    } else if id != scan_task_id() {
         return Err(ApiError::NotFound);
     }
     // A scan finishes its current library; there's no cancel yet.

@@ -19,6 +19,7 @@ mod remote;
 mod segments;
 mod sessions;
 mod settings;
+mod trickplay;
 mod user_data;
 mod users;
 
@@ -48,6 +49,7 @@ pub use remote::{RemoteMode, RemoteStatus, RemoteTarget};
 pub use segments::SegmentCandidate;
 pub use sessions::{NewSession, Session};
 pub use settings::ServerSettings;
+pub use trickplay::{TrickplayCandidate, TrickplayInfo};
 pub use user_data::{
     EpisodeCounts, MAX_RESUME_PCT, MIN_RESUME_DURATION_SECONDS, MIN_RESUME_PCT, PlaybackStop,
     UserData,
@@ -127,6 +129,20 @@ impl Db {
     /// writing transaction starts this way.
     pub(crate) async fn write_tx(&self) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
         Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+    }
+
+    /// Write a consistent copy of the whole database to `path` (which must
+    /// not exist), while the server keeps running: `VACUUM INTO`, so the
+    /// copy is compact and needs no WAL file beside it.
+    pub async fn snapshot_to(&self, path: &Path) -> Result<()> {
+        let path = path.to_str().ok_or_else(|| {
+            DbError::Io(std::io::Error::other("snapshot path is not valid UTF-8"))
+        })?;
+        sqlx::query("VACUUM INTO ?")
+            .bind(path)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Close all connections, flushing the WAL.

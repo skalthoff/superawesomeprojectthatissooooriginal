@@ -67,6 +67,81 @@ pub struct Config {
     pub detect_segments: bool,
     /// How video is transcoded: GPU, quality ladder, segment cache.
     pub transcoding: Transcoding,
+    /// Seek-bar preview thumbnails.
+    pub trickplay: TrickplayConfig,
+    /// Database backups (the dashboard's Backups page, and nightly ones).
+    pub backup: BackupConfig,
+}
+
+/// The `[trickplay]` table: seek-bar preview thumbnails, made in the
+/// background at low priority, in Jellyfin's tile layout.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrickplayConfig {
+    /// Make thumbnails for new videos. Off: existing ones are still served.
+    pub enabled: bool,
+    /// Thumbnail widths in pixels; one tile set each.
+    pub widths: Vec<u32>,
+    /// Milliseconds between thumbnails (at least 1000).
+    pub interval_ms: u32,
+    /// Thumbnails per tile image, across and down.
+    pub tile_width: u32,
+    pub tile_height: u32,
+    /// Decode on the GPU (VA-API) when one works; the CPU otherwise.
+    pub hw_decode: bool,
+    /// Take thumbnails from keyframes only: ten or more times faster (the
+    /// decoder skips every other frame), but a thumbnail can be a few
+    /// seconds off its time. On by default: kenmore has ~10,000 videos to
+    /// catch up on. The CPU fallback always does this.
+    pub keyframes_only: bool,
+    /// JPEG quality as ffmpeg's `-q:v` (2 best, 31 worst).
+    pub jpeg_qscale: u32,
+    /// Old Jellyfin `data/trickplay` folders: tiles found there for an
+    /// item (same id) are copied instead of being made again.
+    pub import_dirs: Vec<PathBuf>,
+}
+
+impl Default for TrickplayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            widths: vec![320],
+            interval_ms: 10_000,
+            tile_width: 10,
+            tile_height: 10,
+            hw_decode: true,
+            keyframes_only: true,
+            jpeg_qscale: 4,
+            import_dirs: Vec::new(),
+        }
+    }
+}
+
+/// The `[backup]` table.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BackupConfig {
+    /// Where backups are written. Default `<data_dir>/backups`, as
+    /// upstream.
+    pub dir: Option<PathBuf>,
+    /// Make a database backup every night. Off: only on request.
+    pub nightly: bool,
+    /// Hour of the day (0-23, the server's local time) of the nightly one.
+    pub hour: u32,
+    /// Nightly backups kept; older ones are deleted. Backups made from the
+    /// dashboard are never deleted automatically.
+    pub keep: usize,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            nightly: true,
+            hour: 4,
+            keep: 7,
+        }
+    }
 }
 
 /// Which hardware does the video work.
@@ -235,6 +310,8 @@ impl Default for Config {
             opensubtitles: OpenSubtitlesConfig::default(),
             detect_segments: true,
             transcoding: Transcoding::default(),
+            trickplay: TrickplayConfig::default(),
+            backup: BackupConfig::default(),
         }
     }
 }
@@ -284,6 +361,21 @@ impl Config {
             .image_dir
             .clone()
             .unwrap_or_else(|| self.data_dir.join("metadata").join("images"))
+    }
+
+    /// Where backups are written.
+    #[must_use]
+    pub fn backup_dir(&self) -> PathBuf {
+        self.backup
+            .dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("backups"))
+    }
+
+    /// Where trickplay tiles are kept (Jellyfin's `data/trickplay`).
+    #[must_use]
+    pub fn trickplay_dir(&self) -> PathBuf {
+        self.data_dir.join("trickplay")
     }
 
     /// Parse configuration from TOML text.
