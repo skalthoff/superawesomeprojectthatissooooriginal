@@ -14,6 +14,7 @@ mod dto;
 mod error;
 mod events;
 mod hub;
+mod image_effects;
 mod item_dto;
 mod live;
 mod network;
