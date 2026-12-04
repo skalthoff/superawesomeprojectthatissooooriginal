@@ -175,6 +175,9 @@ struct State {
     /// Each device's current play session: a new one replaces the last
     /// (the player moved on to another item or stream).
     devices: HashMap<String, String>,
+    /// Play sessions a newer one on the same device replaced, and when:
+    /// their pending requests give up instead of starting encodes.
+    superseded: HashMap<String, Instant>,
 }
 
 struct Inner {
@@ -450,6 +453,13 @@ impl Transcoder {
     /// encode running for every episode.
     pub fn claim(&self, device: &str, owner: &Owner) {
         let mut st = self.inner.state.lock().unwrap();
+        // A late request from a replaced session doesn't take the device
+        // back.
+        if st.superseded.contains_key(owner) {
+            return;
+        }
+        st.superseded
+            .retain(|_, at| at.elapsed() < Duration::from_secs(3600));
         let previous = st.devices.insert(device.to_owned(), owner.to_owned());
         if let Some(prev) = previous.filter(|p| p != owner) {
             let mut stopped = 0;
@@ -465,6 +475,7 @@ impl Transcoder {
                 );
             }
             st.families.retain(|(_, o), _| *o != prev);
+            st.superseded.insert(prev, Instant::now());
         }
     }
 
@@ -555,6 +566,7 @@ impl Transcoder {
         let deadline = Instant::now() + WAIT;
         let mut attempts = 0;
         loop {
+            self.check_current(owner)?;
             let (family, tier) = self.family_for(stream, owner, n);
             let path = self.segment_path(stream, family, n);
             let dir = self.dir(stream, family);
@@ -593,6 +605,22 @@ impl Transcoder {
                 return Err(TranscodeError::Timeout(n));
             }
         }
+    }
+
+    /// An error if `owner` was replaced by a newer play session on its
+    /// device.
+    fn check_current(&self, owner: &Owner) -> Result<(), TranscodeError> {
+        if self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .superseded
+            .contains_key(owner)
+        {
+            return Err(TranscodeError::Failed("play session replaced".into()));
+        }
+        Ok(())
     }
 
     /// Record that `owner` is watching around `n`, so encodes for it keep
@@ -697,6 +725,8 @@ impl Transcoder {
         } else {
             self.acquire(tier).await
         };
+        // The device may have moved on while this waited for a slot.
+        self.check_current(owner)?;
         // Someone else may have started what we need meanwhile.
         if let Some(j) = self.joinable(&dir, n) {
             return Ok(j);

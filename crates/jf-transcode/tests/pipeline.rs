@@ -767,6 +767,11 @@ async fn a_device_moving_on_stops_its_previous_encodes() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert!(tc.jobs().iter().all(|j| j.owner != "play-1"));
+    // A late request from the replaced session starts nothing, and
+    // doesn't take the device back.
+    tc.claim("phone", "play-1");
+    assert!(tc.segment(&ep1, "play-1", 5).await.is_err());
+    assert!(tc.jobs().iter().all(|j| j.owner != "play-1"));
     // And back: a new play session, served from the cache.
     tc.claim("phone", "play-3");
     let t = Instant::now();

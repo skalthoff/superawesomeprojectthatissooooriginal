@@ -17,10 +17,10 @@ const TICKS_PER_SECOND: i64 = 10_000_000;
 /// than five minutes never keep a resume point.
 pub const MIN_RESUME_PCT: f64 = 5.0;
 
-/// SQL for "this progress report (`?2` item, `?3` position) is under
-/// [`MIN_RESUME_PCT`] of the runtime, and a position is already saved".
-const BRIEF: &str = "user_item_data.playback_position_ticks > 0 AND excluded.playback_position_ticks * 100 < 5 * \
-     COALESCE((SELECT run_time_ticks FROM items WHERE id = ?2), 0)";
+/// SQL for "a resume point (at least [`MIN_RESUME_PCT`] in) is saved,
+/// and this progress report (`?2` item) is before that threshold".
+const BRIEF: &str = "user_item_data.playback_position_ticks * 100 >= 5 * (SELECT run_time_ticks FROM items WHERE id = ?2) \
+     AND excluded.playback_position_ticks * 100 < 5 * (SELECT run_time_ticks FROM items WHERE id = ?2)";
 pub const MAX_RESUME_PCT: f64 = 90.0;
 pub const MIN_RESUME_DURATION_SECONDS: i64 = 300;
 
@@ -371,7 +371,8 @@ impl Db {
         let played = match (s.position_ticks, s.run_time_ticks) {
             (Some(pos), Some(rt)) if rt > 0 => {
                 let pct = pos as f64 * 100.0 / rt as f64;
-                if pct < MIN_RESUME_PCT && current.playback_position_ticks > 0 {
+                let saved_pct = current.playback_position_ticks as f64 * 100.0 / rt as f64;
+                if pct < MIN_RESUME_PCT && saved_pct >= MIN_RESUME_PCT {
                     // Started and left before getting anywhere (skipping
                     // past it): keep where they were.
                     return Ok(false);
@@ -660,6 +661,14 @@ mod tests {
         assert_eq!(
             db.user_data(u, &[e1]).await.unwrap()[&e1].playback_position_ticks,
             hour / 2
+        );
+        // Starting an unwatched one and leaving 1% in doesn't make a
+        // resume point.
+        db.set_progress(u, e2, hour / 100).await.unwrap();
+        assert!(!db.playback_stopped(u, e2, stop(hour / 50)).await.unwrap());
+        assert_eq!(
+            db.user_data(u, &[e2]).await.unwrap()[&e2].playback_position_ticks,
+            0
         );
         // 95%: played.
         assert!(
