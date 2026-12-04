@@ -33,6 +33,12 @@ pub fn router() -> Router<AppState> {
             post(update_options),
         )
         .route("/library/refresh", post(refresh_all))
+        // What Sonarr, Radarr and friends call after importing a file.
+        .route("/library/media/updated", post(media_updated))
+        .route("/library/movies/added", post(media_updated))
+        .route("/library/movies/updated", post(media_updated))
+        .route("/library/series/added", post(media_updated))
+        .route("/library/series/updated", post(media_updated))
         .route("/items/{id}/refresh", post(refresh_item))
         .route("/environment/drives", get(drives))
         .route("/environment/directorycontents", get(directory_contents))
@@ -252,6 +258,31 @@ async fn update_options(
 async fn refresh_all(State(s): State<AppState>, _: Admin) -> StatusCode {
     let r = s.refresher.clone();
     tokio::spawn(async move {
+        r.refresh_all().await;
+    });
+    StatusCode::NO_CONTENT
+}
+
+/// A library scan is queued (one at a time) while a notification waits.
+static SCAN_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// New or changed media reported by a download manager. Upstream queues a
+/// scan of the affected library; a scan here is incremental, so queue one
+/// full scan. Notifications that arrive while one is queued fold into it,
+/// and a scan already running is waited out so it can't miss the new file.
+async fn media_updated(State(s): State<AppState>, _: Admin) -> StatusCode {
+    use std::sync::atomic::Ordering;
+    if SCAN_QUEUED.swap(true, Ordering::SeqCst) {
+        return StatusCode::NO_CONTENT;
+    }
+    let r = s.refresher.clone();
+    tokio::spawn(async move {
+        // Let a burst of per-episode notifications arrive first.
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        while r.any_running() {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+        SCAN_QUEUED.store(false, Ordering::SeqCst);
         r.refresh_all().await;
     });
     StatusCode::NO_CONTENT
