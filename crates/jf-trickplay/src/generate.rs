@@ -113,7 +113,10 @@ impl Generator {
             if sets.iter().any(|s: &TrickplayInfo| s.width == w) {
                 continue; // two settings above the video's own width
             }
-            if let Some((set, from)) = self.reuse(c, w).await {
+            // A replaced file: tiles on disk show the old one.
+            if !c.changed
+                && let Some((set, from)) = self.reuse(c, w).await
+            {
                 sets.push(set);
                 how.get_or_insert(Thumbs::Reused(from));
                 continue;
@@ -663,6 +666,7 @@ mod tests {
             path: clip.to_string_lossy().into_owned(),
             run_time_ticks: 95 * 10_000_000,
             media_info: Some(serde_json::to_value(&probe).unwrap()),
+            changed: false,
         };
         let (sets, how) = g.run(&c).await.unwrap();
         assert_eq!(how, Thumbs::Made { gpu: false });
@@ -685,6 +689,13 @@ mod tests {
         assert_eq!(how, Thumbs::Reused(set.clone()));
         assert_eq!(again[0].height, 180);
         assert_eq!(again[0].thumbnail_count, s.thumbnail_count.clamp(9, 12));
+        // Unless the file was replaced since: then they're made again.
+        let replaced = TrickplayCandidate {
+            changed: true,
+            ..c.clone()
+        };
+        let (_, how) = g.run(&replaced).await.unwrap();
+        assert_eq!(how, Thumbs::Made { gpu: false });
 
         // Another item's tiles in an old Jellyfin's folder are copied.
         let old = dir.path().join("old");

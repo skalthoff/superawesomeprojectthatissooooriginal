@@ -165,6 +165,7 @@ async fn trickplay_selftest(
             path: clip.to_string_lossy().into_owned(),
             run_time_ticks: 40 * 10_000_000,
             media_info: Some(info),
+            changed: false,
         };
         let started = std::time::Instant::now();
         match generator.run(&c).await {

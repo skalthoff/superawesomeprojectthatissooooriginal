@@ -31,7 +31,13 @@ pub struct TrickplayCandidate {
     pub run_time_ticks: i64,
     /// The stored ffprobe result.
     pub media_info: Option<serde_json::Value>,
+    /// An earlier version of the file was handled: tiles on disk are of
+    /// that version, not this one.
+    pub changed: bool,
 }
+
+/// id, path, run time, media info, handled before.
+type CandidateRow = (String, String, Option<i64>, Option<String>, i64);
 
 type InfoRow = (String, i64, i64, i64, i64, i64, i64, i64);
 
@@ -59,8 +65,9 @@ impl Db {
         min_ticks: i64,
         limit: i64,
     ) -> Result<Vec<TrickplayCandidate>> {
-        let rows: Vec<(String, String, Option<i64>, Option<String>)> = sqlx::query_as(
-            "SELECT e.id, e.path, e.run_time_ticks, e.media_info FROM items e
+        let rows: Vec<CandidateRow> = sqlx::query_as(
+            "SELECT e.id, e.path, e.run_time_ticks, e.media_info, t.item_id IS NOT NULL
+             FROM items e
              LEFT JOIN trickplay_status t ON t.item_id = e.id
              WHERE e.kind IN ('Movie', 'Episode', 'MusicVideo', 'Video')
                AND e.path IS NOT NULL AND e.owner_id IS NULL
@@ -78,12 +85,13 @@ impl Db {
         .await?;
         Ok(rows
             .into_iter()
-            .filter_map(|(id, path, rt, mi)| {
+            .filter_map(|(id, path, rt, mi, changed)| {
                 Some(TrickplayCandidate {
                     id: id.parse().ok()?,
                     path,
                     run_time_ticks: rt.unwrap_or(0),
                     media_info: mi.and_then(|m| serde_json::from_str(&m).ok()),
+                    changed: changed == 1,
                 })
             })
             .collect())

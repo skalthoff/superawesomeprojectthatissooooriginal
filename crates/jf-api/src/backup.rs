@@ -83,6 +83,8 @@ pub struct Backups {
     data_dir: PathBuf,
     trickplay_dir: PathBuf,
     metadata_dir: PathBuf,
+    /// Downloaded artwork, when kept outside `metadata_dir`.
+    image_dir: Option<PathBuf>,
     /// Held while a backup is being made.
     busy: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
@@ -95,6 +97,7 @@ impl Backups {
             data_dir: config.data_dir.clone(),
             trickplay_dir: config.trickplay_dir(),
             metadata_dir: config.data_dir.join("metadata"),
+            image_dir: separate_image_dir(config),
             busy: std::sync::Arc::default(),
         }
     }
@@ -155,6 +158,11 @@ impl Backups {
         };
         let dirs: Vec<(PathBuf, &'static str)> = [
             (opts.metadata, self.metadata_dir.clone(), "Data/metadata"),
+            (
+                opts.metadata && self.image_dir.is_some(),
+                self.image_dir.clone().unwrap_or_default(),
+                "Data/images",
+            ),
             (opts.trickplay, self.trickplay_dir.clone(), "Data/trickplay"),
         ]
         .into_iter()
@@ -274,6 +282,13 @@ impl Backups {
             }
         })
     }
+}
+
+/// `[metadata] image_dir` when it isn't inside `<data_dir>/metadata` (the
+/// metadata option backs up both).
+fn separate_image_dir(config: &Config) -> Option<PathBuf> {
+    let images = config.image_dir();
+    (!images.starts_with(config.data_dir.join("metadata"))).then_some(images)
 }
 
 /// Time from `now` to the next `hour`:00.
@@ -425,6 +440,7 @@ fn restore(config: &Config, archive: &Path) -> Result<(), BackupError> {
     let roots = [
         ("Data/metadata/", config.data_dir.join("metadata")),
         ("Data/trickplay/", config.trickplay_dir()),
+        ("Data/images/", config.image_dir()),
     ];
     for i in 0..z.len() {
         let mut entry = z.by_index(i)?;
@@ -456,10 +472,15 @@ mod tests {
     #[tokio::test]
     async fn backup_list_restore() {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config {
+        let mut config = Config {
             data_dir: dir.path().join("data"),
             ..Config::default()
         };
+        // Artwork kept outside the data folder.
+        config.metadata.image_dir = Some(dir.path().join("art"));
+        let cover = dir.path().join("art/ab/cover.jpg");
+        std::fs::create_dir_all(cover.parent().unwrap()).unwrap();
+        std::fs::write(&cover, b"cover").unwrap();
         let db = Db::open(&config.database_path()).await.unwrap();
         db.create_user("alice", Some("pw"), &json!({}), &json!({}))
             .await
@@ -478,6 +499,7 @@ mod tests {
                 &db,
                 Options {
                     trickplay: true,
+                    metadata: true,
                     ..Options::default()
                 },
                 false,
@@ -504,6 +526,7 @@ mod tests {
             .await
             .unwrap();
         std::fs::remove_file(&tile).unwrap();
+        std::fs::remove_file(&cover).unwrap();
         b.schedule_restore(&path).await.unwrap();
         db.close().await;
         apply_pending_restore(&config);
@@ -512,6 +535,7 @@ mod tests {
         assert!(db.user_by_name("alice").await.unwrap().is_some());
         assert!(db.user_by_name("bob").await.unwrap().is_none());
         assert_eq!(std::fs::read(&tile).unwrap(), b"jpeg");
+        assert_eq!(std::fs::read(&cover).unwrap(), b"cover");
         assert!(
             config
                 .data_dir

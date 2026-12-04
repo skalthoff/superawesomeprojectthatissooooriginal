@@ -152,12 +152,12 @@ impl Worker {
         mut events: broadcast::Receiver<T>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            // Let startup (and a first scan) settle.
-            tokio::select! {
-                () = tokio::time::sleep(Duration::from_secs(60)) => {}
-                () = self.state.wake.notified() => {}
-            }
-            let mut run = self.automatic;
+            // Let startup (and a first scan) settle; a click on "run"
+            // meanwhile starts at once.
+            let mut run = tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(60)) => self.automatic,
+                () = self.state.wake.notified() => true,
+            };
             loop {
                 if run {
                     match self.run_pass().await {
