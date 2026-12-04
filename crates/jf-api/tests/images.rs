@@ -636,4 +636,54 @@ async fn library_tiles_get_a_picture_like_jellyfins() {
     assert_eq!(st, StatusCode::NO_CONTENT);
     let renamed = view_tag().await.unwrap();
     assert_ne!(renamed, made);
+
+    // The Playlists tile is shared, so a private playlist's art stays off
+    // it; a public one's is used.
+    let movie = h.get("/Items?IncludeItemTypes=Movie&Recursive=true").await["Items"][0]["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (st, pl) = h
+        .call(
+            "POST",
+            "/Playlists",
+            Some(json!({"Name": "Mine", "Ids": [movie], "UserId": h.user, "IsPublic": false})),
+        )
+        .await;
+    assert!(st.is_success(), "{pl}");
+    let pl = pl["Id"].as_str().unwrap().to_owned();
+    let st = h
+        .send(
+            "POST",
+            &format!("/Items/{pl}/Images/Primary"),
+            "image/png",
+            png_b64(300, 300, [0, 255, 0]),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let folder = jf_db::playlists_folder_id();
+    let tile = || async {
+        h.state
+            .refresher
+            .refresh_library(lib.parse().unwrap())
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if !h.state.db.item_images(folder).await.unwrap().is_empty() {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(!tile().await, "a private playlist's art is not used");
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Playlists/{pl}"),
+            Some(json!({"IsPublic": true})),
+        )
+        .await;
+    assert!(st.is_success());
+    assert!(tile().await, "a public playlist's art is used");
 }
