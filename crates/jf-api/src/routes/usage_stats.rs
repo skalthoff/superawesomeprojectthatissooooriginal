@@ -406,6 +406,12 @@ pub fn web_router() -> Router<AppState> {
         .route("/web/configurationpage", get(page))
 }
 
+/// The per-user "Max resolution" page (`MaxStreamingHeight`).
+const RES_NAME: &str = "streaming_resolution";
+const RES_HTML: &str = include_str!("../../web/streaming_resolution.html");
+const RES_JS: &str = include_str!("../../web/streaming_resolution.js");
+const RES_ID: &str = "8d1f4c1e9b6a4e2fa3c55e0d7b21f6a4";
+
 async fn pages() -> Json<Value> {
     Json(json!([{
         "Name": PAGE_NAME,
@@ -414,15 +420,28 @@ async fn pages() -> Json<Value> {
         "MenuSection": "server",
         "MenuIcon": "insert_chart",
         "PluginId": PLUGIN_ID,
+    }, {
+        "Name": RES_NAME,
+        "DisplayName": "Streaming resolution",
+        "EnableInMainMenu": true,
+        "MenuSection": "server",
+        "MenuIcon": "aspect_ratio",
+        "PluginId": RES_ID,
     }]))
 }
 
 async fn page(q: Q) -> Response {
     let name = q.str("name").unwrap_or_default();
+    let html = "text/html; charset=utf-8";
+    let js = "application/javascript; charset=utf-8";
     let (body, kind) = if name.eq_ignore_ascii_case(PAGE_NAME) {
-        (PAGE_HTML, "text/html; charset=utf-8")
+        (PAGE_HTML, html)
     } else if name.eq_ignore_ascii_case(&format!("{PAGE_NAME}.js")) {
-        (PAGE_JS, "application/javascript; charset=utf-8")
+        (PAGE_JS, js)
+    } else if name.eq_ignore_ascii_case(RES_NAME) {
+        (RES_HTML, html)
+    } else if name.eq_ignore_ascii_case(&format!("{RES_NAME}.js")) {
+        (RES_JS, js)
     } else {
         return ApiError::NotFound.into_response();
     };

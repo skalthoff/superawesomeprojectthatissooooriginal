@@ -175,6 +175,9 @@ async fn set_policy(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `UserConfiguration` keys only this server uses.
+const SERVER_KEYS: &[&str] = &["MaxStreamingHeight"];
+
 async fn store_configuration(
     s: &AppState,
     auth: &Authed,
@@ -185,8 +188,18 @@ async fn store_configuration(
     if !config.is_object() {
         return Err(ApiError::BadRequest("expected a UserConfiguration".into()));
     }
-    user(s, id).await?;
-    s.db.set_user_configuration(id, config).await?;
+    let existing = user(s, id).await?;
+    // Apps post back only the settings they know about; keep the
+    // server's own (set on the Streaming resolution page).
+    let mut config = config.clone();
+    for key in SERVER_KEYS {
+        if config.get(key).is_none()
+            && let Some(v) = existing.configuration.get(key)
+        {
+            config[key] = v.clone();
+        }
+    }
+    s.db.set_user_configuration(id, &config).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
