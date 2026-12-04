@@ -181,11 +181,22 @@ impl UniversalAsk {
         }
     }
 
-    /// The segment grid: whole codec frames at 48 kHz (what the encode
-    /// writes), so every cut lands on a frame.
+    /// The output sample rate: 48 kHz, or the client's cap below it
+    /// (Opus is always 48 kHz).
+    #[must_use]
+    pub fn hls_sample_rate(&self) -> i32 {
+        match (self.hls_codec(), self.max_sample_rate.filter(|r| *r > 0)) {
+            (crate::types::AudioCodec::Opus, _) | (_, None) => 48_000,
+            (_, Some(cap)) => cap.min(48_000),
+        }
+    }
+
+    /// The segment grid: whole codec frames at the output rate, so every
+    /// cut lands on a frame.
     #[must_use]
     pub fn hls_layout(&self, info: &MediaInfo, segment_seconds: f64) -> crate::segments::Layout {
         use crate::types::AudioCodec;
+        let rate = f64::from(self.hls_sample_rate());
         let samples = match self.hls_codec() {
             AudioCodec::Mp3 => 1152.0,
             AudioCodec::Opus => 960.0,
@@ -193,7 +204,7 @@ impl UniversalAsk {
             AudioCodec::Aac | AudioCodec::Flac => 1024.0,
         };
         let duration = info.run_time_ticks.unwrap_or(0) as f64 / 10_000_000.0;
-        crate::segments::Layout::new(duration.max(0.1), Some(48_000.0 / samples), segment_seconds)
+        crate::segments::Layout::new(duration.max(0.1), Some(rate / samples), segment_seconds)
     }
 
     /// The encode behind every segment of the playlist.
@@ -219,10 +230,13 @@ impl UniversalAsk {
             video_out: crate::command::VideoOut::None,
             audio_out: Some(crate::decision::AudioTarget::Encode {
                 codec,
-                channels: out.channels,
+                // `output` caps channels for the container; MP3 and AC-3
+                // take fewer.
+                channels: out.channels.min(codec.max_channels()),
                 bitrate,
             }),
             burn_in: None,
+            audio_sample_rate: Some(self.hls_sample_rate()),
         }
     }
 }
@@ -635,6 +649,41 @@ mod tests {
         assert!(
             ask.direct_play_blocker(&track("dsf", "dsd_lsbf", 2_822_400, 5_600_000))
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn hls_caps_channels_and_sample_rate() {
+        let info = MediaInfo {
+            run_time_ticks: Some(600_000_000),
+            streams: vec![jf_core::media::MediaStream {
+                kind: "Audio".into(),
+                index: 0,
+                codec: Some("flac".into()),
+                channels: Some(6),
+                sample_rate: Some(96_000),
+                ..Default::default()
+            }],
+            ..MediaInfo::default()
+        };
+        let ask = UniversalAsk {
+            transcoding_container: Some("mp4".into()),
+            audio_codec: Some("mp3".into()),
+            max_channels: Some(8),
+            max_sample_rate: Some(44_100),
+            ..UniversalAsk::default()
+        };
+        let spec = ask.hls_spec(PathBuf::from("/m/a.flac"), &info, 3.0);
+        assert_eq!(spec.audio_sample_rate, Some(44_100));
+        match spec.audio_out {
+            Some(crate::decision::AudioTarget::Encode { channels, .. }) => assert_eq!(channels, 2),
+            other => panic!("{other:?}"),
+        }
+        // 1152-sample MP3 frames at 44.1 kHz.
+        assert!(
+            (spec.layout.segment - 115.0 * 1152.0 / 44_100.0).abs() < 1e-3,
+            "{}",
+            spec.layout.segment
         );
     }
 

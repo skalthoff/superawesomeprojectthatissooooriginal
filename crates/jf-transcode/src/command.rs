@@ -206,6 +206,8 @@ pub struct EncodeSpec {
     pub video_out: VideoOut,
     pub audio_out: Option<AudioTarget>,
     pub burn_in: Option<BurnIn>,
+    /// Output sample rate; `None` is 48 kHz.
+    pub audio_sample_rate: Option<i32>,
 }
 
 /// Can the Arc GPU decode this stream? Intel hardware has no H.264 High 10
@@ -598,7 +600,7 @@ fn head(
                     "-ac:a:0",
                     &channels.to_string(),
                     "-ar:a:0",
-                    "48000",
+                    &spec.audio_sample_rate.unwrap_or(48_000).to_string(),
                 ],
             );
             if let Some(b) = bitrate {
@@ -971,6 +973,7 @@ mod tests {
                 bitrate: Some(192_000),
             }),
             burn_in: None,
+            audio_sample_rate: None,
         }
     }
 

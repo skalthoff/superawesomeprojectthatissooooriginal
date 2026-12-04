@@ -85,7 +85,7 @@ impl Stream {
             &size.to_string(),
             &mtime.to_string(),
         ]) + "/"
-            + &cache::key(&[&format!(
+            + &cache::key(&[&(format!(
                 "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}",
                 spec.video_out,
                 spec.audio_out,
@@ -94,7 +94,10 @@ impl Stream {
                 spec.container,
                 spec.layout.segment,
                 spec.video_in.index,
-            )]);
+            ) + &spec
+                .audio_sample_rate
+                .map(|r| format!("|{r}"))
+                .unwrap_or_default())]);
         Self {
             spec: Arc::new(spec),
             key,
