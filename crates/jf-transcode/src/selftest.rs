@@ -475,35 +475,35 @@ async fn av_check(
         max_offset: f64::NEG_INFINITY,
         ..Sync::default()
     };
-    let mut prev_audio_end: Option<f64> = None;
+    // Each encode's audio end so far, for the holes between segments.
+    let mut prev_end: [Option<f64>; 3] = [None; 3];
     let mut last_before_seek = None;
     for n in 0..count {
-        let f = readable(from0, n).ok_or_else(|| format!("segment {n} unreadable"))?;
-        let sp = crate::avsync::spans(ffprobe, &f).await?;
-        if let (Some(end), Some((start, _))) = (prev_audio_end, sp.audio) {
-            s.worst_hole = s.worst_hole.max((start - end).abs());
-        }
-        s.worst_hole = s.worst_hole.max(sp.audio_gap);
-        prev_audio_end = sp.audio.map(|a| a.1);
-        if n == 3 {
-            last_before_seek = prev_audio_end;
-        }
-        for dir in [from0, from4, low] {
-            if n < 4 && dir != from0 {
+        for (k, dir) in [from0, from4, low].into_iter().enumerate() {
+            if n < 4 && k > 0 {
                 continue;
             }
             let f = readable(dir, n).ok_or_else(|| format!("segment {n} unreadable"))?;
+            let sp = crate::avsync::spans(ffprobe, &f).await?;
+            if let (Some(end), Some((start, _))) = (prev_end[k], sp.audio) {
+                s.worst_hole = s.worst_hole.max((start - end).abs());
+            }
+            s.worst_hole = s.worst_hole.max(sp.audio_gap);
+            prev_end[k] = sp.audio.map(|a| a.1);
+            if n == 3 {
+                last_before_seek = prev_end[0];
+            }
+            if n == 4
+                && k == 1
+                && let (Some(end), Some((start, _))) = (last_before_seek, sp.audio)
+            {
+                s.seek_hole = (start - end).abs();
+            }
             let m = crate::avsync::marks(ffmpeg, &f).await?;
             for o in m.offsets() {
                 s.marks += 1;
                 s.min_offset = s.min_offset.min(o);
                 s.max_offset = s.max_offset.max(o);
-            }
-            if n == 4 && dir == from4 {
-                let sp = crate::avsync::spans(ffprobe, &f).await?;
-                if let (Some(end), Some((start, _))) = (last_before_seek, sp.audio) {
-                    s.seek_hole = (start - end).abs();
-                }
             }
         }
     }
