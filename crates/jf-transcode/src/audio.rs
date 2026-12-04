@@ -143,6 +143,90 @@ impl UniversalAsk {
     }
 }
 
+/// Music over HLS (`TranscodingProtocol=hls`, as Jellyfin Web and the
+/// Android TV app ask): the track encoded on the same fixed segment grid
+/// as video, by the same segment manager, so a seek starts a new encode
+/// at the segment it lands in.
+impl UniversalAsk {
+    /// The segment container: fMP4 when asked for (`mp4`), else MPEG-TS.
+    #[must_use]
+    pub fn hls_container(&self) -> crate::types::SegmentContainer {
+        match self
+            .transcoding_container
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("mp4" | "fmp4" | "m4a") => crate::types::SegmentContainer::Mp4,
+            _ => crate::types::SegmentContainer::Ts,
+        }
+    }
+
+    /// The codec, as asked if HLS players take it in that container.
+    #[must_use]
+    pub fn hls_codec(&self) -> crate::types::AudioCodec {
+        use crate::types::{AudioCodec, SegmentContainer};
+        let asked = self
+            .audio_codec
+            .as_deref()
+            .and_then(|c| c.split(',').next())
+            .and_then(AudioCodec::parse);
+        match (asked, self.hls_container()) {
+            (Some(c @ (AudioCodec::Aac | AudioCodec::Mp3 | AudioCodec::Ac3)), _) => c,
+            (
+                Some(c @ (AudioCodec::Opus | AudioCodec::Flac | AudioCodec::Eac3)),
+                SegmentContainer::Mp4,
+            ) => c,
+            _ => AudioCodec::Aac,
+        }
+    }
+
+    /// The segment grid: whole codec frames at 48 kHz (what the encode
+    /// writes), so every cut lands on a frame.
+    #[must_use]
+    pub fn hls_layout(&self, info: &MediaInfo, segment_seconds: f64) -> crate::segments::Layout {
+        use crate::types::AudioCodec;
+        let samples = match self.hls_codec() {
+            AudioCodec::Mp3 => 1152.0,
+            AudioCodec::Opus => 960.0,
+            AudioCodec::Ac3 | AudioCodec::Eac3 => 1536.0,
+            AudioCodec::Aac | AudioCodec::Flac => 1024.0,
+        };
+        let duration = info.run_time_ticks.unwrap_or(0) as f64 / 10_000_000.0;
+        crate::segments::Layout::new(duration.max(0.1), Some(48_000.0 / samples), segment_seconds)
+    }
+
+    /// The encode behind every segment of the playlist.
+    #[must_use]
+    pub fn hls_spec(
+        &self,
+        input: PathBuf,
+        info: &MediaInfo,
+        segment_seconds: f64,
+    ) -> crate::command::EncodeSpec {
+        let out = self.output(info);
+        let codec = self.hls_codec();
+        let bitrate = match codec {
+            crate::types::AudioCodec::Flac => None,
+            _ => Some(out.bitrate.unwrap_or(192_000)),
+        };
+        crate::command::EncodeSpec {
+            input,
+            video_in: crate::command::VideoIn::default(),
+            audio_index: audio_stream(info).map(|a| a.index),
+            layout: self.hls_layout(info, segment_seconds),
+            container: self.hls_container(),
+            video_out: crate::command::VideoOut::None,
+            audio_out: Some(crate::decision::AudioTarget::Encode {
+                codec,
+                channels: out.channels,
+                bitrate,
+            }),
+            burn_in: None,
+        }
+    }
+}
+
 /// Does a bare entry like `opus` or `aac` name this file's format?
 fn file_is_codec(entry: &str, container: Option<&str>, codec: &str) -> bool {
     let entry = normalize_codec(entry);

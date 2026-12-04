@@ -661,6 +661,7 @@ impl Transcoder {
         let args = command::build(&stream.spec, tier, &self.inner.hw.toolbox, n, &dir);
         let (out, hdr) = match &stream.spec.video_out {
             VideoOut::Copy => ("copy".to_owned(), String::new()),
+            VideoOut::None => ("audio only".to_owned(), String::new()),
             VideoOut::Encode { codec, hdr, .. } => (format!("{codec:?}"), format!("{hdr:?}")),
         };
         let vin = &stream.spec.video_in;

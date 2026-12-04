@@ -104,7 +104,7 @@ async fn source(s: &AppState, auth: &Authed, id: JfId, q: &Q) -> ApiResult<Sourc
     })
 }
 
-fn playlist(body: String) -> Response {
+pub(crate) fn playlist(body: String) -> Response {
     (
         [
             (
@@ -119,7 +119,7 @@ fn playlist(body: String) -> Response {
 }
 
 /// Who a request belongs to, for stopping its encodes on a seek.
-fn owner(q: &Q, auth: &Authed) -> String {
+pub(crate) fn owner(q: &Q, auth: &Authed) -> String {
     q.str("PlaySessionId")
         .or_else(|| q.str("DeviceId"))
         .map(str::to_owned)
