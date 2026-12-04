@@ -74,6 +74,7 @@ next to the media always win, and fields locked in Jellyfin or by an NFO
 [metadata]
 enabled = true            # false: no internet lookups at all
 tmdb_api_key = "..."      # your own key from themoviedb.org (v3 key or v4 token)
+tmdb_read_token = "..."   # or the v4 API read access token; wins over tmdb_api_key
 discogs_token = "..."     # optional, for artist photos and biographies
 musicbrainz = true        # MusicBrainz + Cover Art Archive for music
 max_backdrops = 3
@@ -81,7 +82,8 @@ max_backdrops = 3
 ```
 
 Keys can come from the environment instead of the file
-(`JELLYFIN_RS_TMDB_API_KEY`, `JELLYFIN_RS_DISCOGS_TOKEN`), so they never
+(`JELLYFIN_RS_TMDB_API_KEY`, `JELLYFIN_RS_TMDB_READ_TOKEN`,
+`JELLYFIN_RS_DISCOGS_TOKEN`), so they never
 need to be in a checked-in file or the image. Requests stay under each
 service's rate limit (MusicBrainz: one a second); downloaded artwork is
 kept in `image_dir`, not the cache, because fetching thousands of covers

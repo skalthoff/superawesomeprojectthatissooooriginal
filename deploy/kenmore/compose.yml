@@ -11,14 +11,18 @@ x-common: &common
     - "${RENDER_GID:?set RENDER_GID in .env (getent group render)}"
   devices:
     - /dev/dri/renderD128:/dev/dri/renderD128   # Intel Arc A380
-  # Secrets that must never be in the repo (S's TMDB key, Discogs token),
-  # kept in secrets.env next to this file on kenmore (RUNBOOK.md, P6).
+  # Other secrets that must never be in the repo (Discogs, OpenSubtitles)
+  # can go in secrets.env next to this file on kenmore (RUNBOOK.md, P6).
   env_file:
     - path: secrets.env
       required: false
   environment:
     RUST_LOG: info
     TZ: ${TZ:-Etc/UTC}
+    # TMDB credentials from .env (never in the repo). The v4 read token
+    # wins when both are set; unset ones arrive empty and are ignored.
+    JELLYFIN_RS_TMDB_API_KEY: ${TMDB_KEY:-}
+    JELLYFIN_RS_TMDB_READ_TOKEN: ${TMDB_RAT:-}
   # Never let watchtower swap this image: a new build can migrate the
   # database, so upgrades are done by hand (RUNBOOK.md, "Upgrades").
   labels:

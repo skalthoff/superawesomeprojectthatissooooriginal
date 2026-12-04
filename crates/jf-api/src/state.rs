@@ -65,7 +65,8 @@ impl AppState {
             && p.tmdb.is_none()
         {
             tracing::warn!(
-                "no TMDB API key set ([metadata] tmdb_api_key or JELLYFIN_RS_TMDB_API_KEY); \
+                "no TMDB credentials set ([metadata] tmdb_read_token / tmdb_api_key, or \
+                 JELLYFIN_RS_TMDB_READ_TOKEN / JELLYFIN_RS_TMDB_API_KEY); \
                      new movies and series get no internet metadata"
             );
         }
