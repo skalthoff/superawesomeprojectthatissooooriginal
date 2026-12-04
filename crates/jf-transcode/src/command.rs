@@ -503,6 +503,10 @@ pub fn build(
             if let Some(b) = bitrate {
                 push(&mut a, &["-b:a:0", &b.to_string()]);
             }
+            // Fill holes in the source's audio (broadcast recordings
+            // have them) with silence, so players that lay audio end to
+            // end don't drift ahead of the picture.
+            push(&mut a, &["-af:a:0", "aresample=async=1"]);
         }
     }
 
