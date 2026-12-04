@@ -200,6 +200,7 @@ async fn fill_one(state: &AppState, tile: &Tile, again: bool) -> Result<bool, St
 /// items with a poster, each giving its backdrop, else poster, else thumb
 /// (upstream's `GetStripCollageImagePaths`).
 async fn candidates(state: &AppState, tile: &Tile) -> jf_db::Result<Vec<PathBuf>> {
+    let playlists = tile.kinds == [ItemKind::Playlist];
     let (items, _) = state
         .db
         .query_items(&ItemQuery {
@@ -208,11 +209,31 @@ async fn candidates(state: &AppState, tile: &Tile) -> jf_db::Result<Vec<PathBuf>
             include_kinds: tile.kinds.clone(),
             image_types: vec!["Primary".into()],
             sort: vec![(ItemSort::Random, false)],
-            limit: Some(CANDIDATES),
+            // Playlists are filtered below, so look at more of them.
+            limit: Some(if playlists { 200 } else { CANDIDATES }),
             ..ItemQuery::default()
         })
         .await?;
-    let ids: Vec<JfId> = items.iter().map(|i| i.id).collect();
+    let mut ids: Vec<JfId> = items.iter().map(|i| i.id).collect();
+    // The Playlists tile is shared by every user, so it only shows a
+    // public playlist's art, never a private one's.
+    if playlists {
+        let mut public = Vec::new();
+        for id in ids {
+            if state
+                .db
+                .playlist_info(id)
+                .await?
+                .is_some_and(|p| p.is_public)
+            {
+                public.push(id);
+                if public.len() >= CANDIDATES as usize {
+                    break;
+                }
+            }
+        }
+        ids = public;
+    }
     let images = state.db.images_for(&ids).await?;
     Ok(ids
         .iter()
