@@ -18,10 +18,12 @@ mod local;
 mod recommend;
 
 pub use recommend::{RecommendError, Recommender};
+pub mod identify;
 pub mod music;
 mod remote;
 
-pub use remote::RemoteCounts;
+pub use identify::{ProvidedImage, SearchInfo, SearchKind, SearchResult, image_providers};
+pub use remote::{ImagePolicy, RemoteCounts};
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -59,7 +61,7 @@ pub enum RefreshError {
 /// rest for the next refresh.
 const REMOTE_PASS_BUDGET: Duration = Duration::from_secs(20 * 60);
 
-fn pass_error(e: remote::PassError) -> RefreshError {
+pub(crate) fn pass_error(e: remote::PassError) -> RefreshError {
     match e {
         remote::PassError::Db(e) => RefreshError::Db(e),
         remote::PassError::Unauthorized => RefreshError::Unauthorized,
@@ -182,6 +184,21 @@ impl Refresher {
         ids: &[JfId],
         mode: RemoteMode,
     ) -> Result<Option<RemoteCounts>, RefreshError> {
+        self.refresh_items_remote_with(ids, Some(mode), ImagePolicy::FillMissing)
+            .await
+    }
+
+    /// [`Self::refresh_items_remote`], choosing what happens to metadata
+    /// (`None` leaves it as it is) and to artwork.
+    ///
+    /// # Errors
+    /// If the database fails or a provider refuses its credentials.
+    pub async fn refresh_items_remote_with(
+        &self,
+        ids: &[JfId],
+        mode: Option<RemoteMode>,
+        images: ImagePolicy,
+    ) -> Result<Option<RemoteCounts>, RefreshError> {
         let Some(providers) = &self.providers else {
             return Ok(None);
         };
@@ -191,13 +208,17 @@ impl Refresher {
                 targets.push(t);
             }
         }
-        let remote = self.remote(providers, mode).await?;
+        let mut remote = self
+            .remote(providers, mode.unwrap_or(RemoteMode::FillMissing))
+            .await?;
+        remote.metadata = mode.is_some();
+        remote.images = images;
         let mut counts = RemoteCounts::default();
         remote.run(targets, &mut counts).await.map_err(pass_error)?;
         Ok(Some(counts))
     }
 
-    async fn remote<'a>(
+    pub(crate) async fn remote<'a>(
         &'a self,
         providers: &'a Providers,
         mode: RemoteMode,
@@ -211,6 +232,8 @@ impl Refresher {
                 &settings.metadata_country_code,
             ),
             mode,
+            metadata: true,
+            images: remote::ImagePolicy::FillMissing,
             deadline: None,
         })
     }
@@ -286,6 +309,17 @@ impl Refresher {
     /// not hold up shows). Failures are logged and the next library still
     /// runs.
     pub async fn refresh_all(&self) -> Vec<(JfId, Result<RefreshReport, RefreshError>)> {
+        self.refresh_all_with(|| false, |_| {}).await
+    }
+
+    /// [`Self::refresh_all`], asking `stop` before each library (the
+    /// dashboard's stop button) and reporting the share done (0 to 100)
+    /// after each.
+    pub async fn refresh_all_with(
+        &self,
+        stop: impl Fn() -> bool,
+        progress: impl Fn(f64),
+    ) -> Vec<(JfId, Result<RefreshReport, RefreshError>)> {
         let mut libs = match self.db.libraries().await {
             Ok(l) => l,
             Err(e) => {
@@ -295,9 +329,14 @@ impl Refresher {
         };
         libs.sort_by_key(|l| refresh_order(l.collection_type.as_deref()));
         let mut out = Vec::new();
-        for lib in libs {
+        let total = libs.len().max(1) as f64;
+        for (i, lib) in libs.into_iter().enumerate() {
+            if stop() {
+                break;
+            }
             let r = self.refresh_library(lib.id).await;
             out.push((lib.id, r));
+            progress((i + 1) as f64 * 100.0 / total);
         }
         out
     }

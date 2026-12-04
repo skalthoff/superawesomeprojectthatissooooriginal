@@ -3,20 +3,25 @@
 //! All SQL lives in this crate. Callers get typed functions, never a raw
 //! connection, so the schema can change without touching the API layer.
 
+mod activity;
 mod collections;
 mod edit;
 mod images;
 mod import;
 mod items;
 mod libraries;
+mod library_tasks;
 mod lyrics;
 mod music;
+mod name_images;
 mod names;
 mod play_events;
 mod playlists;
 mod recommend;
 mod refresh;
 mod remote;
+#[cfg(test)]
+mod scale_tests;
 mod segments;
 mod sessions;
 mod settings;
@@ -31,18 +36,20 @@ use std::time::Duration;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
+pub use activity::{Activity, ActivityQuery, ActivitySort, NewActivity};
 pub use collections::collections_folder_id;
 pub use edit::{EditField, EditValue, ItemEdit};
 pub use images::{NewImage, allows_multiple};
 pub use import::{ImportedSession, ImportedUser};
-pub use items::{Item, ItemQuery, ItemSort, LinkedFilter};
+pub use items::{ExtraFilter, Item, ItemQuery, ItemSort, LinkedFilter};
 pub use libraries::{LibraryRecord, ScanStats, library_id_for_name};
+pub use library_tasks::LoudnessTarget;
 pub use lyrics::StoredLyrics;
 pub use music::{
     AlbumTrackRow, AlbumUpdate, ArtTarget, Link, LinkType, LyricRow, TagTarget, TrackTagResult,
     TrackUpdate,
 };
-pub use names::{NameQuery, name_id};
+pub use names::{NameQuery, name_id, year_id};
 pub use play_events::{Play, PlayEvent, PlayEventKind, PlaybackSoFar};
 pub use playlists::{NewPlaylist, NewPlaylistEntry, PlaylistInfo, playlists_folder_id};
 pub use recommend::{RecEvent, RecItem, RecUserData};
@@ -51,7 +58,7 @@ pub use remote::{RemoteMode, RemoteStatus, RemoteTarget};
 pub use segments::SegmentCandidate;
 pub use sessions::{NewSession, Session};
 pub use settings::ServerSettings;
-pub use trickplay::{TrickplayCandidate, TrickplayInfo};
+pub use trickplay::{TrickplayCandidate, TrickplayInfo, TrickplayScope};
 pub use user_data::{
     EpisodeCounts, MAX_RESUME_PCT, MIN_RESUME_DURATION_SECONDS, MIN_RESUME_PCT, PlaybackStop,
     UserData,
@@ -96,7 +103,15 @@ impl Db {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(30));
+            .busy_timeout(Duration::from_secs(30))
+            // Rows cross from SQLite's worker thread in batches; the default
+            // of 50 makes reading a big table mostly thread hand-offs.
+            .row_buffer_size(1024)
+            // 16 MiB of pages per connection, up from 2: library pages and
+            // name lists stay in memory between requests.
+            .pragma("cache_size", "-16384")
+            // Keep the planner's statistics current as the library grows.
+            .optimize_on_close(true, 400);
         Self::connect(options, 8).await
     }
 
@@ -131,6 +146,32 @@ impl Db {
     /// writing transaction starts this way.
     pub(crate) async fn write_tx(&self) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
         Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+    }
+
+    /// The rows of a `SELECT json_group_array(json_array(...))` query.
+    ///
+    /// sqlx hands SQLite rows over one at a time, at about 10 µs each:
+    /// seconds for a full-library read. One JSON row parses in a fraction
+    /// of that.
+    pub(crate) async fn json_rows<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+    ) -> Result<Vec<T>> {
+        let (json,): (String,) = sqlx::query_as(sql).fetch_one(&self.pool).await?;
+        Ok(serde_json::from_str(&json)?)
+    }
+
+    /// [`Self::json_rows`] with one bound parameter.
+    pub(crate) async fn json_rows_bound<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+        param: &str,
+    ) -> Result<Vec<T>> {
+        let (json,): (String,) = sqlx::query_as(sql)
+            .bind(param)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(serde_json::from_str(&json)?)
     }
 
     /// Write a consistent copy of the whole database to `path` (which must

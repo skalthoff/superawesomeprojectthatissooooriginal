@@ -39,6 +39,9 @@ pub struct PlaybackRequest {
     /// The user's own resolution cap (picture height), whatever the
     /// client could play.
     pub max_height: Option<i32>,
+    /// The client's player ignores mp4 edit lists (Firefox): copied video
+    /// with B-frames in fMP4 would show late there.
+    pub ignores_edit_lists: bool,
 }
 
 impl Default for PlaybackRequest {
@@ -55,6 +58,7 @@ impl Default for PlaybackRequest {
             allow_audio_stream_copy: true,
             always_burn_in_when_transcoding: false,
             max_height: None,
+            ignores_edit_lists: false,
         }
     }
 }
@@ -277,73 +281,66 @@ fn transcoding_profile(p: &DeviceProfile) -> Option<&TranscodingProfile> {
         .or_else(|| video().next())
 }
 
-fn subtitle_format(codec: &str) -> &str {
-    match codec {
-        "subrip" => "srt",
-        "webvtt" => "vtt",
-        "hdmv_pgs_subtitle" | "pgs" => "pgssub",
-        "dvd_subtitle" => "dvdsub",
-        "dvb_subtitle" => "dvbsub",
-        "mov_text" => "ttxt",
-        other => other,
-    }
-}
-
 /// How the client can get subtitle `sub`, if at all without burning in.
+/// The same choice `PlaybackInfo` reports per stream
+/// (`jf_subtitles::delivery::choose`, upstream's `GetSubtitleProfile`), so
+/// the plan and the advertised delivery method never disagree.
 fn subtitle_delivery(
     p: &DeviceProfile,
     sub: &MediaStream,
     container: Option<&str>,
     transcoding: bool,
 ) -> Option<SubtitleDelivery> {
-    let codec = sub
-        .codec
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    let format = subtitle_format(&codec);
-    // Text subtitles can be converted to whatever text format the client
-    // takes; bitmap ones only travel as they are.
-    let matches = |f: &str| {
-        let f = f.to_ascii_lowercase();
-        f == format
-            || (sub.is_text_subtitle_stream
-                && matches!(
-                    f.as_str(),
-                    "vtt" | "srt" | "ass" | "ssa" | "subrip" | "webvtt"
-                ))
+    use jf_subtitles::delivery::{self, Method};
+    let profiles: Vec<delivery::SubtitleProfile> = p
+        .subtitle_profiles
+        .iter()
+        .filter_map(|sp| {
+            let method = match sp.method.to_ascii_lowercase().as_str() {
+                "embed" => Method::Embed,
+                "external" => Method::External,
+                "hls" => Method::Hls,
+                "encode" => Method::Encode,
+                "drop" => Method::Drop,
+                _ => return None,
+            };
+            Some(delivery::SubtitleProfile {
+                format: Some(sp.format.clone()),
+                method,
+                language: None,
+                container: Some(sp.container.clone()).filter(|c| !c.is_empty()),
+            })
+        })
+        .collect();
+    let play = if transcoding {
+        delivery::PlayMethod::Transcode
+    } else {
+        delivery::PlayMethod::DirectPlay
     };
-    let mut best = None;
-    for sp in &p.subtitle_profiles {
-        if !matches(&sp.format) {
-            continue;
-        }
-        let m = match sp.method.as_str() {
-            "External" if sub.is_text_subtitle_stream || sub.is_external => {
-                SubtitleDelivery::External
-            }
-            "Embed"
-                if !transcoding
-                    && !sub.is_external
-                    && container_allows(&sp.container, container) =>
-            {
-                SubtitleDelivery::Embed
-            }
-            "Hls" if transcoding && sub.is_text_subtitle_stream => SubtitleDelivery::Hls,
-            _ => continue,
-        };
-        // Prefer embedded, then HLS, then external, as upstream.
-        let rank = |d: SubtitleDelivery| match d {
-            SubtitleDelivery::Embed => 0,
-            SubtitleDelivery::Hls => 1,
-            SubtitleDelivery::External => 2,
-            SubtitleDelivery::Encode => 3,
-        };
-        if best.is_none_or(|b| rank(m) < rank(b)) {
-            best = Some(m);
-        }
+    // Transcodes are HLS here.
+    match delivery::choose(sub, &profiles, play, container, true).method {
+        Method::Embed => Some(SubtitleDelivery::Embed),
+        Method::External => Some(SubtitleDelivery::External),
+        Method::Hls => Some(SubtitleDelivery::Hls),
+        Method::Encode | Method::Drop => None,
     }
-    best
+}
+
+/// Total bitrates at or under this are a thin connection (a phone on
+/// mobile data, a hotel): stereo audio at a low rate, Opus where the
+/// client takes it, so the picture keeps most of the bits.
+pub const LOW_BANDWIDTH: i64 = 3_000_000;
+
+/// Stereo audio for a thin connection of `total` bits/s.
+#[must_use]
+pub fn low_audio_bitrate(codec: AudioCodec, total: i64) -> i64 {
+    let opus = codec == AudioCodec::Opus;
+    match (total <= 1_000_000, opus) {
+        (true, true) => 48_000,
+        (true, false) => 96_000,
+        (false, true) => 96_000,
+        (false, false) => 128_000,
+    }
 }
 
 /// Decide how `info` should reach a client with profile `p`.
@@ -467,7 +464,7 @@ pub fn decide(
     // ---- Direct stream or transcode ----
     let tp = transcoding_profile(p);
     let tp_video = tp.map_or("h264", |t| t.video_codec.as_str());
-    let tp_audio = tp.map_or("aac", |t| t.audio_codec.as_str());
+    let mut tp_audio = tp.map_or("aac", |t| t.audio_codec.as_str());
     let mut container_out = match tp.map(|t| t.container.to_ascii_lowercase()) {
         Some(c) if c == "mp4" || c == "fmp4" => SegmentContainer::Mp4,
         _ => SegmentContainer::Ts,
@@ -492,8 +489,12 @@ pub fn decide(
     let video_reason = reasons.iter().any(|r| r.is_video());
     let copy_codec_ok = list_allows(tp_video, video_codec.as_deref())
         && video_codec.as_deref().is_some_and(|c| {
-            // HEVC and AV1 only travel in fMP4 segments.
-            c == "h264" || container_out == SegmentContainer::Mp4
+            // HEVC and AV1 only travel in fMP4 segments. Copied HEVC
+            // has B-frames, which fMP4 can only line up through an edit
+            // list: players that ignore those get an encode instead.
+            c == "h264"
+                || (container_out == SegmentContainer::Mp4
+                    && !(c == "hevc" && req.ignores_edit_lists))
         });
     let can_copy_video = req.enable_direct_stream
         && req.allow_video_stream_copy
@@ -504,6 +505,23 @@ pub fn decide(
         && copy_codec_ok
         && !video.is_some_and(|v| v.is_interlaced);
 
+    // Copied H.264 goes in TS segments when the client takes them: its
+    // B-frames need an edit list in fMP4, which MSE players may ignore
+    // (the picture then runs behind the sound); TS carries the real
+    // timestamps.
+    if can_copy_video
+        && video_codec.as_deref() == Some("h264")
+        && container_out == SegmentContainer::Mp4
+        && let Some(ts) = p.transcoding_profiles.iter().find(|t| {
+            t.kind.eq_ignore_ascii_case("Video")
+                && t.protocol.eq_ignore_ascii_case("hls")
+                && t.container.eq_ignore_ascii_case("ts")
+                && list_allows(&t.video_codec, Some("h264"))
+        })
+    {
+        container_out = SegmentContainer::Ts;
+        tp_audio = ts.audio_codec.as_str();
+    }
     let video_target = if can_copy_video {
         VideoTarget::Copy
     } else {
@@ -552,22 +570,51 @@ pub fn decide(
             false,
             &mut audio_reasons,
         );
-        if req.allow_audio_stream_copy && codec_ok && channels_ok && audio_reasons.is_empty() {
+        let low = max_bitrate <= LOW_BANDWIDTH;
+        // On a thin connection a 640 kbps surround track would starve the
+        // picture: re-encode anything that takes over a fifth.
+        let copy_fits = !low || a.bit_rate.is_some_and(|b| b <= max_bitrate / 5);
+        if req.allow_audio_stream_copy
+            && codec_ok
+            && channels_ok
+            && audio_reasons.is_empty()
+            && copy_fits
+        {
             AudioTarget::Copy
         } else {
-            let codec = tp_audio
+            let usable = tp_audio
                 .split(',')
                 .filter_map(AudioCodec::parse)
-                .find(|c| c.fits(container_out))
-                .unwrap_or(AudioCodec::Aac);
-            let ch = channels
+                .filter(|c| c.fits(container_out));
+            let first = usable.clone().next();
+            // Opus holds up far better than AAC at low rates; lossless
+            // can't be squeezed, so it's passed over.
+            let codec = if low {
+                let lossy: Vec<AudioCodec> = usable.filter(|c| *c != AudioCodec::Flac).collect();
+                lossy
+                    .iter()
+                    .copied()
+                    .find(|c| *c == AudioCodec::Opus)
+                    .or_else(|| lossy.first().copied())
+                    .or(Some(AudioCodec::Aac))
+            } else {
+                first
+            }
+            .unwrap_or(AudioCodec::Aac);
+            let mut ch = channels
                 .min(max_ch.unwrap_or(i32::MAX))
                 .min(codec.max_channels())
                 .max(1);
+            let bitrate = if low {
+                ch = ch.min(2);
+                Some(low_audio_bitrate(codec, max_bitrate))
+            } else {
+                codec.bitrate(ch)
+            };
             AudioTarget::Encode {
                 codec,
                 channels: ch,
-                bitrate: codec.bitrate(ch),
+                bitrate,
             }
         }
     });
@@ -746,6 +793,88 @@ mod tests {
     }
 
     #[test]
+    fn thin_connections_get_av1_and_low_rate_opus() {
+        let mut p = web_profile();
+        p.transcoding_profiles[0].container = "mp4".into();
+        p.transcoding_profiles[0].video_codec = "av1,hevc,h264".into();
+        p.transcoding_profiles[0].audio_codec = "aac,opus".into();
+        p.transcoding_profiles[0].max_audio_channels = Some(6);
+        let arc = EncoderSupport {
+            hevc: true,
+            av1: true,
+            ten_bit: true,
+            av1_ten_bit: true,
+            prefer_av1: true,
+        };
+        let mut info = movie("mkv", "h264", "eac3");
+        info.streams[1].bit_rate = Some(640_000);
+        let at_with = |p: &DeviceProfile, bitrate: i64| {
+            let req = PlaybackRequest {
+                max_streaming_bitrate: Some(bitrate),
+                ..PlaybackRequest::default()
+            };
+            decide(&info, p, &req, arc).target.unwrap()
+        };
+        let at = |bitrate: i64| at_with(&p, bitrate);
+        let t = at(720_000);
+        assert!(matches!(
+            t.video,
+            VideoTarget::Encode {
+                codec: VideoCodec::Av1,
+                ..
+            }
+        ));
+        assert_eq!(
+            t.audio,
+            Some(AudioTarget::Encode {
+                codec: AudioCodec::Opus,
+                channels: 2,
+                bitrate: Some(48_000)
+            })
+        );
+        let t = at(1_500_000);
+        assert_eq!(
+            t.audio,
+            Some(AudioTarget::Encode {
+                codec: AudioCodec::Opus,
+                channels: 2,
+                bitrate: Some(96_000)
+            })
+        );
+        // A normal connection keeps the surround track as it was.
+        let t = at(20_000_000);
+        assert!(matches!(
+            t.audio,
+            Some(AudioTarget::Encode {
+                codec: AudioCodec::Aac,
+                channels: 6,
+                ..
+            }) | Some(AudioTarget::Copy)
+        ));
+        // FLAC is never picked for a thin connection.
+        let mut flac = p.clone();
+        flac.transcoding_profiles[0].audio_codec = "flac,aac".into();
+        assert!(matches!(
+            at_with(&flac, 720_000).audio,
+            Some(AudioTarget::Encode {
+                codec: AudioCodec::Aac,
+                ..
+            })
+        ));
+        // A client without Opus gets stereo AAC at a low rate.
+        let mut p = p.clone();
+        p.transcoding_profiles[0].audio_codec = "aac".into();
+        assert_eq!(
+            at_with(&p, 720_000).audio,
+            Some(AudioTarget::Encode {
+                codec: AudioCodec::Aac,
+                channels: 2,
+                bitrate: Some(96_000)
+            })
+        );
+    }
+
+    #[test]
     fn mp4_h264_aac_direct_plays() {
         let d = decide(
             &movie("mp4", "h264", "aac"),
@@ -816,6 +945,57 @@ mod tests {
             EncoderSupport::CPU,
         );
         assert_eq!(d.method, PlayMethod::DirectPlay);
+    }
+
+    #[test]
+    fn copies_avoid_fmp4_edit_lists() {
+        // Jellyfin Web on Firefox: fMP4 first, then TS.
+        let p: DeviceProfile = serde_json::from_str(
+            r#"{"TranscodingProfiles":[
+                {"Container":"mp4","Type":"Video","Protocol":"hls","VideoCodec":"av1,hevc,h264","AudioCodec":"aac,opus,flac"},
+                {"Container":"ts","Type":"Video","Protocol":"hls","VideoCodec":"h264","AudioCodec":"aac,mp3"}]}"#,
+        )
+        .unwrap();
+        let mut req = PlaybackRequest {
+            ignores_edit_lists: true,
+            ..PlaybackRequest::default()
+        };
+        let gpu = EncoderSupport {
+            hevc: true,
+            av1: true,
+            ten_bit: true,
+            av1_ten_bit: true,
+            prefer_av1: false,
+        };
+        // H.264 is copied into TS, its audio made to fit.
+        let t = decide(&movie("mkv", "h264", "flac"), &p, &req, gpu)
+            .target
+            .unwrap();
+        assert_eq!(
+            (t.video, t.container),
+            (VideoTarget::Copy, SegmentContainer::Ts)
+        );
+        assert!(matches!(
+            t.audio,
+            Some(AudioTarget::Encode {
+                codec: AudioCodec::Aac,
+                ..
+            })
+        ));
+        // HEVC is encoded for a player that ignores edit lists...
+        let t = decide(&movie("mkv", "hevc", "aac"), &p, &req, gpu)
+            .target
+            .unwrap();
+        assert!(matches!(t.video, VideoTarget::Encode { .. }));
+        // ...and copied into fMP4 for the others.
+        req.ignores_edit_lists = false;
+        let t = decide(&movie("mkv", "hevc", "aac"), &p, &req, gpu)
+            .target
+            .unwrap();
+        assert_eq!(
+            (t.video, t.container),
+            (VideoTarget::Copy, SegmentContainer::Mp4)
+        );
     }
 
     #[test]
@@ -957,6 +1137,7 @@ mod tests {
         info.streams.push(pgs);
         let mut srt = stream("Subtitle", 3, "subrip");
         srt.is_text_subtitle_stream = true;
+        srt.supports_external_stream = true;
         info.streams.push(srt);
 
         let req = PlaybackRequest {
@@ -975,6 +1156,20 @@ mod tests {
         let d = decide(&info, &web_profile(), &req, EncoderSupport::CPU);
         assert_eq!(d.method, PlayMethod::DirectPlay);
         assert_eq!(d.subtitle, Some(SubtitleDelivery::External));
+
+        // ASS without an ASS profile: burned in, not flattened to text.
+        let mut ass = stream("Subtitle", 4, "ass");
+        ass.is_text_subtitle_stream = true;
+        ass.supports_external_stream = true;
+        info.streams.push(ass);
+        let mut p = web_profile();
+        p.subtitle_profiles.retain(|sp| sp.format != "ass");
+        let req = PlaybackRequest {
+            subtitle_stream_index: Some(4),
+            ..PlaybackRequest::default()
+        };
+        let d = decide(&info, &p, &req, EncoderSupport::CPU);
+        assert_eq!(d.subtitle, Some(SubtitleDelivery::Encode));
     }
 
     #[test]

@@ -27,6 +27,9 @@ const MAX_CAST: usize = 50;
 pub struct Tmdb {
     http: Http,
     key: String,
+    /// Send `key` as a bearer token (v4 read access token) rather than
+    /// the `api_key` query parameter (v3 key).
+    pub(crate) bearer: bool,
     api_base: String,
     image_base: String,
 }
@@ -63,12 +66,28 @@ impl Locale {
 }
 
 /// A search hit.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SearchHit {
     pub id: u64,
     pub title: String,
     pub original_title: Option<String>,
     pub year: Option<i32>,
+    /// Release or first-air date.
+    pub date: Option<chrono::NaiveDate>,
+    pub overview: Option<String>,
+    /// Poster (or a person's photo), full size.
+    pub image_url: Option<String>,
+}
+
+/// Something TMDB lists images for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImagesOf {
+    Movie(u64),
+    Tv(u64),
+    Season { tv: u64, season: i32 },
+    Episode { tv: u64, season: i32, episode: i32 },
+    Collection(u64),
+    Person(u64),
 }
 
 /// An episode, as one season request returns it.
@@ -87,11 +106,26 @@ pub struct SeasonMetadata {
 }
 
 impl Tmdb {
+    /// A client using a v3 API key. A v4 read access token (a JWT, `eyJ…`)
+    /// given here is recognised and sent as a bearer token.
     #[must_use]
     pub fn new(http: Http, key: impl Into<String>) -> Self {
+        let key = key.into().trim().to_owned();
+        let bearer = key.starts_with("eyJ");
+        Self::build(http, key, bearer)
+    }
+
+    /// A client using a v4 API read access token, sent as a bearer token.
+    #[must_use]
+    pub fn with_read_token(http: Http, token: impl Into<String>) -> Self {
+        Self::build(http, token.into().trim().to_owned(), true)
+    }
+
+    fn build(http: Http, key: String, bearer: bool) -> Self {
         Self {
             http,
-            key: key.into().trim().to_owned(),
+            key,
+            bearer,
             api_base: DEFAULT_API_BASE.to_owned(),
             image_base: DEFAULT_IMAGE_BASE.to_owned(),
         }
@@ -111,7 +145,7 @@ impl Tmdb {
         query: &[(&str, String)],
     ) -> Result<Option<T>, ProviderError> {
         let url = format!("{}{path}", self.api_base);
-        let bearer = self.key.starts_with("eyJ");
+        let bearer = self.bearer;
         self.http
             .get_json(Limit::TMDB, |c| {
                 let mut r = c.get(&url).query(query);
@@ -153,6 +187,9 @@ impl Tmdb {
                 title: h.title.unwrap_or_default(),
                 original_title: h.original_title,
                 year: parse_year(h.release_date.as_deref()),
+                date: parse_date(h.release_date.as_deref()),
+                overview: non_empty(h.overview),
+                image_url: h.poster_path.map(|p| self.image_url(&p)),
             })
             .collect())
     }
@@ -185,8 +222,129 @@ impl Tmdb {
                 title: h.name.unwrap_or_default(),
                 original_title: h.original_name,
                 year: parse_year(h.first_air_date.as_deref()),
+                date: parse_date(h.first_air_date.as_deref()),
+                overview: non_empty(h.overview),
+                image_url: h.poster_path.map(|p| self.image_url(&p)),
             })
             .collect())
+    }
+
+    /// Search collections (box sets) by name.
+    ///
+    /// # Errors
+    /// On network or API errors.
+    pub async fn search_collection(
+        &self,
+        name: &str,
+        locale: &Locale,
+    ) -> Result<Vec<SearchHit>, ProviderError> {
+        let q = [
+            ("query", name.to_owned()),
+            ("language", locale.language.clone()),
+        ];
+        let page: Option<SearchPage<NamedHit>> = self.get("/search/collection", &q).await?;
+        Ok(self.named_hits(page))
+    }
+
+    /// A collection (box set): name, overview and artwork.
+    ///
+    /// # Errors
+    /// On network or API errors.
+    pub async fn collection(
+        &self,
+        id: u64,
+        locale: &Locale,
+    ) -> Result<Option<RemoteMetadata>, ProviderError> {
+        let q = [
+            ("language", locale.language.clone()),
+            ("append_to_response", "images".to_owned()),
+            self.image_query(locale),
+        ];
+        let c: Option<CollectionDetails> = self.get(&format!("/collection/{id}"), &q).await?;
+        Ok(c.map(|c| {
+            let mut images = self.images(c.images, locale);
+            if images.iter().all(|i| i.image_type != "Primary")
+                && let Some(p) = c.poster_path
+            {
+                images.push(self.simple_image("Primary", &p));
+            }
+            if images.iter().all(|i| i.image_type != "Backdrop")
+                && let Some(p) = c.backdrop_path
+            {
+                images.push(self.simple_image("Backdrop", &p));
+            }
+            RemoteMetadata {
+                name: non_empty(c.name),
+                overview: non_empty(c.overview),
+                provider_ids: BTreeMap::from([("Tmdb".to_owned(), c.id.to_string())]),
+                images,
+                ..RemoteMetadata::default()
+            }
+        }))
+    }
+
+    /// Search people by name.
+    ///
+    /// # Errors
+    /// On network or API errors.
+    pub async fn search_person(
+        &self,
+        name: &str,
+        locale: &Locale,
+    ) -> Result<Vec<SearchHit>, ProviderError> {
+        let q = [
+            ("query", name.to_owned()),
+            ("language", locale.language.clone()),
+            ("include_adult", "false".to_owned()),
+        ];
+        let page: Option<SearchPage<NamedHit>> = self.get("/search/person", &q).await?;
+        Ok(self.named_hits(page))
+    }
+
+    fn named_hits(&self, page: Option<SearchPage<NamedHit>>) -> Vec<SearchHit> {
+        page.map(|p| p.results)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| SearchHit {
+                id: h.id,
+                title: h.name.unwrap_or_default(),
+                overview: non_empty(h.overview),
+                image_url: h.poster_path.or(h.profile_path).map(|p| self.image_url(&p)),
+                ..SearchHit::default()
+            })
+            .collect()
+    }
+
+    /// Every image TMDB has for something, best first: in the server's
+    /// language (or without text) unless `all_languages`.
+    ///
+    /// # Errors
+    /// On network or API errors.
+    pub async fn image_list(
+        &self,
+        of: ImagesOf,
+        all_languages: bool,
+        locale: &Locale,
+    ) -> Result<Vec<RemoteImage>, ProviderError> {
+        let path = match of {
+            ImagesOf::Movie(id) => format!("/movie/{id}/images"),
+            ImagesOf::Tv(id) => format!("/tv/{id}/images"),
+            ImagesOf::Season { tv, season } => format!("/tv/{tv}/season/{season}/images"),
+            ImagesOf::Episode {
+                tv,
+                season,
+                episode,
+            } => format!("/tv/{tv}/season/{season}/episode/{episode}/images"),
+            ImagesOf::Collection(id) => format!("/collection/{id}/images"),
+            ImagesOf::Person(id) => format!("/person/{id}/images"),
+        };
+        let q: Vec<(&str, String)> = if all_languages {
+            Vec::new()
+        } else {
+            vec![self.image_query(locale)]
+        };
+        let set: Option<ImageSet> = self.get(&path, &q).await?;
+        Ok(self.images(set, locale))
     }
 
     /// Find a movie's or series' TMDB id from an IMDb (`tt…`) or TVDB id.
@@ -361,6 +519,7 @@ impl Tmdb {
         add("Backdrop", set.backdrops, false);
         add("Logo", set.logos, true);
         add("Primary", set.stills, false);
+        add("Primary", set.profiles, false);
         out
     }
 
@@ -724,6 +883,8 @@ struct MovieHit {
     title: Option<String>,
     original_title: Option<String>,
     release_date: Option<String>,
+    overview: Option<String>,
+    poster_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -732,6 +893,18 @@ struct TvHit {
     name: Option<String>,
     original_name: Option<String>,
     first_air_date: Option<String>,
+    overview: Option<String>,
+    poster_path: Option<String>,
+}
+
+/// A collection or person hit.
+#[derive(Deserialize)]
+struct NamedHit {
+    id: u64,
+    name: Option<String>,
+    overview: Option<String>,
+    poster_path: Option<String>,
+    profile_path: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -763,6 +936,16 @@ struct Collection {
     name: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct CollectionDetails {
+    id: u64,
+    name: Option<String>,
+    overview: Option<String>,
+    poster_path: Option<String>,
+    backdrop_path: Option<String>,
+    images: Option<ImageSet>,
+}
+
 #[derive(Deserialize, Default)]
 struct ImageSet {
     #[serde(default)]
@@ -773,6 +956,8 @@ struct ImageSet {
     logos: Vec<TmdbImage>,
     #[serde(default)]
     stills: Vec<TmdbImage>,
+    #[serde(default)]
+    profiles: Vec<TmdbImage>,
 }
 
 #[derive(Deserialize)]
@@ -951,8 +1136,8 @@ mod tests {
         SearchHit {
             id,
             title: title.to_owned(),
-            original_title: None,
             year,
+            ..SearchHit::default()
         }
     }
 
@@ -980,6 +1165,16 @@ mod tests {
         let hits = [hit(4, "Something Else", None)];
         assert_eq!(best_match("Unknown", None, &hits), Some(4));
         assert_eq!(best_match("Unknown", Some(2000), &hits), None);
+    }
+
+    #[test]
+    fn v3_key_or_v4_token() {
+        let http = Http::new().unwrap();
+        assert!(!Tmdb::new(http.clone(), "0123abcd").bearer);
+        assert!(Tmdb::new(http.clone(), " eyJhbGciOi ").bearer);
+        let t = Tmdb::with_read_token(http, " token\n");
+        assert!(t.bearer);
+        assert_eq!(t.key, "token");
     }
 
     #[test]

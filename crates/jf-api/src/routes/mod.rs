@@ -5,12 +5,13 @@ mod branding;
 mod collections;
 mod dashboard;
 mod hls;
-mod images;
+pub(crate) mod images;
 pub(crate) mod items;
 mod library;
 mod livetv;
 mod localization;
-mod lyrics;
+pub(crate) mod logs;
+pub(crate) mod lyrics;
 mod media_segments;
 pub(crate) mod music;
 pub(crate) mod names;
@@ -32,6 +33,7 @@ mod trickplay;
 mod usage_stats;
 mod user_admin;
 pub(crate) mod users;
+mod versions;
 
 use axum::Router;
 use axum::http::StatusCode;
@@ -56,6 +58,7 @@ pub fn router() -> Router<AppState> {
         .merge(sessions::router())
         .merge(images::router())
         .merge(playback::router())
+        .merge(versions::router())
         .merge(hls::router())
         .merge(audio::router())
         .merge(subtitles::router())
@@ -69,6 +72,7 @@ pub fn router() -> Router<AppState> {
         .merge(lyrics::router())
         .merge(playlists::router())
         .merge(admin::router())
+        .merge(logs::router())
         .merge(quickconnect::router())
         .merge(usage_stats::router())
         .merge(usage_stats::web_router())

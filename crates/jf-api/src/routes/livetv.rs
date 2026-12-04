@@ -6,10 +6,12 @@
 
 use axum::Json;
 use axum::Router;
-use axum::routing::get;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
 use serde_json::{Value, json};
 
 use crate::auth::Authed;
+use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
@@ -18,7 +20,9 @@ pub fn router() -> Router<AppState> {
         .route("/livetv/guideinfo", get(guide_info))
         .route("/livetv/tunerhosts/types", get(empty_list))
         .route("/livetv/recordings/folders", get(empty))
-        .route("/livetv/programs", get(empty).post(empty));
+        .route("/livetv/programs", get(empty).post(empty))
+        .route("/livestreams/open", post(open_stream))
+        .route("/livestreams/close", post(close_stream));
     for path in [
         "/livetv/programs/recommended",
         "/livetv/channels",
@@ -55,4 +59,16 @@ async fn guide_info(_auth: Authed) -> Json<Value> {
         .format("%Y-%m-%dT%H:%M:%S%.7fZ")
         .to_string();
     Json(json!({ "StartDate": now, "EndDate": now }))
+}
+
+/// `POST /LiveStreams/Open`: only tuners and remote sources need opening
+/// (`RequiresOpening`), and there are none, so this fails as Jellyfin's
+/// does without a tuner.
+async fn open_stream(_auth: Authed) -> ApiResult<StatusCode> {
+    Err(ApiError::BadRequest("Error processing request.".into()))
+}
+
+/// `POST /LiveStreams/Close`: nothing is ever open; succeeds as upstream.
+async fn close_stream(_auth: Authed) -> StatusCode {
+    StatusCode::NO_CONTENT
 }

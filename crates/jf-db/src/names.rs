@@ -34,6 +34,16 @@ pub fn name_id(kind: ItemKind, name: &str) -> JfId {
     JfId::for_item(kind.type_full_name(), &by_name_key(kind, name), true)
 }
 
+/// The id Jellyfin gives a year (`/Years/{year}`).
+#[must_use]
+pub fn year_id(year: i32) -> JfId {
+    JfId::for_item(
+        "MediaBrowser.Controller.Entities.Year",
+        &format!("metadata\\Year\\{year}"),
+        true,
+    )
+}
+
 /// `metadata\<Folder>\<valid file name>`, as Jellyfin's `GetPath` builds it
 /// for each by-name type.
 fn by_name_key(kind: ItemKind, name: &str) -> String {
@@ -97,6 +107,19 @@ pub struct NameQuery {
     pub item_kinds: Vec<ItemKind>,
     /// Only people of these types (Actor, Director, ...).
     pub person_types: Vec<String>,
+    /// Leave out people credited only in these roles.
+    pub exclude_person_types: Vec<String>,
+    /// Leave out names that appear only on items of these kinds.
+    pub exclude_item_kinds: Vec<ItemKind>,
+    /// Only names on this item (its cast, genres or studios).
+    pub appears_in: Option<JfId>,
+    /// Names starting with this, before it, or from it on (the alphabet
+    /// picker), case-insensitive.
+    pub starts_with: Option<String>,
+    pub less_than: Option<String>,
+    pub starts_with_or_greater: Option<String>,
+    /// Only names this user has (or hasn't) marked as a favourite.
+    pub favorite: Option<(JfId, bool)>,
     pub start_index: u32,
     pub limit: Option<u32>,
 }
@@ -111,12 +134,14 @@ impl Db {
         }
         let mut q = QueryBuilder::new(
             "WITH found AS (SELECT min(n.name) AS name, n.lname AS k
-             FROM item_names n JOIN items i ON i.id = n.item_id
+             FROM item_names n
              WHERE n.kind = ",
         );
-        q.push_bind(kind.as_str()).push(" AND i.owner_id IS NULL");
+        // The item's kind, library and extra-ness are copied onto
+        // item_names, so this reads an index and never the items.
+        q.push_bind(kind.as_str()).push(" AND n.is_extra = 0");
         if let Some(libs) = &nq.library_ids {
-            q.push(" AND i.library_id IN (");
+            q.push(" AND n.library_id IN (");
             let mut sep = q.separated(", ");
             sep.push("NULL");
             for l in libs {
@@ -125,7 +150,7 @@ impl Db {
             q.push(")");
         }
         if !nq.item_kinds.is_empty() {
-            q.push(" AND i.kind IN (");
+            q.push(" AND n.item_kind IN (");
             let mut sep = q.separated(", ");
             for k in &nq.item_kinds {
                 sep.push_bind(k.as_str());
@@ -140,10 +165,51 @@ impl Db {
             }
             q.push(")");
         }
+        if kind == ItemKind::Person && !nq.exclude_person_types.is_empty() {
+            q.push(" AND COALESCE(n.person_type, '') NOT IN (");
+            let mut sep = q.separated(", ");
+            for t in &nq.exclude_person_types {
+                sep.push_bind(t.as_str());
+            }
+            q.push(")");
+        }
+        if !nq.exclude_item_kinds.is_empty() {
+            q.push(" AND n.item_kind NOT IN (");
+            let mut sep = q.separated(", ");
+            for k in &nq.exclude_item_kinds {
+                sep.push_bind(k.as_str());
+            }
+            q.push(")");
+        }
+        if let Some(item) = nq.appears_in {
+            q.push(" AND n.item_id = ").push_bind(item.to_n());
+        }
         if let Some(s) = &nq.search {
             q.push(" AND instr(n.lname, ")
                 .push_bind(s.to_lowercase())
                 .push(") > 0");
+        }
+        if let Some(s) = &nq.starts_with {
+            q.push(" AND substr(n.lname, 1, ")
+                .push_bind(i64::try_from(s.chars().count()).unwrap_or(i64::MAX))
+                .push(") = ")
+                .push_bind(s.to_lowercase());
+        }
+        if let Some(s) = &nq.less_than {
+            q.push(" AND n.lname < ").push_bind(s.to_lowercase());
+        }
+        if let Some(s) = &nq.starts_with_or_greater {
+            q.push(" AND n.lname >= ").push_bind(s.to_lowercase());
+        }
+        if let Some((user, want)) = nq.favorite {
+            q.push(if want { " AND " } else { " AND NOT " });
+            q.push(
+                "EXISTS (SELECT 1 FROM user_item_data u JOIN names nm ON nm.id = u.item_id \
+                 WHERE nm.kind = n.kind AND lower(nm.name) = n.lname AND u.is_favorite = 1 \
+                 AND u.user_id = ",
+            )
+            .push_bind(user.to_n())
+            .push(")");
         }
         q.push(" GROUP BY n.lname)");
         q.push(" SELECT name, (SELECT COUNT(*) FROM found) FROM found ORDER BY k LIMIT ");
@@ -159,8 +225,26 @@ impl Db {
     pub async fn sync_names(&self) -> Result<()> {
         for kind in [ItemKind::Person, ItemKind::Genre, ItemKind::Studio] {
             let (all, _) = self.names(kind, &NameQuery::default()).await?;
+            // Only the new ones: after a scan of a large library there are
+            // tens of thousands of people, nearly all already recorded,
+            // and the write lock is shared with playback state.
+            let known: std::collections::HashSet<String> = self
+                .json_rows_bound::<String>(
+                    "SELECT json_group_array(id) FROM names WHERE kind = ?",
+                    kind.as_str(),
+                )
+                .await?
+                .into_iter()
+                .collect();
+            let new: Vec<String> = all
+                .into_iter()
+                .filter(|n| !known.contains(&name_id(kind, n).to_n()))
+                .collect();
+            if new.is_empty() {
+                continue;
+            }
             let mut tx = self.write_tx().await?;
-            for name in all {
+            for name in new {
                 sqlx::query(
                     "INSERT INTO names (id, kind, name) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
                 )
@@ -270,6 +354,30 @@ mod tests {
         );
         assert_eq!(
             db.names(ItemKind::Person, &NameQuery::default())
+                .await
+                .unwrap()
+                .1,
+            0
+        );
+        // Names follow their item into an extra or another kind.
+        let movies = NameQuery {
+            item_kinds: vec![ItemKind::Movie],
+            ..NameQuery::default()
+        };
+        assert_eq!(db.names(ItemKind::Genre, &movies).await.unwrap().1, 1);
+        sqlx::query("UPDATE items SET kind = 'Series' WHERE id = ?")
+            .bind(id.to_n())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(db.names(ItemKind::Genre, &movies).await.unwrap().1, 0);
+        sqlx::query("UPDATE items SET owner_id = id WHERE id = ?")
+            .bind(id.to_n())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.names(ItemKind::Genre, &NameQuery::default())
                 .await
                 .unwrap()
                 .1,

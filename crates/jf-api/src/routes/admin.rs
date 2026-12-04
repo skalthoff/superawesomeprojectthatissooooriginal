@@ -2,8 +2,6 @@
 //! scheduled tasks, item editing and deletion, and the plugin/log pages
 //! this server has nothing to show on.
 
-use std::sync::OnceLock;
-
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
@@ -22,8 +20,6 @@ use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
     let empty_list = || async { Json(json!([])) };
-    let empty_page =
-        || async { Json(json!({ "Items": [], "TotalRecordCount": 0, "StartIndex": 0 })) };
     Router::new()
         .route("/auth/keys", get(api_keys).post(create_api_key))
         .route("/auth/keys/{key}", delete(delete_api_key))
@@ -40,16 +36,22 @@ pub fn router() -> Router<AppState> {
         )
         .route("/scheduledtasks", get(tasks))
         .route("/scheduledtasks/{id}", get(task))
+        .route("/scheduledtasks/{id}/triggers", post(set_triggers))
         .route(
             "/scheduledtasks/running/{id}",
             post(run_task).delete(stop_task),
         )
         .route("/items/{id}", post(edit_item).delete(delete_item))
+        .route("/items", delete(delete_items))
         .route("/plugins", get(empty_list))
         .route("/packages", get(empty_list))
         .route("/repositories", get(empty_list))
-        .route("/system/logs", get(empty_list))
-        .route("/system/activitylog/entries", get(empty_page))
+        .route("/system/logs", get(crate::routes::logs::list_logs))
+        .route("/system/logs/log", get(crate::routes::logs::read_log))
+        .route(
+            "/system/activitylog/entries",
+            get(crate::routes::logs::activity_entries),
+        )
 }
 
 // ---------------------------------------------------------------- API keys
@@ -248,6 +250,22 @@ async fn get_config(State(s): State<AppState>, _: Admin) -> ApiResult<Json<Value
     let settings = s.settings().await;
     let mut v = overlay(default_config(), &stored);
     v["ServerName"] = settings.server_name.into();
+    // What the trickplay job runs with; set in the [trickplay] table.
+    let t = &s.config.trickplay;
+    v["TrickplayOptions"] = json!({
+        "EnableHwAcceleration": t.hw_decode,
+        "EnableHwEncoding": false,
+        "EnableKeyFrameOnlyExtraction": t.keyframes_only,
+        "ScanBehavior": "NonBlocking",
+        "ProcessPriority": "Idle",
+        "Interval": t.interval_ms.max(1000),
+        "WidthResolutions": t.widths,
+        "TileWidth": t.tile_width,
+        "TileHeight": t.tile_height,
+        "Qscale": t.jpeg_qscale,
+        "JpegQuality": 90,
+        "ProcessThreads": 0,
+    });
     v["UICulture"] = settings.ui_culture.into();
     v["PreferredMetadataLanguage"] = settings.preferred_metadata_language.into();
     v["MetadataCountryCode"] = settings.metadata_country_code.into();
@@ -385,57 +403,13 @@ async fn set_named_config(
 
 // --------------------------------------------------------- Scheduled tasks
 
-/// The scan task's id.
-fn scan_task_id() -> &'static str {
-    static ID: OnceLock<String> = OnceLock::new();
-    ID.get_or_init(|| JfId::for_item("", "RefreshMediaLibraryTask", false).to_n())
-}
-
-/// The trickplay task's id.
-fn trickplay_task_id() -> &'static str {
-    static ID: OnceLock<String> = OnceLock::new();
-    ID.get_or_init(|| JfId::for_item("", "TrickplayImagesTask", false).to_n())
-}
-
-fn scan_task(s: &AppState) -> Value {
-    let running = s.refresher.any_running();
-    json!({
-        "Name": "Scan Media Library",
-        "State": if running { "Running" } else { "Idle" },
-        "Id": scan_task_id(),
-        "Key": "RefreshLibrary",
-        "Category": "Library",
-        "Description": "Scans your media library for new files and refreshes metadata.",
-        "IsHidden": false,
-        "Triggers": [],
-    })
-}
-
-fn trickplay_task(s: &AppState) -> Value {
-    let p = s.trickplay.progress();
-    let mut t = json!({
-        "Name": "Generate Trickplay Images",
-        "State": if p.running { "Running" } else { "Idle" },
-        "Id": trickplay_task_id(),
-        "Key": "RefreshTrickplayImages",
-        "Category": "Library",
-        "Description": "Creates trickplay previews for videos in enabled libraries.",
-        "IsHidden": false,
-        "Triggers": [],
-    });
-    if let Some(pct) = p.percent {
-        t["CurrentProgressPercentage"] = pct.into();
+/// `GET /ScheduledTasks`. Every task here is visible and enabled, so
+/// `IsHidden=true` or `IsEnabled=false` match none.
+async fn tasks(State(s): State<AppState>, _: Admin, q: Q) -> Json<Value> {
+    if q.bool("IsHidden") == Some(true) || q.bool("IsEnabled") == Some(false) {
+        return Json(json!([]));
     }
-    t
-}
-
-/// The tasks the dashboard can run here.
-pub(crate) fn task_list(s: &AppState) -> Value {
-    json!([scan_task(s), trickplay_task(s)])
-}
-
-async fn tasks(State(s): State<AppState>, _: Admin) -> Json<Value> {
-    Json(task_list(&s))
+    Json(Value::Array(s.tasks.infos(&s).await))
 }
 
 async fn task(
@@ -443,13 +417,11 @@ async fn task(
     _: Admin,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    if id == scan_task_id() {
-        Ok(Json(scan_task(&s)))
-    } else if id == trickplay_task_id() {
-        Ok(Json(trickplay_task(&s)))
-    } else {
-        Err(ApiError::NotFound)
-    }
+    s.tasks
+        .info_by_id(&s, &id)
+        .await
+        .map(Json)
+        .ok_or(ApiError::NotFound)
 }
 
 async fn run_task(
@@ -457,17 +429,11 @@ async fn run_task(
     _: Admin,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    if id == scan_task_id() {
-        let r = s.refresher.clone();
-        tokio::spawn(async move {
-            r.refresh_all().await;
-        });
-    } else if id == trickplay_task_id() {
-        s.trickplay.trigger();
+    if s.tasks.start_by_id(&s, &id) {
+        Ok(StatusCode::NO_CONTENT)
     } else {
-        return Err(ApiError::NotFound);
+        Err(ApiError::NotFound)
     }
-    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn stop_task(
@@ -475,13 +441,35 @@ async fn stop_task(
     _: Admin,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    if id == trickplay_task_id() {
-        s.trickplay.stop();
-    } else if id != scan_task_id() {
-        return Err(ApiError::NotFound);
+    if s.tasks.stop_by_id(&s, &id) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound)
     }
-    // A scan finishes its current library; there's no cancel yet.
-    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /ScheduledTasks/{id}/Triggers`: replace a task's triggers.
+async fn set_triggers(
+    State(s): State<AppState>,
+    _: Admin,
+    Path(id): Path<String>,
+    Json(body): Json<Vec<crate::tasks::Trigger>>,
+) -> ApiResult<StatusCode> {
+    if s.tasks.replace_triggers(&s, &id, body).await {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+/// A whole-number `ServerConfiguration` value (stored, else the default).
+pub(crate) async fn server_setting_i64(s: &AppState, key: &str, default: i64) -> i64 {
+    let stored = s.db.config_document("server").await.ok().flatten();
+    stored
+        .as_ref()
+        .and_then(|v| v.get(key))
+        .and_then(Value::as_i64)
+        .unwrap_or(default)
 }
 
 // ------------------------------------------------------------------- Items
@@ -641,20 +629,50 @@ async fn delete_item(
     auth: Authed,
     Path(id): Path<JfId>,
 ) -> ApiResult<StatusCode> {
-    // Users delete their own playlists.
-    if crate::routes::playlists::is_playlist(&s, id).await? {
-        return crate::routes::playlists::delete_owned(&s, &auth, id).await;
+    check_deletable(&s, &auth, id).await?;
+    delete_checked(&s, &auth, id).await
+}
+
+/// `DELETE /Items?Ids=`: several at once. Nothing is deleted unless every
+/// one may be.
+async fn delete_items(State(s): State<AppState>, auth: Authed, q: Q) -> ApiResult<StatusCode> {
+    let ids = q.ids("Ids");
+    if ids.is_empty() {
+        return Err(ApiError::BadRequest("Ids is required".into()));
+    }
+    for id in &ids {
+        check_deletable(&s, &auth, *id).await?;
+    }
+    for id in ids {
+        delete_checked(&s, &auth, id).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Users may delete their own playlists; admins also collections.
+async fn check_deletable(s: &AppState, auth: &Authed, id: JfId) -> ApiResult<()> {
+    if crate::routes::playlists::is_playlist(s, id).await? {
+        return crate::routes::playlists::check_owned(s, auth, id).await;
     }
     if !auth.is_admin() {
         return Err(ApiError::Forbidden);
     }
-    let v = viewer(&auth, None)?;
-    let item = visible_item(&s, &v, id).await?;
+    let v = viewer(auth, None)?;
+    let item = visible_item(s, &v, id).await?;
     if item.kind != ItemKind::BoxSet {
         return Err(ApiError::BadRequest(
             "only collections can be deleted; remove media files on disk instead".into(),
         ));
     }
+    Ok(())
+}
+
+async fn delete_checked(s: &AppState, auth: &Authed, id: JfId) -> ApiResult<StatusCode> {
+    if crate::routes::playlists::is_playlist(s, id).await? {
+        return crate::routes::playlists::delete_owned(s, auth, id).await;
+    }
+    let v = viewer(auth, None)?;
+    let item = visible_item(s, &v, id).await?;
     s.db.delete_collection(id).await?;
     if let Some(lib) = item.library_id {
         s.hub.library_changed(lib, &[], &[], &[id]).await;

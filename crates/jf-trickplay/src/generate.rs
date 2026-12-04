@@ -19,7 +19,9 @@ use jf_transcode::Hardware;
 use jf_transcode::command::CpuTonemap;
 use tokio::process::Command;
 
-use crate::{item_dir, set_dir, set_name};
+#[cfg(test)]
+use crate::set_dir;
+use crate::{item_dir, set_name};
 
 /// Where a video's tiles came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +95,9 @@ impl Generator {
         &self,
         c: &TrickplayCandidate,
     ) -> Result<(Vec<TrickplayInfo>, Thumbs), String> {
+        if is_disc_image(&c.path) {
+            return Err(DISC_IMAGE.to_owned());
+        }
         let info: MediaInfo = c
             .media_info
             .clone()
@@ -148,11 +153,34 @@ impl Generator {
             let Some(set) = read_set(&from, width, &self.cfg, c.run_time_ticks) else {
                 continue;
             };
-            if from != ours
-                && let Err(e) = copy_set(&from, &ours, &self.root, c.id).await
-            {
+            let beside = crate::media_dir(&c.path).join(&name);
+            let (want, other) = if c.save_with_media {
+                (&beside, &ours)
+            } else {
+                (&ours, &beside)
+            };
+            if from == *want {
+                return Some((set, from));
+            }
+            if from == *other {
+                // Ours, in the wrong place for the library's setting: move
+                // it, or leave it where it is (still served) when the media
+                // is read-only.
+                if let Err(e) = crate::place_set(&from, want).await {
+                    tracing::warn!(from = %from.display(), to = %want.display(), error = %e, "moving trickplay tiles");
+                }
+                return Some((set, from));
+            }
+            // An imported set: copy it into the data folder, then beside the
+            // media when the library keeps tiles there.
+            if let Err(e) = copy_set(&from, &ours, &self.root, c.id).await {
                 tracing::warn!(from = %from.display(), error = %e, "copying trickplay tiles");
                 continue;
+            }
+            if c.save_with_media
+                && let Err(e) = crate::place_set(&ours, &beside).await
+            {
+                tracing::warn!(dir = %beside.display(), error = %e, "can't save trickplay beside the media; keeping it in the data folder");
             }
             return Some((set, from));
         }
@@ -179,21 +207,36 @@ impl Generator {
             let input = Path::new(&c.path);
             let mut gpu = false;
             let mut last = String::new();
-            for on_gpu in [true, false] {
+            // The GPU first; then the CPU on keyframes only (decoding every
+            // frame of a 4K HEVC film on the CPU takes longer than the
+            // film); then every frame, for files whose keyframes aren't
+            // flagged and give nothing.
+            let attempts = [
+                (true, self.cfg.keyframes_only),
+                (false, true),
+                (false, false),
+            ];
+            for (on_gpu, keyframes) in attempts {
                 if on_gpu && self.render_node.is_none() {
                     continue;
                 }
-                let args = self.extract_args(input, video, w, h, on_gpu, &thumbs.join("%08d.jpg"));
-                match self.ffmpeg_run(&args).await {
+                if !last.is_empty() && is_unreadable(&last) {
+                    break; // no point decoding a file ffmpeg can't open
+                }
+                let args =
+                    self.extract_args(input, video, w, h, (on_gpu, keyframes), &thumbs.join("%08d.jpg"));
+                let r = match self.ffmpeg_run(&args).await {
+                    Ok(()) if count_jpegs(&thumbs) == 0 => Err("ffmpeg made no thumbnails".to_owned()),
+                    r => r,
+                };
+                match r {
                     Ok(()) => {
                         gpu = on_gpu;
                         last.clear();
                         break;
                     }
                     Err(e) => {
-                        if on_gpu {
-                            tracing::info!(path = %c.path, error = %e, "trickplay on the GPU failed; trying the CPU");
-                        }
+                        tracing::debug!(path = %c.path, gpu = on_gpu, keyframes, error = %e, "trickplay attempt failed");
                         last = e;
                         clear_dir(&thumbs).await;
                     }
@@ -203,9 +246,6 @@ impl Generator {
                 return Err(last);
             }
             let count = count_jpegs(&thumbs);
-            if count == 0 {
-                return Err("ffmpeg made no thumbnails".to_owned());
-            }
             let first = thumbs.join("00000001.jpg");
             let height = imagesize::size(&first)
                 .map(|s| s.height as i64)
@@ -226,16 +266,26 @@ impl Generator {
             if count_jpegs(&tiles) as i64 != crate::tile_count(&set) {
                 return Err("ffmpeg made the wrong number of tiles".to_owned());
             }
-            let dest = set_dir(&self.root, c.id, w, set.tile_width, set.tile_height);
-            let _ = tokio::fs::remove_dir_all(&dest).await;
-            if let Some(p) = dest.parent() {
-                tokio::fs::create_dir_all(p)
-                    .await
-                    .map_err(|e| format!("creating {}: {e}", p.display()))?;
+            let name = set_name(w, set.tile_width, set.tile_height);
+            let ours = item_dir(&self.root, c.id).join(&name);
+            if c.save_with_media {
+                let beside = crate::media_dir(&c.path).join(&name);
+                match crate::place_set(&tiles, &beside).await {
+                    Ok(()) => {
+                        // Served from beside the media now.
+                        let _ = tokio::fs::remove_dir_all(&ours).await;
+                        return Ok((set, gpu));
+                    }
+                    Err(e) => tracing::warn!(
+                        dir = %beside.display(),
+                        error = %e,
+                        "can't save trickplay beside the media; keeping it in the data folder"
+                    ),
+                }
             }
-            tokio::fs::rename(&tiles, &dest)
+            crate::place_set(&tiles, &ours)
                 .await
-                .map_err(|e| format!("moving tiles to {}: {e}", dest.display()))?;
+                .map_err(|e| format!("moving tiles to {}: {e}", ours.display()))?;
             Ok((set, gpu))
         }
         .await;
@@ -250,7 +300,7 @@ impl Generator {
         v: &MediaStream,
         w: i64,
         h: i64,
-        gpu: bool,
+        (gpu, keyframes): (bool, bool),
         out: &Path,
     ) -> Vec<String> {
         let mut a: Vec<String> = Vec::new();
@@ -273,20 +323,15 @@ impl Generator {
                 "va",
             ]);
         }
-        // Keyframes only: always on the CPU fallback, where decoding every
-        // frame of a 4K HEVC film takes longer than the film.
-        if self.cfg.keyframes_only || !gpu {
+        if keyframes {
             push(&["-skip_frame", "nokey"]);
         }
         let input = input.to_string_lossy();
         push(&[
-            "-i",
-            &input,
-            "-map",
-            &format!("0:{}", v.index),
-            "-an",
-            "-sn",
-            "-dn",
+            "-i", &input,
+            // The first real video stream (not cover art): a stored
+            // absolute index can point elsewhere (AVI, external tracks).
+            "-map", "0:V:0", "-an", "-sn", "-dn",
         ]);
         let hdr = is_hdr(v);
         let mut f = vec![format!("fps=1000/{}", self.interval_ms())];
@@ -502,6 +547,30 @@ fn read_set(
 
 /// Copy a tile folder into ours, through a work folder so a half-copied
 /// set is never served.
+const DISC_IMAGE: &str = "disc image; not supported";
+
+/// A Blu-ray or DVD image: ffmpeg can't read it as a file (Jellyfin plays
+/// these through `bluray:` and skips them for trickplay too).
+fn is_disc_image(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("iso") || e.eq_ignore_ascii_case("img"))
+}
+
+/// ffmpeg couldn't open the input at all (a corrupt or truncated file).
+fn is_unreadable(error: &str) -> bool {
+    error.contains("Error opening input")
+}
+
+/// A failure not worth a warning: the file can't be read, or is a disc
+/// image. It is remembered like any other, so it isn't tried again until
+/// the file changes.
+#[must_use]
+pub fn quiet_failure(error: &str) -> bool {
+    error == DISC_IMAGE || is_unreadable(error)
+}
+
 async fn copy_set(from: &Path, to: &Path, root: &Path, item: JfId) -> std::io::Result<()> {
     let work = root.join(".work").join(format!("{}-copy", item.to_n()));
     let _ = tokio::fs::remove_dir_all(&work).await;
@@ -575,11 +644,11 @@ mod tests {
                 &v,
                 320,
                 180,
-                true,
+                (true, true),
                 Path::new("/w/%08d.jpg"),
             )
             .join(" ");
-        assert!(a.contains("-init_hw_device vaapi=va:/dev/dri/renderD128,driver=iHD -hwaccel vaapi -hwaccel_output_format vaapi -hwaccel_device va -skip_frame nokey -i /m/a.mkv -map 0:1 "), "{a}");
+        assert!(a.contains("-init_hw_device vaapi=va:/dev/dri/renderD128,driver=iHD -hwaccel vaapi -hwaccel_output_format vaapi -hwaccel_device va -skip_frame nokey -i /m/a.mkv -map 0:V:0 "), "{a}");
         assert!(a.contains("-vf fps=1000/10000,scale_vaapi=w=320:h=180:format=p010,hwdownload,format=p010le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,tonemapx="), "{a}");
         assert!(
             a.ends_with(
@@ -598,7 +667,7 @@ mod tests {
                 &v,
                 320,
                 180,
-                false,
+                (false, true),
                 Path::new("/w/%08d.jpg"),
             )
             .join(" ");
@@ -667,6 +736,7 @@ mod tests {
             run_time_ticks: 95 * 10_000_000,
             media_info: Some(serde_json::to_value(&probe).unwrap()),
             changed: false,
+            save_with_media: false,
         };
         let (sets, how) = g.run(&c).await.unwrap();
         assert_eq!(how, Thumbs::Made { gpu: false });
@@ -729,5 +799,113 @@ mod tests {
             count_jpegs(&set_dir(&root, other, 320, 2, 2)),
             count_jpegs(&set)
         );
+
+        // With "save with media", an imported set lands beside the video.
+        let third = JfId::new_random();
+        let third_old = set_dir(&old, third, 320, 2, 2);
+        std::fs::create_dir_all(&third_old).unwrap();
+        for f in jpegs(&set) {
+            std::fs::copy(&f, third_old.join(f.file_name().unwrap())).unwrap();
+        }
+        let with_media = TrickplayCandidate {
+            id: third,
+            save_with_media: true,
+            ..c.clone()
+        };
+        let (_, how) = g2.run(&with_media).await.unwrap();
+        assert_eq!(how, Thumbs::Reused(third_old));
+        let beside = crate::media_dir(&c.path).join("320 - 2x2");
+        assert_eq!(count_jpegs(&beside), count_jpegs(&set));
+        assert!(!set_dir(&root, third, 320, 2, 2).exists());
+        // And a set already in the data folder moves there too.
+        let n = count_jpegs(&set);
+        std::fs::remove_dir_all(&beside).unwrap();
+        let (_, how) = g
+            .run(&TrickplayCandidate {
+                save_with_media: true,
+                ..c.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(how, Thumbs::Reused(set.clone()));
+        assert_eq!(count_jpegs(&beside), n);
+        assert!(!set.exists());
+    }
+
+    /// An AVI whose stored stream index points past its streams (as on
+    /// kenmore's "The Coroner"), a corrupt file and a disc image.
+    #[tokio::test]
+    async fn awkward_files() {
+        if !have_ffmpeg() {
+            eprintln!("no ffmpeg; skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let avi = dir.path().join("ep.avi");
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=25"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=25",
+                "-t",
+                "25",
+            ])
+            .args(["-map", "0:a", "-map", "1:v", "-c:v", "mpeg4", "-c:a", "mp3"])
+            .arg(&avi)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let mut v = stream(640, 360, None);
+        v.index = 2;
+        let probe = jf_core::media::MediaInfo {
+            streams: vec![v],
+            ..Default::default()
+        };
+        let g = Generator::new(
+            "ffmpeg".into(),
+            dir.path().join("trickplay"),
+            TrickplayConfig {
+                tile_width: 2,
+                tile_height: 2,
+                ..TrickplayConfig::default()
+            },
+            &Hardware::cpu_only(CpuTonemap::None),
+        );
+        let c = TrickplayCandidate {
+            id: JfId::new_random(),
+            path: avi.to_string_lossy().into_owned(),
+            run_time_ticks: 25 * 10_000_000,
+            media_info: Some(serde_json::to_value(&probe).unwrap()),
+            changed: false,
+            save_with_media: false,
+        };
+        let (sets, _) = g.run(&c).await.unwrap();
+        assert!(sets[0].thumbnail_count >= 2, "{sets:?}");
+
+        let bad = dir.path().join("bad.mkv");
+        std::fs::write(&bad, b"not a video at all").unwrap();
+        let e = g
+            .run(&TrickplayCandidate {
+                id: JfId::new_random(),
+                path: bad.to_string_lossy().into_owned(),
+                ..c.clone()
+            })
+            .await
+            .unwrap_err();
+        assert!(quiet_failure(&e), "{e}");
+
+        let e = g
+            .run(&TrickplayCandidate {
+                id: JfId::new_random(),
+                path: "/m/Film (2017) BR-DISK.iso".into(),
+                ..c.clone()
+            })
+            .await
+            .unwrap_err();
+        assert!(quiet_failure(&e), "{e}");
+        assert!(!quiet_failure("ffmpeg made no thumbnails"));
     }
 }

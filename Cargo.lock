@@ -1468,6 +1468,7 @@ dependencies = [
  "jf-trickplay",
  "jf-webhook",
  "pbkdf2",
+ "quick-xml",
  "serde_json",
  "sha2",
  "sqlx",
@@ -1578,6 +1579,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "chrono",
  "chrono-tz",
  "clap",
  "jf-api",
@@ -1638,6 +1640,7 @@ name = "jf-transcode"
 version = "0.1.0"
 dependencies = [
  "jf-core",
+ "jf-subtitles",
  "md-5",
  "serde",
  "serde_json",
