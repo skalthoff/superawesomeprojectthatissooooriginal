@@ -113,6 +113,8 @@ pub struct Report {
     pub user_data_dropped: usize,
     pub display_preferences: usize,
     pub segments: usize,
+    /// Versions merged by hand, carried over.
+    pub merged_versions: usize,
     pub play_events: usize,
     pub collections: usize,
     pub collection_items: usize,
@@ -597,7 +599,9 @@ async fn import_one(
         let Some((size, modified)) = facts.get(id) else {
             continue;
         };
-        if m.size.is_none() || *size != m.size {
+        // Stale, or numbered in a way that would point at wrong streams:
+        // the file is probed again instead.
+        if m.size.is_none() || *size != m.size || !m.info.stream_indexes_ok() {
             r.media_info_stale += 1;
             continue;
         }
@@ -801,6 +805,18 @@ async fn import_one(
         db.upsert_media_segment(s.id, item, &s.kind, s.start, s.end, s.provider.as_deref())
             .await?;
         r.segments += 1;
+    }
+
+    // Versions merged by hand on the old server.
+    let mut merges: HashMap<JfId, Vec<JfId>> = HashMap::new();
+    for (alt, primary) in old.merged_versions().await? {
+        if let (Some(&alt), Some(&primary)) = (id_map.get(&alt), id_map.get(&primary)) {
+            merges.entry(primary).or_default().push(alt);
+        }
+    }
+    for (primary, alts) in &merges {
+        db.merge_versions(*primary, alts).await?;
+        r.merged_versions += alts.len();
     }
 
     // Trickplay tiles, so seek previews needn't be made again.

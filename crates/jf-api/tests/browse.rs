@@ -1810,3 +1810,84 @@ async fn home_screen_follows_user_settings() {
     let upcoming = h.get("/Shows/Upcoming").await;
     assert_eq!(upcoming["TotalRecordCount"], 0);
 }
+
+/// `MergeVersions` joins two movies into one with two sources, the link
+/// survives a rescan, and `AlternateSources` splits them again.
+#[tokio::test]
+async fn merge_and_split_versions() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    touch(
+        m,
+        "movies/Alien Directors Cut (2003)/Alien Directors Cut (2003).mkv",
+    );
+    touch(m, "movies/Heat (1995)/Heat (1995).mkv");
+    let h = Harness::new().await;
+    let path = m.join("movies").to_string_lossy().replace('/', "%2F");
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Library/VirtualFolders?collectionType=movies&name=Movies&paths={path}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let lib: jf_core::id::JfId = h.get("/Library/VirtualFolders").await[0]["ItemId"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    h.state.refresher.refresh_library(lib).await.unwrap();
+    let list = "/Items?Recursive=true&IncludeItemTypes=Movie&SortBy=SortName&Fields=MediaSources";
+    let movies = h.get(list).await;
+    assert_eq!(names(&movies), ["Alien", "Alien Directors Cut", "Heat"]);
+    let id = |i: usize| movies["Items"][i]["Id"].as_str().unwrap().to_owned();
+    let (a, b) = (id(0), id(1));
+
+    let (st, _) = h
+        .call("POST", &format!("/Videos/MergeVersions?Ids={a}"), None)
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = h
+        .call("POST", &format!("/Videos/MergeVersions?Ids={a},{b}"), None)
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let check_merged = |v: &Value| {
+        assert_eq!(v["Items"].as_array().unwrap().len(), 2, "{v}");
+        let merged = &v["Items"][0];
+        assert_eq!(
+            merged["MediaSources"].as_array().unwrap().len(),
+            2,
+            "{merged}"
+        );
+    };
+    check_merged(&h.get(list).await);
+
+    // A rescan keeps the merge, also when the files changed.
+    for f in [
+        "Alien (1979)/Alien (1979).mkv",
+        "Alien Directors Cut (2003)/Alien Directors Cut (2003).mkv",
+    ] {
+        std::fs::write(m.join("movies").join(f), b"changed").unwrap();
+    }
+    h.state.refresher.refresh_library(lib).await.unwrap();
+    check_merged(&h.get(list).await);
+
+    // Split again.
+    let primary = h.get(list).await["Items"][0]["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (st, _) = h
+        .call(
+            "DELETE",
+            &format!("/Videos/{primary}/AlternateSources"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(names(&h.get(list).await).len(), 3);
+    h.state.refresher.refresh_library(lib).await.unwrap();
+    assert_eq!(names(&h.get(list).await).len(), 3);
+}

@@ -1819,6 +1819,27 @@ impl OldServer {
             .collect())
     }
 
+    /// Versions merged by hand (`MergeVersions`): (alternate, primary)
+    /// pairs from `LinkedChildren` rows of type LinkedAlternateVersion.
+    pub(crate) async fn merged_versions(&self) -> Result<Vec<(JfId, JfId)>, sqlx::Error> {
+        let rows = self
+            .select(
+                "LinkedChildren",
+                &["ParentId", "ChildId"],
+                "WHERE ChildType = 3",
+            )
+            .await?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let (Some(primary), Some(alt)) =
+                (id(row.try_get("ParentId")?), id(row.try_get("ChildId")?))
+            {
+                out.push((alt, primary));
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) async fn trickplay(&self) -> Result<Vec<OldTrickplay>, sqlx::Error> {
         let rows = self
             .select(

@@ -173,6 +173,11 @@ pub fn media_info(item: &Item) -> Option<MediaInfo> {
         .media_info
         .as_ref()
         .and_then(|v| serde_json::from_value(v.clone()).ok())?;
+    // Streams numbered the old server's way point at the wrong streams:
+    // treat as not probed, so the file is probed again before playback.
+    if !info.stream_indexes_ok() {
+        return None;
+    }
     if info.bitrate.is_none() {
         info.bitrate = estimated_bitrate(&info, item.size);
     }

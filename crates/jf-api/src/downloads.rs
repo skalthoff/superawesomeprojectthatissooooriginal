@@ -651,6 +651,7 @@ mod tests {
                 video_out: jf_transcode::command::VideoOut::Copy,
                 audio_out: None,
                 burn_in: None,
+                audio_sample_rate: None,
             },
             target: copies::Target {
                 codec: VideoCodec::Av1,

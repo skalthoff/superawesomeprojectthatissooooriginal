@@ -325,7 +325,9 @@ impl Db {
                     series_id = excluded.series_id,
                     season_id = excluded.season_id,
                     owner_id = excluded.owner_id,
-                    primary_version_id = excluded.primary_version_id,
+                    primary_version_id = COALESCE(
+                        (SELECT primary_id FROM version_links WHERE alt_id = excluded.id),
+                        excluded.primary_version_id),
                     extra_type = excluded.extra_type,
                     name = CASE WHEN items.metadata_refreshed_at IS NULL
                                 THEN excluded.name ELSE items.name END,

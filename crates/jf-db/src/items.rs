@@ -252,7 +252,17 @@ impl ItemSort {
 
     fn sql(self) -> &'static str {
         match self {
-            Self::SortName => "COALESCE(i.forced_sort_name, i.sort_name)",
+            // Jellyfin's sort name for a track starts with its disc and
+            // track numbers (`Audio.CreateSortName`), so "play artist"
+            // queues each album in track order.
+            Self::SortName => {
+                "COALESCE(i.forced_sort_name, CASE WHEN i.kind = 'Audio' THEN
+                    CASE WHEN i.parent_index_number IS NULL THEN ''
+                         ELSE printf('%04d - ', i.parent_index_number) END ||
+                    CASE WHEN i.index_number IS NULL THEN ''
+                         ELSE printf('%04d - ', i.index_number) END || i.sort_name
+                 ELSE i.sort_name END)"
+            }
             Self::Name => "i.name",
             Self::PremiereDate => "i.premiere_date",
             Self::ProductionYear => "i.production_year",
@@ -1388,6 +1398,57 @@ impl Db {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(Item::from).collect())
+    }
+
+    /// `MergeVersions`: make `alternates` (and their own alternates)
+    /// versions of `primary`, kept across rescans.
+    pub async fn merge_versions(&self, primary: JfId, alternates: &[JfId]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let p = primary.to_n();
+        // The primary is nobody's alternate any more.
+        sqlx::query("UPDATE items SET primary_version_id = NULL WHERE id = ?")
+            .bind(&p)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM version_links WHERE alt_id = ?")
+            .bind(&p)
+            .execute(&mut *tx)
+            .await?;
+        for alt in alternates.iter().filter(|a| **a != primary) {
+            let a = alt.to_n();
+            // Its alternates move along with it.
+            for q in [
+                "UPDATE items SET primary_version_id = ?1 WHERE primary_version_id = ?2 OR id = ?2",
+                "UPDATE version_links SET primary_id = ?1 WHERE primary_id = ?2",
+                "INSERT INTO version_links (alt_id, primary_id) VALUES (?2, ?1)
+                 ON CONFLICT(alt_id) DO UPDATE SET primary_id = excluded.primary_id",
+            ] {
+                sqlx::query(q).bind(&p).bind(&a).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// `DELETE /Videos/{id}/AlternateSources`: undo merges into `primary`.
+    /// Versions grouped by their file names come back on the next scan,
+    /// as upstream's local alternate versions do.
+    pub async fn split_versions(&self, primary: JfId) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let p = primary.to_n();
+        sqlx::query(
+            "UPDATE items SET primary_version_id = NULL
+             WHERE id IN (SELECT alt_id FROM version_links WHERE primary_id = ?)",
+        )
+        .bind(&p)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM version_links WHERE primary_id = ?")
+            .bind(&p)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Alternate versions of an item.
