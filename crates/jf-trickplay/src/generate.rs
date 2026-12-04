@@ -150,11 +150,34 @@ impl Generator {
             let Some(set) = read_set(&from, width, &self.cfg, c.run_time_ticks) else {
                 continue;
             };
-            let beside = from == crate::media_dir(&c.path).join(&name);
-            let keep = from == ours || (beside && c.save_with_media);
-            if !keep && let Err(e) = copy_set(&from, &ours, &self.root, c.id).await {
+            let beside = crate::media_dir(&c.path).join(&name);
+            let (want, other) = if c.save_with_media {
+                (&beside, &ours)
+            } else {
+                (&ours, &beside)
+            };
+            if from == *want {
+                return Some((set, from));
+            }
+            if from == *other {
+                // Ours, in the wrong place for the library's setting: move
+                // it, or leave it where it is (still served) when the media
+                // is read-only.
+                if let Err(e) = crate::place_set(&from, want).await {
+                    tracing::warn!(from = %from.display(), to = %want.display(), error = %e, "moving trickplay tiles");
+                }
+                return Some((set, from));
+            }
+            // An imported set: copy it into the data folder, then beside the
+            // media when the library keeps tiles there.
+            if let Err(e) = copy_set(&from, &ours, &self.root, c.id).await {
                 tracing::warn!(from = %from.display(), error = %e, "copying trickplay tiles");
                 continue;
+            }
+            if c.save_with_media
+                && let Err(e) = crate::place_set(&ours, &beside).await
+            {
+                tracing::warn!(dir = %beside.display(), error = %e, "can't save trickplay beside the media; keeping it in the data folder");
             }
             return Some((set, from));
         }
@@ -742,5 +765,36 @@ mod tests {
             count_jpegs(&set_dir(&root, other, 320, 2, 2)),
             count_jpegs(&set)
         );
+
+        // With "save with media", an imported set lands beside the video.
+        let third = JfId::new_random();
+        let third_old = set_dir(&old, third, 320, 2, 2);
+        std::fs::create_dir_all(&third_old).unwrap();
+        for f in jpegs(&set) {
+            std::fs::copy(&f, third_old.join(f.file_name().unwrap())).unwrap();
+        }
+        let with_media = TrickplayCandidate {
+            id: third,
+            save_with_media: true,
+            ..c.clone()
+        };
+        let (_, how) = g2.run(&with_media).await.unwrap();
+        assert_eq!(how, Thumbs::Reused(third_old));
+        let beside = crate::media_dir(&c.path).join("320 - 2x2");
+        assert_eq!(count_jpegs(&beside), count_jpegs(&set));
+        assert!(!set_dir(&root, third, 320, 2, 2).exists());
+        // And a set already in the data folder moves there too.
+        let n = count_jpegs(&set);
+        std::fs::remove_dir_all(&beside).unwrap();
+        let (_, how) = g
+            .run(&TrickplayCandidate {
+                save_with_media: true,
+                ..c.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(how, Thumbs::Reused(set.clone()));
+        assert_eq!(count_jpegs(&beside), n);
+        assert!(!set.exists());
     }
 }

@@ -236,7 +236,14 @@ impl Worker {
                 () = tokio::time::sleep(Duration::from_secs(60)) => false,
                 () = self.state.wake.notified() => false,
             };
+            // The daily pass keeps its own deadline, so refresh events
+            // (every 12 hours by default) don't keep putting it off.
+            const DAY: Duration = Duration::from_secs(24 * 3600);
+            let mut daily = tokio::time::Instant::now() + DAY;
             loop {
+                if !after_scan {
+                    daily = tokio::time::Instant::now() + DAY;
+                }
                 match self.run_pass(after_scan).await {
                     Ok(0) => {}
                     Ok(n) => tracing::info!(videos = n, "trickplay pass finished"),
@@ -249,7 +256,7 @@ impl Worker {
                         }
                         after_scan = true;
                     }
-                    () = tokio::time::sleep(Duration::from_secs(24 * 3600)) => after_scan = false,
+                    () = tokio::time::sleep_until(daily) => after_scan = false,
                     () = self.state.wake.notified() => after_scan = false,
                 }
             }
