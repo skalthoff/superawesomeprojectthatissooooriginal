@@ -170,6 +170,23 @@ impl Db {
         Ok(())
     }
 
+    /// Forget what the generator did for these items, so they are made
+    /// again (a refresh's `RegenerateTrickplay`). Their tile sets are
+    /// dropped until then.
+    pub async fn forget_trickplay(&self, items: &[JfId]) -> Result<()> {
+        let mut tx = self.write_tx().await?;
+        for id in items {
+            for table in ["trickplay_status", "trickplay"] {
+                sqlx::query(&format!("DELETE FROM {table} WHERE item_id = ?"))
+                    .bind(id.to_n())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// An item's tile set of one width.
     pub async fn trickplay_info(&self, item: JfId, width: i64) -> Result<Option<TrickplayInfo>> {
         let row: Option<InfoRow> = sqlx::query_as(&format!(

@@ -10,6 +10,7 @@
 mod activity;
 mod auth;
 pub mod backup;
+mod downloads;
 mod dto;
 mod error;
 mod events;
@@ -24,6 +25,7 @@ mod network;
 mod query;
 mod routes;
 mod state;
+mod stream_select;
 pub mod tasks;
 
 use std::path::Path;

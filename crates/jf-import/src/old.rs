@@ -1124,6 +1124,7 @@ impl OldServer {
         if out.is_empty() {
             return Ok(out);
         }
+        let mut external_before: HashMap<JfId, i32> = HashMap::new();
         for row in self
             .select(
                 "MediaStreamInfos",
@@ -1174,7 +1175,10 @@ impl OldServer {
             )
             .await?
         {
-            let Some(m) = id(row.try_get("ItemId")?).and_then(|i| out.get_mut(&i)) else {
+            let Some(m_id) = id(row.try_get("ItemId")?) else {
+                continue;
+            };
+            let Some(m) = out.get_mut(&m_id) else {
                 continue;
             };
             let s = |c: &str| {
@@ -1196,6 +1200,7 @@ impl OldServer {
             // playback time; stored here they'd be offered twice and read
             // as if embedded.
             if b("IsExternal") == Some(true) {
+                *external_before.entry(m_id).or_default() += 1;
                 continue;
             }
             let kind = match n("StreamType") {
@@ -1209,7 +1214,11 @@ impl OldServer {
             };
             let mut st = MediaStream {
                 kind: kind.to_owned(),
-                index: i("StreamIndex").unwrap_or_default(),
+                // Jellyfin numbers sidecar subtitles first and shifts the
+                // file's own streams up by as many; ffmpeg (and this
+                // server) number the file's streams from 0.
+                index: i("StreamIndex").unwrap_or_default()
+                    - external_before.get(&m_id).copied().unwrap_or(0),
                 codec: s("Codec"),
                 codec_tag: s("CodecTag"),
                 profile: s("Profile"),
@@ -1485,10 +1494,50 @@ impl OldServer {
         Ok(out)
     }
 
+    /// Per item, Jellyfin's stream index to this server's. Jellyfin numbers
+    /// sidecar subtitles 0..k and the file's own streams from k; this
+    /// server numbers the file's streams as ffmpeg does, from 0, and the
+    /// sidecars after them. Items without sidecars need no entry.
+    async fn stream_index_maps(&self) -> Result<HashMap<JfId, HashMap<i32, i32>>, sqlx::Error> {
+        let mut streams: HashMap<JfId, Vec<(i32, bool)>> = HashMap::new();
+        for row in self
+            .select(
+                "MediaStreamInfos",
+                &["ItemId", "StreamIndex", "IsExternal"],
+                "ORDER BY ItemId, StreamIndex",
+            )
+            .await?
+        {
+            let Some(item) = id(row.try_get("ItemId")?) else {
+                continue;
+            };
+            let Some(index) = row
+                .try_get::<Option<i64>, _>("StreamIndex")
+                .ok()
+                .flatten()
+                .and_then(|n| i32::try_from(n).ok())
+            else {
+                continue;
+            };
+            let external = row
+                .try_get::<Option<i64>, _>("IsExternal")
+                .ok()
+                .flatten()
+                .is_some_and(|v| v != 0);
+            streams.entry(item).or_default().push((index, external));
+        }
+        Ok(streams
+            .into_iter()
+            .filter(|(_, s)| s.iter().any(|(_, ext)| *ext))
+            .map(|(item, s)| (item, map_stream_indexes(&s)))
+            .collect())
+    }
+
     /// `(item, user, custom data key, data)` rows.
     pub(crate) async fn user_data(
         &self,
     ) -> Result<Vec<(JfId, JfId, Option<String>, UserData)>, sqlx::Error> {
+        let index_maps = self.stream_index_maps().await.unwrap_or_default();
         let rows = self
             .select(
                 "UserData",
@@ -1516,11 +1565,18 @@ impl OldServer {
                 continue;
             };
             let likes: Option<bool> = row.try_get("Likes")?;
+            let map = index_maps.get(&item);
             let idx = |c: &str| {
-                row.try_get::<Option<i64>, _>(c)
+                let n = row
+                    .try_get::<Option<i64>, _>(c)
                     .ok()
                     .flatten()
-                    .and_then(|n| i32::try_from(n).ok())
+                    .and_then(|n| i32::try_from(n).ok())?;
+                // -1 is "none"; a stream that no longer exists is dropped.
+                match map {
+                    Some(m) if n >= 0 => m.get(&n).copied(),
+                    _ => Some(n),
+                }
             };
             out.push((
                 item,
@@ -2005,5 +2061,52 @@ mod tests {
             select_list(&schema, "T", "t", &["A", "B"]),
             "t.\"A\" AS \"A\", NULL AS \"B\""
         );
+    }
+}
+
+/// Jellyfin's `(index, external)` streams of one item, in index order, to
+/// this server's numbering: the file's own streams from 0 in their order,
+/// then the sidecars.
+fn map_stream_indexes(streams: &[(i32, bool)]) -> HashMap<i32, i32> {
+    let mut map = HashMap::new();
+    let mut external_before = 0;
+    let mut last_internal = -1;
+    for &(index, external) in streams {
+        if external {
+            external_before += 1;
+        } else {
+            let new = index - external_before;
+            last_internal = last_internal.max(new);
+            map.insert(index, new);
+        }
+    }
+    let mut next = last_internal + 1;
+    for &(index, external) in streams {
+        if external {
+            map.insert(index, next);
+            next += 1;
+        }
+    }
+    map
+}
+
+#[cfg(test)]
+mod stream_index_tests {
+    use super::map_stream_indexes;
+
+    #[test]
+    fn sidecars_move_after_the_files_streams() {
+        // Jellyfin: 0 sidecar srt, 1 video, 2 audio, 3 audio, 4 embedded srt.
+        let m = map_stream_indexes(&[(0, true), (1, false), (2, false), (3, false), (4, false)]);
+        assert_eq!(m[&1], 0);
+        assert_eq!(m[&2], 1);
+        assert_eq!(m[&4], 3);
+        assert_eq!(m[&0], 4);
+    }
+
+    #[test]
+    fn no_sidecars_no_change() {
+        let m = map_stream_indexes(&[(0, false), (1, false)]);
+        assert_eq!((m[&0], m[&1]), (0, 1));
     }
 }
