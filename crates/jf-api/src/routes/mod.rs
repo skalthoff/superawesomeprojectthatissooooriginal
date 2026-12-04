@@ -31,6 +31,7 @@ mod system;
 mod trickplay;
 mod usage_stats;
 mod user_admin;
+pub(crate) mod user_images;
 pub(crate) mod users;
 
 use axum::Router;
@@ -46,6 +47,7 @@ pub fn router() -> Router<AppState> {
         .merge(localization::router())
         .merge(users::router())
         .merge(user_admin::router())
+        .merge(user_images::router())
         .merge(branding::router())
         .merge(items::router())
         .merge(recommend::router())

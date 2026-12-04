@@ -96,6 +96,8 @@ pub struct Options {
 pub struct Report {
     pub users: usize,
     pub users_merged: usize,
+    /// Profile pictures copied over.
+    pub user_images: usize,
     pub sessions: usize,
     pub api_keys: usize,
     pub libraries: usize,
@@ -386,6 +388,28 @@ async fn import_one(
             user_map.insert(u.id, u.id);
             r.users += 1;
         }
+    }
+
+    // Profile pictures live in the old config folder; copy them out. A
+    // merged account keeps the picture it already has.
+    for (old_id, path) in old.user_images().await? {
+        let Some(&uid) = user_map.get(&old_id) else {
+            continue;
+        };
+        if db
+            .user_by_id(uid)
+            .await?
+            .is_none_or(|u| u.image_path.is_some())
+        {
+            continue;
+        }
+        let Some(stored) =
+            translate(&path, src).and_then(|p| copy_image(&p, src, uid, &opts.image_dir))
+        else {
+            continue;
+        };
+        db.set_user_image(uid, Some(&stored)).await?;
+        r.user_images += 1;
     }
 
     let cutoff = opts

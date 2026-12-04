@@ -85,6 +85,7 @@ CREATE TABLE MediaSegments (Id TEXT PRIMARY KEY, EndTicks INTEGER, ItemId TEXT,
 CREATE TABLE TrickplayInfos (ItemId TEXT NOT NULL, Width INTEGER NOT NULL, Bandwidth INTEGER,
   Height INTEGER, Interval INTEGER, ThumbnailCount INTEGER, TileHeight INTEGER, TileWidth INTEGER,
   PRIMARY KEY (ItemId, Width));
+CREATE TABLE ImageInfos (Id INTEGER PRIMARY KEY, LastModified TEXT, Path TEXT, UserId TEXT);
 "#;
 
 // A real Jellyfin hash of "pass" is PBKDF2-SHA512 with 210000 iterations;
@@ -141,6 +142,7 @@ async fn imports_users_libraries_metadata_and_history() {
     touch(&cfg, "root/default/Collections/boxsets.collection", b"");
     // A poster in Jellyfin's own metadata folder.
     touch(&cfg, "metadata/library/ab/alien/poster.jpg", b"jpeg");
+    touch(&cfg, "users/alice/profile.png", b"png");
 
     let movie = JfId::for_item(
         ItemKind::Movie.type_full_name(),
@@ -239,6 +241,11 @@ async fn imports_users_libraries_metadata_and_history() {
             g(person)
         )),
         q(format!("INSERT INTO BaseItemMetadataFields VALUES (6, '{}')", g(movie))),
+        q(format!(
+            "INSERT INTO ImageInfos (LastModified, Path, UserId)
+             VALUES ('2025-06-01 00:00:00', '/config/users/alice/profile.png', '{}')",
+            g(alice)
+        )),
         q(format!(
             "INSERT INTO BaseItemImageInfos VALUES ('{}', '{}', '/config/metadata/library/ab/alien/poster.jpg',
                 0, 1000, 1500, X'4c4b4e', '2024-01-01 00:00:00')",
@@ -628,6 +635,16 @@ async fn imports_users_libraries_metadata_and_history() {
     .unwrap();
     let video = &reports[0].1;
     assert_eq!(video.users, 2);
+    assert_eq!(video.user_images, 1, "alice's profile picture");
+    let pic = db
+        .user_by_id(alice)
+        .await
+        .unwrap()
+        .unwrap()
+        .image_path
+        .unwrap();
+    assert!(pic.starts_with(image_dir.to_str().unwrap()), "{pic}");
+    assert_eq!(std::fs::read(&pic).unwrap(), b"png");
     assert_eq!(
         (video.sessions, video.api_keys, video.libraries),
         (1, 1, 0),

@@ -88,6 +88,7 @@ async fn source(s: &AppState, auth: &Authed, id: JfId, q: &Q) -> ApiResult<Sourc
     let params = StreamParams::from_query(|n| q.str(n).map(str::to_owned));
     let kf = keyframes(s, &path, &info).await;
     let target = params.target(&info, s.transcoder.hardware().encoders, kf.is_some());
+    crate::policy::check_hls(auth, &target)?;
     let layout = plan::layout_for(
         &target,
         &info,

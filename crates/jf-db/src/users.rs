@@ -17,6 +17,9 @@ pub struct User {
     pub created_at: DateTime<Utc>,
     pub last_login_at: Option<DateTime<Utc>>,
     pub last_activity_at: Option<DateTime<Utc>>,
+    /// The profile picture, when one was uploaded or imported.
+    pub image_path: Option<String>,
+    pub image_modified_at: Option<DateTime<Utc>>,
 }
 
 #[derive(FromRow)]
@@ -29,6 +32,8 @@ struct UserRow {
     created_at: String,
     last_login_at: Option<String>,
     last_activity_at: Option<String>,
+    image_path: Option<String>,
+    image_modified_at: Option<String>,
 }
 
 impl TryFrom<UserRow> for User {
@@ -44,12 +49,14 @@ impl TryFrom<UserRow> for User {
             created_at: parse_time(&r.created_at),
             last_login_at: r.last_login_at.as_deref().map(parse_time),
             last_activity_at: r.last_activity_at.as_deref().map(parse_time),
+            image_path: r.image_path,
+            image_modified_at: r.image_modified_at.as_deref().map(parse_time),
         })
     }
 }
 
-const COLUMNS: &str =
-    "id, name, password_hash, policy, configuration, created_at, last_login_at, last_activity_at";
+const COLUMNS: &str = "id, name, password_hash, policy, configuration, created_at, last_login_at, \
+     last_activity_at, image_path, image_modified_at";
 
 fn map_unique(e: sqlx::Error) -> DbError {
     match &e {
@@ -180,6 +187,56 @@ impl Db {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(|(t,)| t).collect())
+    }
+
+    /// Set or clear a user's profile picture; returns the file it replaced.
+    pub async fn set_user_image(&self, id: JfId, path: Option<&str>) -> Result<Option<String>> {
+        let old: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT image_path FROM users WHERE id = ?")
+                .bind(id.to_n())
+                .fetch_optional(&self.pool)
+                .await?;
+        sqlx::query("UPDATE users SET image_path = ?, image_modified_at = ? WHERE id = ?")
+            .bind(path)
+            .bind(path.map(|_| now()))
+            .bind(id.to_n())
+            .execute(&self.pool)
+            .await?;
+        Ok(old.and_then(|(p,)| p))
+    }
+
+    /// The name an admin gave a device, if any.
+    pub async fn device_name(&self, device_id: &str) -> Result<Option<String>> {
+        let row: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT custom_name FROM device_options WHERE device_id = ?")
+                .bind(device_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.and_then(|(n,)| n))
+    }
+
+    /// Every custom device name, by device id.
+    pub async fn device_names(&self) -> Result<std::collections::HashMap<String, String>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT device_id, custom_name FROM device_options WHERE custom_name IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Name a device; an empty or missing name clears it.
+    pub async fn set_device_name(&self, device_id: &str, name: Option<&str>) -> Result<()> {
+        let name = name.map(str::trim).filter(|n| !n.is_empty());
+        sqlx::query(
+            "INSERT INTO device_options (device_id, custom_name) VALUES (?, ?)
+             ON CONFLICT(device_id) DO UPDATE SET custom_name = excluded.custom_name",
+        )
+        .bind(device_id)
+        .bind(name)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn record_login(&self, id: JfId) -> Result<()> {

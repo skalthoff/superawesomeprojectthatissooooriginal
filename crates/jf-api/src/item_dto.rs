@@ -637,6 +637,7 @@ pub async fn item_dtos(
         }
         out.push(v);
     }
+    crate::policy::apply_to_dtos(state, user, items, &mut out).await?;
     Ok(out)
 }
 

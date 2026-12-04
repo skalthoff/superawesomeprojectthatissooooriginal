@@ -259,8 +259,8 @@ async fn prescan(config: &Config, sources: &[Source]) -> anyhow::Result<()> {
 fn print_report(label: &str, r: &Report) {
     println!("== {label} ==");
     println!(
-        "users: {} new, {} merged into an existing account",
-        r.users, r.users_merged
+        "users: {} new, {} merged into an existing account, {} profile pictures",
+        r.users, r.users_merged, r.user_images
     );
     println!(
         "signed-in devices: {} ({} unused for too long, left behind), API keys: {}",

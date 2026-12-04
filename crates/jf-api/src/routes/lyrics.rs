@@ -135,8 +135,10 @@ async fn lyrics(
     find(&s, &item).await?.map(Json).ok_or(ApiError::NotFound)
 }
 
+/// Upstream's `LyricManagement` policy: admins, or users allowed to
+/// manage lyrics.
 fn require_admin(auth: &Authed) -> ApiResult<()> {
-    if auth.is_admin() {
+    if auth.is_admin() || crate::policy::allows(auth, "EnableLyricManagement") {
         Ok(())
     } else {
         Err(ApiError::Forbidden)

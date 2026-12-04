@@ -703,6 +703,30 @@ impl OldServer {
         Ok(out)
     }
 
+    /// Profile pictures: the user and the file as the old server saw it.
+    pub(crate) async fn user_images(&self) -> Result<Vec<(JfId, String)>, sqlx::Error> {
+        let mut out = Vec::new();
+        for row in self
+            .select(
+                "ImageInfos",
+                &["UserId", "Path"],
+                "WHERE UserId IS NOT NULL",
+            )
+            .await?
+        {
+            let (Some(u), Some(p)) = (
+                id(row.try_get("UserId")?),
+                row.try_get::<Option<String>, _>("Path")?,
+            ) else {
+                continue;
+            };
+            if !p.is_empty() {
+                out.push((u, p));
+            }
+        }
+        Ok(out)
+    }
+
     /// Logged-in devices, most recently active first.
     pub(crate) async fn sessions(&self) -> Result<Vec<ImportedSession>, sqlx::Error> {
         let rows = self

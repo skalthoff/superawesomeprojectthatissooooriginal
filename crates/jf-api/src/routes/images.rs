@@ -159,6 +159,12 @@ async fn serve(state: &AppState, id: JfId, kind: &str, index: i64, q: &Q) -> Api
         .into_iter()
         .find(|i| i.image_type == kind && i.idx == index)
         .ok_or(ApiError::NotFound)?;
+    serve_image(state, img, q).await
+}
+
+/// Send a stored image, resized to what the query asks for. User profile
+/// pictures come through here too.
+pub(crate) async fn serve_image(state: &AppState, img: StoredImage, q: &Q) -> ApiResult<Response> {
     let want = Want::from_query(q);
     let cache_root = state.config.cache_dir.join("images");
     let png = mime_of(&img.path) == "image/png";

@@ -47,6 +47,7 @@ async fn playback_info(
     body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
     let profiles = crate::routes::subtitles::profiles_from_body(&body);
+    crate::policy::require_playback(&auth)?;
     let v = viewer(&auth, q.id("UserId")?)?;
     let item = visible_item(&s, &v, id).await?;
     if item.kind.media_type().is_none() {
@@ -78,6 +79,7 @@ async fn playback_info(
     );
     let mut ask = crate::routes::hls::PlaybackAsk::parse(&body, &q);
     ask.request.max_height = max_streaming_height(&auth);
+    crate::policy::limit_video_playback(&auth, &mut ask.request);
     for src in &mut sources {
         let sid = src["Id"].as_str().unwrap_or_default().to_owned();
         let container = src["Container"].as_str().unwrap_or("mkv").to_owned();
@@ -161,6 +163,7 @@ async fn playback_info(
             hls,
         );
     }
+    crate::policy::mark_sources(&auth, is_audio, &mut sources);
     Ok(Json(json!({
         "MediaSources": sources,
         "PlaySessionId": play_session,
@@ -289,6 +292,7 @@ async fn video_file(
     if !(file == "stream" || file.starts_with("stream.")) {
         return Err(ApiError::NotFound);
     }
+    crate::policy::require_playback(&auth)?;
     let v = viewer(&auth, None)?;
     let path = source_path(&s, &v, id, &q).await?;
     serve_file(path, req, false).await
@@ -301,6 +305,7 @@ async fn download(
     q: Q,
     req: Request,
 ) -> ApiResult<Response> {
+    crate::policy::require_download(&auth)?;
     let v = viewer(&auth, None)?;
     let path = source_path(&s, &v, id, &q).await?;
     serve_file(path, req, true).await
