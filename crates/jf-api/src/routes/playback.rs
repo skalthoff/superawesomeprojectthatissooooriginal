@@ -78,6 +78,13 @@ async fn playback_info(
     );
     let mut ask = crate::routes::hls::PlaybackAsk::parse(&body, &q);
     ask.request.max_height = max_streaming_height(&auth);
+    // Jellyfin Web names the browser as its device; Firefox's MSE
+    // ignores mp4 edit lists.
+    ask.request.ignores_edit_lists = auth
+        .client
+        .device
+        .as_deref()
+        .is_some_and(|d| d.to_ascii_lowercase().contains("firefox"));
     for src in &mut sources {
         let sid = src["Id"].as_str().unwrap_or_default().to_owned();
         let container = src["Container"].as_str().unwrap_or("mkv").to_owned();

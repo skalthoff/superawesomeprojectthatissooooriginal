@@ -347,6 +347,7 @@ impl PlaybackAsk {
                 always_burn_in_when_transcoding: flag("AlwaysBurnInSubtitleWhenTranscoding", false),
                 // The user's setting, filled in by the caller.
                 max_height: None,
+                ignores_edit_lists: false,
             },
             start_ticks: int("StartTimeTicks"),
         }
