@@ -81,10 +81,18 @@ async fn list(
         name_less_than: q.str("NameLessThan").map(str::to_owned),
         name_starts_with_or_greater: q.str("NameStartsWithOrGreater").map(str::to_owned),
         ids: q.ids("Ids"),
-        linked: Some(LinkedFilter {
-            link_types,
-            library_ids: scope(s, &v, q).await?,
-        }),
+        linked: Some(
+            source_filters(
+                s,
+                q,
+                LinkedFilter {
+                    link_types,
+                    library_ids: scope(s, &v, q).await?,
+                    ..LinkedFilter::default()
+                },
+            )
+            .await?,
+        ),
         user_id: v.user,
         is_favorite: favourite,
         sort,
@@ -101,6 +109,50 @@ async fn list(
         "TotalRecordCount": total,
         "StartIndex": query.start_index,
     })))
+}
+
+/// Genre, studio, person and rating filters on `/Artists` narrow the
+/// tracks and albums the artists are credited on, as upstream does.
+async fn source_filters(s: &AppState, q: &Q, mut f: LinkedFilter) -> ApiResult<LinkedFilter> {
+    for id in q.ids("GenreIds") {
+        match s.db.item(id).await? {
+            // Music genres are stored items that tracks link to.
+            Some(g) if g.kind == ItemKind::MusicGenre => f.source_genre_ids.push(g.id),
+            _ => {
+                if let Some((ItemKind::Genre, name)) = crate::routes::names::lookup(s, id).await? {
+                    f.source_genres.push(name);
+                }
+            }
+        }
+    }
+    f.source_genres.extend(q.list("Genres"));
+    for id in q.ids("StudioIds") {
+        if let Some((ItemKind::Studio, name)) = crate::routes::names::lookup(s, id).await? {
+            f.source_studios.push(name);
+        }
+    }
+    f.source_studios.extend(q.list("Studios"));
+    for id in q.ids("PersonIds") {
+        if let Some((ItemKind::Person, name)) = crate::routes::names::lookup(s, id).await? {
+            f.source_people.push(name);
+        }
+    }
+    f.source_people.extend(q.list("Person"));
+    f.source_person_types = q.list("PersonTypes");
+    f.source_min_community_rating = q.int("MinCommunityRating");
+    // Ids that name nothing match nothing, rather than everything.
+    let asked = !q.ids("GenreIds").is_empty()
+        || !q.ids("StudioIds").is_empty()
+        || !q.ids("PersonIds").is_empty();
+    if asked
+        && f.source_genre_ids.is_empty()
+        && f.source_genres.is_empty()
+        && f.source_studios.is_empty()
+        && f.source_people.is_empty()
+    {
+        f.library_ids = Some(Vec::new());
+    }
+    Ok(f)
 }
 
 /// `/Artists`: everyone credited on a track or album.
