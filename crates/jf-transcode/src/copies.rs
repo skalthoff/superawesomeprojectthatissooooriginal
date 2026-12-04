@@ -257,10 +257,23 @@ impl crate::Transcoder {
         if let Some(dir) = out.parent() {
             tokio::fs::create_dir_all(dir).await?;
         }
+        let gpu = self.hardware().accel.is_some();
         let mut tier = self.tier_for(spec);
+        if gpu && !tier.uses_gpu() {
+            // A download is never worth a CPU encode on a machine with a
+            // GPU: that is what live playback falls back to.
+            return Err(crate::TranscodeError::Failed(
+                "the GPU can't encode this copy".into(),
+            ));
+        }
         loop {
             let started = std::time::Instant::now();
             let result = {
+                // Leave room on the GPU for people watching: wait while
+                // fewer than two slots are free.
+                while tier.uses_gpu() && self.gpu_free() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
                 let _slot = self.slot(tier).await;
                 tracing::info!(
                     input = %spec.input.display(),
@@ -293,7 +306,8 @@ impl crate::Transcoder {
                     let _ = tokio::fs::remove_file(&part).await;
                     let next = match tier {
                         Tier::Gpu(a) => Some(Tier::CpuDecode(a)),
-                        Tier::CpuDecode(Accel::Qsv | Accel::Vaapi) => Some(Tier::Cpu),
+                        Tier::CpuDecode(Accel::Qsv | Accel::Vaapi) if !gpu => Some(Tier::Cpu),
+                        Tier::CpuDecode(_) => None,
                         Tier::Cpu => None,
                     };
                     tracing::warn!(

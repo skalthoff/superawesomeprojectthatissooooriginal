@@ -237,6 +237,11 @@ impl Transcoder {
         self.preferred_tier(spec, &st)
     }
 
+    /// Free GPU slots right now.
+    pub(crate) fn gpu_free(&self) -> usize {
+        self.inner.gpu.available_permits()
+    }
+
     /// A GPU or CPU slot for `tier`, shared with streaming encodes.
     pub(crate) async fn slot(&self, tier: Tier) -> Option<OwnedSemaphorePermit> {
         self.acquire(tier).await
