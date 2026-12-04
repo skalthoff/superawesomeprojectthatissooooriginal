@@ -390,6 +390,64 @@ async fn image_effects_and_by_name_urls() {
     let conf = h.get("/System/Configuration").await;
     assert_eq!(conf["ContentTypes"], json!([]));
 
+    // Identify and the image picker answer in Jellyfin's shapes even with
+    // no metadata services configured.
+    let (st, v) = h
+        .call(
+            "POST",
+            "/Items/RemoteSearch/Movie",
+            Some(json!({"SearchInfo": {"Name": "Alien", "Year": 1979, "ProviderIds": {"Tmdb": null}}, "ItemId": id})),
+        )
+        .await;
+    assert_eq!((st, v), (StatusCode::OK, json!([])));
+    let (st, _) = h
+        .call("POST", "/Items/RemoteSearch/Game", Some(json!({})))
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let v = h
+        .get(&format!(
+            "/Items/{id}/RemoteImages?type=Primary&startIndex=0&limit=30"
+        ))
+        .await;
+    assert_eq!(
+        v,
+        json!({"Images": [], "TotalRecordCount": 0, "Providers": []})
+    );
+    assert_eq!(
+        h.get(&format!("/Items/{id}/RemoteImages/Providers")).await,
+        json!([])
+    );
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Items/RemoteSearch/Apply/{id}?replaceAllImages=false"),
+            Some(json!({"Name": "Alien", "ProviderIds": {"Tmdb": "348"}})),
+        )
+        .await;
+    // The ids are kept even with no service to look them up in.
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let item = h
+        .get(&format!("/Users/{}/Items/{id}?Fields=ProviderIds", h.user))
+        .await;
+    assert_eq!(item["ProviderIds"]["Tmdb"], "348");
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Items/{id}/RemoteImages/Download?type=Primary"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // Refresh with images off is accepted.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Items/{id}/Refresh?metadataRefreshMode=FullRefresh&imageRefreshMode=None&replaceAllMetadata=true&replaceAllImages=false"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
     // By name: no studio images here (404, routed), and a person with no
     // photo is the same.
     for uri in [

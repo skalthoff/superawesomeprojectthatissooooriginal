@@ -18,10 +18,12 @@ mod local;
 mod recommend;
 
 pub use recommend::{RecommendError, Recommender};
+pub mod identify;
 pub mod music;
 mod remote;
 
-pub use remote::RemoteCounts;
+pub use identify::{ProvidedImage, SearchInfo, SearchKind, SearchResult, image_providers};
+pub use remote::{ImagePolicy, RemoteCounts};
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -59,7 +61,7 @@ pub enum RefreshError {
 /// rest for the next refresh.
 const REMOTE_PASS_BUDGET: Duration = Duration::from_secs(20 * 60);
 
-fn pass_error(e: remote::PassError) -> RefreshError {
+pub(crate) fn pass_error(e: remote::PassError) -> RefreshError {
     match e {
         remote::PassError::Db(e) => RefreshError::Db(e),
         remote::PassError::Unauthorized => RefreshError::Unauthorized,
@@ -182,6 +184,20 @@ impl Refresher {
         ids: &[JfId],
         mode: RemoteMode,
     ) -> Result<Option<RemoteCounts>, RefreshError> {
+        self.refresh_items_remote_with(ids, mode, ImagePolicy::FillMissing)
+            .await
+    }
+
+    /// [`Self::refresh_items_remote`], choosing what happens to artwork.
+    ///
+    /// # Errors
+    /// If the database fails or a provider refuses its credentials.
+    pub async fn refresh_items_remote_with(
+        &self,
+        ids: &[JfId],
+        mode: RemoteMode,
+        images: ImagePolicy,
+    ) -> Result<Option<RemoteCounts>, RefreshError> {
         let Some(providers) = &self.providers else {
             return Ok(None);
         };
@@ -191,13 +207,14 @@ impl Refresher {
                 targets.push(t);
             }
         }
-        let remote = self.remote(providers, mode).await?;
+        let mut remote = self.remote(providers, mode).await?;
+        remote.images = images;
         let mut counts = RemoteCounts::default();
         remote.run(targets, &mut counts).await.map_err(pass_error)?;
         Ok(Some(counts))
     }
 
-    async fn remote<'a>(
+    pub(crate) async fn remote<'a>(
         &'a self,
         providers: &'a Providers,
         mode: RemoteMode,
@@ -211,6 +228,7 @@ impl Refresher {
                 &settings.metadata_country_code,
             ),
             mode,
+            images: remote::ImagePolicy::FillMissing,
             deadline: None,
         })
     }

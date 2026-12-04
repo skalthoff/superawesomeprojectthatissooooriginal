@@ -290,8 +290,16 @@ async fn media_updated(State(s): State<AppState>, _: Admin) -> StatusCode {
 
 /// "Refresh metadata" on one item. A library rescans; anything else is
 /// looked up again online, with what is inside it (a series' seasons and
-/// episodes). `ReplaceAllMetadata` overwrites every unlocked field;
-/// otherwise only missing fields are filled. Runs in the background.
+/// episodes). Runs in the background.
+///
+/// Jellyfin Web's dialog sends `MetadataRefreshMode` and
+/// `ImageRefreshMode` (`None`, `ValidationOnly`, `Default`,
+/// `FullRefresh`) with `ReplaceAllMetadata` and `ReplaceAllImages`:
+/// - metadata: `ReplaceAllMetadata` overwrites every unlocked field;
+///   otherwise only missing fields are filled.
+/// - images: `None`/`ValidationOnly` leave artwork alone; `FullRefresh`
+///   with `ReplaceAllImages` drops downloaded, imported and uploaded art
+///   and fetches a fresh set; otherwise missing types are filled.
 async fn refresh_item(
     State(s): State<AppState>,
     _: Admin,
@@ -303,19 +311,29 @@ async fn refresh_item(
         spawn_refresh(&s, item.id);
         return Ok(StatusCode::NO_CONTENT);
     }
-    // "None" and "ValidationOnly" don't ask for new metadata.
-    if matches!(
-        q.str("MetadataRefreshMode")
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("none" | "validationonly")
-    ) {
+    let mode_of = |name: &str| {
+        q.str(name)
+            .map_or_else(|| "default".to_owned(), str::to_ascii_lowercase)
+    };
+    let metadata_mode = mode_of("MetadataRefreshMode");
+    let image_mode = mode_of("ImageRefreshMode");
+    let passive = |m: &str| m == "none" || m == "validationonly";
+    let regenerate_trickplay = q.bool("RegenerateTrickplay").unwrap_or(false);
+    // Neither asks for anything new.
+    if passive(&metadata_mode) && passive(&image_mode) && !regenerate_trickplay {
         return Ok(StatusCode::NO_CONTENT);
     }
-    let mode = if q.bool("ReplaceAllMetadata").unwrap_or(false) {
+    let mode = if !passive(&metadata_mode) && q.bool("ReplaceAllMetadata").unwrap_or(false) {
         jf_db::RemoteMode::ReplaceAll
     } else {
         jf_db::RemoteMode::FillMissing
+    };
+    let images = if passive(&image_mode) {
+        jf_service::ImagePolicy::Skip
+    } else if image_mode == "fullrefresh" && q.bool("ReplaceAllImages").unwrap_or(false) {
+        jf_service::ImagePolicy::ReplaceAll
+    } else {
+        jf_service::ImagePolicy::FillMissing
     };
     let mut ids = vec![item.id];
     if item.is_folder {
@@ -328,9 +346,27 @@ async fn refresh_item(
             .await?;
         ids.extend(inside.into_iter().map(|i| i.id));
     }
+    if regenerate_trickplay {
+        // Drop the tiles (the generator would otherwise reuse them) and
+        // queue the videos again.
+        s.db.forget_trickplay(&ids).await?;
+        let root = s.config.trickplay_dir();
+        for id in &ids {
+            let dir = jf_trickplay::item_dir(&root, *id);
+            if let Err(e) = tokio::fs::remove_dir_all(&dir).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(dir = %dir.display(), error = %e, "removing trickplay tiles");
+            }
+        }
+        s.trickplay.trigger();
+    }
+    if passive(&metadata_mode) && passive(&image_mode) {
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let (r, hub, lib) = (s.refresher.clone(), s.hub.clone(), item.library_id);
     tokio::spawn(async move {
-        match r.refresh_items_remote(&ids, mode).await {
+        match r.refresh_items_remote_with(&ids, mode, images).await {
             Ok(Some(counts)) => {
                 if let Some(lib) = lib {
                     hub.library_changed(lib, &[], &counts.updated_ids, &[])
