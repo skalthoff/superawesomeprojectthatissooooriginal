@@ -2,8 +2,6 @@
 //! scheduled tasks, item editing and deletion, and the plugin/log pages
 //! this server has nothing to show on.
 
-use std::sync::OnceLock;
-
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
@@ -22,8 +20,6 @@ use crate::state::AppState;
 
 pub fn router() -> Router<AppState> {
     let empty_list = || async { Json(json!([])) };
-    let empty_page =
-        || async { Json(json!({ "Items": [], "TotalRecordCount": 0, "StartIndex": 0 })) };
     Router::new()
         .route("/auth/keys", get(api_keys).post(create_api_key))
         .route("/auth/keys/{key}", delete(delete_api_key))
@@ -40,6 +36,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/scheduledtasks", get(tasks))
         .route("/scheduledtasks/{id}", get(task))
+        .route("/scheduledtasks/{id}/triggers", post(set_triggers))
         .route(
             "/scheduledtasks/running/{id}",
             post(run_task).delete(stop_task),
@@ -48,8 +45,12 @@ pub fn router() -> Router<AppState> {
         .route("/plugins", get(empty_list))
         .route("/packages", get(empty_list))
         .route("/repositories", get(empty_list))
-        .route("/system/logs", get(empty_list))
-        .route("/system/activitylog/entries", get(empty_page))
+        .route("/system/logs", get(crate::routes::logs::list_logs))
+        .route("/system/logs/log", get(crate::routes::logs::read_log))
+        .route(
+            "/system/activitylog/entries",
+            get(crate::routes::logs::activity_entries),
+        )
 }
 
 // ---------------------------------------------------------------- API keys
@@ -401,76 +402,13 @@ async fn set_named_config(
 
 // --------------------------------------------------------- Scheduled tasks
 
-/// The scan task's id.
-fn scan_task_id() -> &'static str {
-    static ID: OnceLock<String> = OnceLock::new();
-    ID.get_or_init(|| JfId::for_item("", "RefreshMediaLibraryTask", false).to_n())
-}
-
-/// The trickplay task's id.
-fn trickplay_task_id() -> &'static str {
-    static ID: OnceLock<String> = OnceLock::new();
-    ID.get_or_init(|| JfId::for_item("", "TrickplayImagesTask", false).to_n())
-}
-
-/// The task that moves tile sets to where their library keeps them.
-fn trickplay_move_task_id() -> &'static str {
-    static ID: OnceLock<String> = OnceLock::new();
-    ID.get_or_init(|| JfId::for_item("", "TrickplayMoveImagesTask", false).to_n())
-}
-
-fn trickplay_move_task(s: &AppState) -> Value {
-    json!({
-        "Name": "Migrate Trickplay Image Location",
-        "State": if s.trickplay.moving() { "Running" } else { "Idle" },
-        "Id": trickplay_move_task_id(),
-        "Key": "MoveTrickplayImages",
-        "Category": "Library",
-        "Description": "Move trickplay files according to the library settings.",
-        "IsHidden": false,
-        "Triggers": [],
-    })
-}
-
-fn scan_task(s: &AppState) -> Value {
-    let running = s.refresher.any_running();
-    json!({
-        "Name": "Scan Media Library",
-        "State": if running { "Running" } else { "Idle" },
-        "Id": scan_task_id(),
-        "Key": "RefreshLibrary",
-        "Category": "Library",
-        "Description": "Scans your media library for new files and refreshes metadata.",
-        "IsHidden": false,
-        "Triggers": [],
-    })
-}
-
-fn trickplay_task(s: &AppState) -> Value {
-    let p = s.trickplay.progress();
-    let mut t = json!({
-        "Name": "Generate Trickplay Images",
-        "State": if p.running { "Running" } else { "Idle" },
-        "Id": trickplay_task_id(),
-        "Key": "RefreshTrickplayImages",
-        "Category": "Library",
-        "Description": "Creates trickplay previews for videos in enabled libraries.",
-        "IsHidden": false,
-        "Triggers": [],
-    });
-    if let Some(pct) = p.percent {
-        t["CurrentProgressPercentage"] = pct.into();
+/// `GET /ScheduledTasks`. Every task here is visible and enabled, so
+/// `IsHidden=true` or `IsEnabled=false` match none.
+async fn tasks(State(s): State<AppState>, _: Admin, q: Q) -> Json<Value> {
+    if q.bool("IsHidden") == Some(true) || q.bool("IsEnabled") == Some(false) {
+        return Json(json!([]));
     }
-    t
-}
-
-/// The tasks the dashboard can run here.
-pub(crate) fn task_list(s: &AppState) -> Value {
-    json!([scan_task(s), trickplay_task(s), trickplay_move_task(s)])
-}
-
-async fn tasks(State(s): State<AppState>, _: Admin) -> Json<Value> {
-    Json(task_list(&s))
+    Json(Value::Array(s.tasks.infos(&s).await))
 }
 
 async fn task(
@@ -478,15 +416,11 @@ async fn task(
     _: Admin,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    if id == scan_task_id() {
-        Ok(Json(scan_task(&s)))
-    } else if id == trickplay_task_id() {
-        Ok(Json(trickplay_task(&s)))
-    } else if id == trickplay_move_task_id() {
-        Ok(Json(trickplay_move_task(&s)))
-    } else {
-        Err(ApiError::NotFound)
-    }
+    s.tasks
+        .info_by_id(&s, &id)
+        .await
+        .map(Json)
+        .ok_or(ApiError::NotFound)
 }
 
 async fn run_task(
@@ -494,24 +428,11 @@ async fn run_task(
     _: Admin,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    if id == scan_task_id() {
-        let r = s.refresher.clone();
-        tokio::spawn(async move {
-            r.refresh_all().await;
-        });
-    } else if id == trickplay_task_id() {
-        s.trickplay.trigger();
-    } else if id == trickplay_move_task_id() {
-        let w = s.trickplay.clone();
-        tokio::spawn(async move {
-            if let Err(e) = w.move_pass().await {
-                tracing::warn!(error = %e, "moving trickplay tiles failed");
-            }
-        });
+    if s.tasks.start_by_id(&s, &id) {
+        Ok(StatusCode::NO_CONTENT)
     } else {
-        return Err(ApiError::NotFound);
+        Err(ApiError::NotFound)
     }
-    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn stop_task(
@@ -519,13 +440,35 @@ async fn stop_task(
     _: Admin,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    if id == trickplay_task_id() {
-        s.trickplay.stop();
-    } else if id != scan_task_id() && id != trickplay_move_task_id() {
-        return Err(ApiError::NotFound);
+    if s.tasks.stop_by_id(&s, &id) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound)
     }
-    // A scan finishes its current library; there's no cancel yet.
-    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /ScheduledTasks/{id}/Triggers`: replace a task's triggers.
+async fn set_triggers(
+    State(s): State<AppState>,
+    _: Admin,
+    Path(id): Path<String>,
+    Json(body): Json<Vec<crate::tasks::Trigger>>,
+) -> ApiResult<StatusCode> {
+    if s.tasks.replace_triggers(&s, &id, body).await {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+/// A whole-number `ServerConfiguration` value (stored, else the default).
+pub(crate) async fn server_setting_i64(s: &AppState, key: &str, default: i64) -> i64 {
+    let stored = s.db.config_document("server").await.ok().flatten();
+    stored
+        .as_ref()
+        .and_then(|v| v.get(key))
+        .and_then(Value::as_i64)
+        .unwrap_or(default)
 }
 
 // ------------------------------------------------------------------- Items

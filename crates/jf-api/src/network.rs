@@ -71,6 +71,28 @@ pub async fn enforce_remote_access(
     next.run(req).await
 }
 
+/// The caller's address (behind trusted proxies), for the activity log.
+/// `None` for in-process calls (tests).
+pub struct ClientIp(pub Option<String>);
+
+impl axum::extract::FromRequestParts<crate::state::AppState> for ClientIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &crate::state::AppState,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|c| {
+                    client_ip(c.0.ip(), &parts.headers, &state.config.known_proxies).to_string()
+                }),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

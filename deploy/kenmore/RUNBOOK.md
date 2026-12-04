@@ -180,7 +180,9 @@ docker compose ps                       # STATUS should become "(healthy)"
 
 The import uses the prescan and then deletes it (its libraries are now in
 the real database). The server's first scan skips probing for imported items.
-Watch it with `docker compose logs -f jellyfin-rs`.
+Watch it with `docker compose logs -f jellyfin-rs`. The same log also goes
+to daily files in `/data/log` (Dashboard > Logs), and the old servers'
+activity log is carried over (Dashboard > Activity).
 
 **T3. Try it.** Open `http://kenmore:8098` and sign in with an existing
 account and password. Then check:

@@ -25,3 +25,15 @@ note = "output hint; safe to ignore"
 [item."* ?EnableUserData"]
 status = "dropped"
 note = "output hint; safe to ignore"
+
+# "UserDeleted" is also an activity log type (jf-api/src/activity.rs), which
+# the literal check can't tell from the socket message; that isn't sent yet.
+[item."SessionMessageType.UserDeleted"]
+status = "missing"
+note = "only the activity log type exists; the socket message isn't sent"
+
+# Cancelling is a flag the running task checks, so the handler neither
+# awaits nor returns more than 204, which the stub heuristic flags.
+[item."DELETE /ScheduledTasks/Running/{taskId}"]
+status = "implemented"
+note = "sets the running task's cancel flag (jf-api tasks.rs stop_by_id)"

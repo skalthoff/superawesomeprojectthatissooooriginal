@@ -98,6 +98,8 @@ pub struct Report {
     pub users_merged: usize,
     pub sessions: usize,
     pub api_keys: usize,
+    /// Dashboard activity log entries carried over.
+    pub activity_log: usize,
     pub libraries: usize,
     pub items_matched: usize,
     pub items_unmatched: usize,
@@ -315,6 +317,12 @@ async fn import_libraries(
             if l.paths != lib.paths {
                 db.update_library_paths(lib.id, &lib.paths).await?;
             }
+            // A prescan made it without the old server's settings.
+            if l.options.as_object().is_none_or(serde_json::Map::is_empty)
+                && lib.options.as_object().is_some_and(|o| !o.is_empty())
+            {
+                db.update_library_options(lib.id, &lib.options).await?;
+            }
             l.name.clone()
         } else {
             let name = if existing
@@ -330,7 +338,7 @@ async fn import_libraries(
                 &name,
                 lib.collection_type.as_deref(),
                 &lib.paths,
-                &json!({}),
+                &lib.options,
             )
             .await?;
             created += 1;
@@ -409,6 +417,14 @@ async fn import_one(
     for (token, name, created) in old.api_keys().await? {
         if db.import_api_key(&token, &name, created).await? {
             r.api_keys += 1;
+        }
+    }
+
+    for mut a in old.activity_log().await? {
+        // Entries about a user who was merged into another point at them.
+        a.user_id = a.user_id.map(|u| user_map.get(&u).copied().unwrap_or(u));
+        if db.import_activity(&a).await? {
+            r.activity_log += 1;
         }
     }
 
