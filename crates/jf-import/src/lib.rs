@@ -317,6 +317,12 @@ async fn import_libraries(
             if l.paths != lib.paths {
                 db.update_library_paths(lib.id, &lib.paths).await?;
             }
+            // A prescan made it without the old server's settings.
+            if l.options.as_object().is_none_or(serde_json::Map::is_empty)
+                && lib.options.as_object().is_some_and(|o| !o.is_empty())
+            {
+                db.update_library_options(lib.id, &lib.options).await?;
+            }
             l.name.clone()
         } else {
             let name = if existing
@@ -332,7 +338,7 @@ async fn import_libraries(
                 &name,
                 lib.collection_type.as_deref(),
                 &lib.paths,
-                &json!({}),
+                &lib.options,
             )
             .await?;
             created += 1;

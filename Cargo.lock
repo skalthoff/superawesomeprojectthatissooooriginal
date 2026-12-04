@@ -1468,6 +1468,7 @@ dependencies = [
  "jf-trickplay",
  "jf-webhook",
  "pbkdf2",
+ "quick-xml",
  "serde_json",
  "sha2",
  "sqlx",

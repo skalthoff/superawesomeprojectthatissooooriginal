@@ -128,7 +128,7 @@ async fn imports_users_libraries_metadata_and_history() {
         &cfg,
         "root/default/Movies/options.xml",
         format!(
-            "<?xml version=\"1.0\"?>\n<LibraryOptions>\n  <PathInfos>\n    <MediaPathInfo>\n      <Path>{}</Path>\n    </MediaPathInfo>\n  </PathInfos>\n</LibraryOptions>\n",
+            "<?xml version=\"1.0\"?>\n<LibraryOptions>\n  <EnableLUFSScan>false</EnableLUFSScan>\n  <PathInfos>\n    <MediaPathInfo>\n      <Path>{}</Path>\n    </MediaPathInfo>\n  </PathInfos>\n</LibraryOptions>\n",
             media.join("movies").display()
         )
         .as_bytes(),
@@ -653,6 +653,11 @@ async fn imports_users_libraries_metadata_and_history() {
         Some("IP address: 10.0.0.2")
     );
     assert_eq!(db.libraries().await.unwrap().len(), 2);
+    assert_eq!(
+        db.library(movies_lib).await.unwrap().unwrap().options,
+        serde_json::json!({ "EnableLUFSScan": false }),
+        "library settings come across"
+    );
     assert!(
         db.item(late).await.unwrap().is_some(),
         "rescanned at import"

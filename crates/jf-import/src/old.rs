@@ -36,6 +36,10 @@ pub(crate) struct OldLibrary {
     pub name: String,
     pub collection_type: Option<String>,
     pub paths: Vec<String>,
+    /// The library's settings from `options.xml`, as `LibraryOptions` JSON
+    /// (scalar settings and string lists; `PathInfos` and `TypeOptions`
+    /// left out). Empty when there's no file.
+    pub options: Value,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +216,79 @@ type Obj = Map<String, Value>;
 type PrefMaps = (Obj, Obj);
 /// A display preference key and the top-level and custom fields to set.
 type PrefUpdate = ((JfId, String, String), Obj, Obj);
+
+/// `LibraryOptions` JSON from a library's `options.xml`: elements holding
+/// text become booleans, numbers or strings, and elements holding only
+/// `<string>` children become string lists. Nested settings (`PathInfos`,
+/// `TypeOptions`) and empty elements are left out, so defaults apply.
+pub(crate) fn library_options(xml: &str) -> Value {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut out = Map::new();
+    // Depth 1 is <LibraryOptions>, 2 a setting, 3 a list entry.
+    let mut depth = 0usize;
+    let mut key: Option<String> = None;
+    let mut text = String::new();
+    let mut list: Vec<Value> = Vec::new();
+    let mut nested = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                depth += 1;
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                match depth {
+                    2 => {
+                        key = Some(name);
+                        text.clear();
+                        list.clear();
+                        nested = false;
+                    }
+                    3 if name == "string" => text.clear(),
+                    d if d >= 3 => nested = true,
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if let Ok(t) = t.unescape() {
+                    text.push_str(&t);
+                }
+            }
+            Ok(Event::End(_)) => {
+                match depth {
+                    3 if !nested => list.push(Value::String(text.trim().to_owned())),
+                    2 => {
+                        if let Some(k) = key.take()
+                            && !nested
+                        {
+                            let t = text.trim();
+                            let v = if !list.is_empty() {
+                                Some(Value::Array(std::mem::take(&mut list)))
+                            } else if t.eq_ignore_ascii_case("true") {
+                                Some(Value::Bool(true))
+                            } else if t.eq_ignore_ascii_case("false") {
+                                Some(Value::Bool(false))
+                            } else if let Ok(n) = t.parse::<i64>() {
+                                Some(Value::from(n))
+                            } else if t.is_empty() {
+                                None
+                            } else {
+                                Some(Value::String(t.to_owned()))
+                            };
+                            if let Some(v) = v {
+                                out.insert(k, v);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    Value::Object(out)
+}
 
 fn id(s: Option<String>) -> Option<JfId> {
     s.and_then(|s| s.parse().ok())
@@ -876,7 +953,9 @@ impl OldServer {
             }
             // Newer releases keep the folders in options.xml (PathInfos)
             // rather than, or as well as, .mblink shortcut files.
-            if let Ok(x) = std::fs::read_to_string(dir.join("options.xml"))
+            let xml = std::fs::read_to_string(dir.join("options.xml")).ok();
+            let options = xml.as_deref().map_or_else(|| json!({}), library_options);
+            if let Some(x) = xml
                 && let Some(infos) = x
                     .find("<PathInfos>")
                     .and_then(|a| Some(&x[a..a + x[a..].find("</PathInfos>")?]))
@@ -908,6 +987,7 @@ impl OldServer {
                 name,
                 collection_type: collection_type.filter(|c| c != "mixed"),
                 paths,
+                options,
             });
         }
         Ok(out)
@@ -1826,6 +1906,37 @@ fn container_for(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_options_from_xml() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<LibraryOptions xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <Enabled>true</Enabled>
+  <EnableTrickplayImageExtraction>false</EnableTrickplayImageExtraction>
+  <AutomaticRefreshIntervalDays>30</AutomaticRefreshIntervalDays>
+  <SeasonZeroDisplayName>Specials &amp; Extras</SeasonZeroDisplayName>
+  <SubtitleDownloadLanguages>
+    <string>eng</string>
+    <string>spa</string>
+  </SubtitleDownloadLanguages>
+  <DisabledLyricFetchers />
+  <PathInfos>
+    <MediaPathInfo><Path>/data/movies</Path></MediaPathInfo>
+  </PathInfos>
+  <TypeOptions><TypeOptions><Type>Movie</Type></TypeOptions></TypeOptions>
+</LibraryOptions>"#;
+        let o = library_options(xml);
+        assert_eq!(
+            o,
+            json!({
+                "Enabled": true,
+                "EnableTrickplayImageExtraction": false,
+                "AutomaticRefreshIntervalDays": 30,
+                "SeasonZeroDisplayName": "Specials & Extras",
+                "SubtitleDownloadLanguages": ["eng", "spa"],
+            })
+        );
+    }
 
     #[test]
     fn virtual_paths_expand() {
