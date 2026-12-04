@@ -227,6 +227,21 @@ impl Transcoder {
         &self.inner.hw
     }
 
+    pub(crate) fn ffmpeg(&self) -> &Path {
+        &self.inner.ffmpeg
+    }
+
+    /// The best tier for a whole-file encode of `spec`, ignoring load.
+    pub(crate) fn tier_for(&self, spec: &EncodeSpec) -> Tier {
+        let st = self.inner.state.lock().unwrap();
+        self.preferred_tier(spec, &st)
+    }
+
+    /// A GPU or CPU slot for `tier`, shared with streaming encodes.
+    pub(crate) async fn slot(&self, tier: Tier) -> Option<OwnedSemaphorePermit> {
+        self.acquire(tier).await
+    }
+
     /// Music for `/Audio/{id}/universal`: transcoded from `start` seconds,
     /// or from the cache.
     ///

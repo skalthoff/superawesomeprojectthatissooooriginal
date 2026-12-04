@@ -31,6 +31,8 @@ pub struct AppState {
     pub names_synced: Arc<std::sync::atomic::AtomicI64>,
     /// Video transcoding: encodes, the segment cache, the GPU.
     pub transcoder: jf_transcode::Transcoder,
+    /// Small copies for phone downloads.
+    pub downloads: crate::downloads::Downloads,
     /// Internet lyrics, unless turned off.
     pub lrclib: Option<jf_music::lrclib::LrcLib>,
     /// Quick Connect codes waiting to be approved.
@@ -92,6 +94,11 @@ impl AppState {
             hw,
             config.transcoding.clone(),
         );
+        let downloads = crate::downloads::Downloads::new(
+            config.downloads.clone(),
+            config.cache_dir.join("download-copies"),
+            transcoder.clone(),
+        );
         let lrclib = (!config.lrclib_url.is_empty())
             .then(|| jf_music::lrclib::LrcLib::new(&config.lrclib_url))
             .and_then(|r| {
@@ -104,6 +111,7 @@ impl AppState {
             lrclib,
             quick_connect: crate::routes::quickconnect::Requests::default(),
             transcoder,
+            downloads,
             refresher,
             recommender: Recommender::new(db.clone()),
             hub,
@@ -129,6 +137,7 @@ impl AppState {
             started: Instant::now(),
         };
         state.announce_added_items();
+        state.downloads.start();
         state.close_stale_playbacks();
         Ok(state)
     }

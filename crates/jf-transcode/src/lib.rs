@@ -12,6 +12,7 @@ pub mod audio;
 pub mod cache;
 pub mod command;
 pub mod conditions;
+pub mod copies;
 pub mod decision;
 pub mod hw;
 pub mod keyframes;
