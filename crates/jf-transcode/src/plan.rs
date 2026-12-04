@@ -261,22 +261,22 @@ impl StreamParams {
         let video_target = if copy {
             VideoTarget::Copy
         } else {
-            let codec = wanted
-                .iter()
-                .filter_map(|c| VideoCodec::parse(c))
-                .find(|c| match c {
-                    VideoCodec::H264 => true,
-                    VideoCodec::Hevc => enc.hevc,
-                    VideoCodec::Av1 => enc.av1,
-                })
+            let client: Vec<VideoCodec> =
+                wanted.iter().filter_map(|c| VideoCodec::parse(c)).collect();
+            let order = enc.order(&client);
+            let src_hdr = is_hdr(video.and_then(|v| v.video_range_type.as_deref()));
+            // Keeping HDR wins over the codec preference.
+            let codec = (src_hdr && self.keep_hdr)
+                .then(|| order.iter().copied().find(|c| enc.ten_bit_for(*c)))
+                .flatten()
+                .or_else(|| order.first().copied())
                 .unwrap_or(VideoCodec::H264);
             if codec != VideoCodec::H264 {
                 container = SegmentContainer::Mp4;
             }
-            let src_hdr = is_hdr(video.and_then(|v| v.video_range_type.as_deref()));
             let hdr = if !src_hdr {
                 HdrHandling::Sdr
-            } else if self.keep_hdr && codec != VideoCodec::H264 && enc.ten_bit {
+            } else if self.keep_hdr && enc.ten_bit_for(codec) {
                 HdrHandling::Keep
             } else {
                 HdrHandling::Tonemap
@@ -695,5 +695,36 @@ mod tests {
             q("&MaxWidth=3840").target(&i, enc, true).video,
             VideoTarget::Copy
         );
+    }
+
+    #[test]
+    fn keeping_hdr_wins_over_the_av1_preference() {
+        let i = info();
+        let url = "VideoCodec=hevc,av1&KeepHdr=true&AllowVideoStreamCopy=false";
+        let p = StreamParams::from_query(|n| {
+            url.split('&').find_map(|kv| {
+                let (k, v) = kv.split_once('=')?;
+                k.eq_ignore_ascii_case(n).then(|| v.to_owned())
+            })
+        });
+        let enc = EncoderSupport {
+            hevc: true,
+            av1: true,
+            ten_bit: true,
+            av1_ten_bit: false,
+            prefer_av1: true,
+        };
+        let VideoTarget::Encode { codec, hdr, .. } = p.target(&i, enc, false).video else {
+            panic!("expected an encode");
+        };
+        assert_eq!((codec, hdr), (VideoCodec::Hevc, HdrHandling::Keep));
+        let both = EncoderSupport {
+            av1_ten_bit: true,
+            ..enc
+        };
+        let VideoTarget::Encode { codec, hdr, .. } = p.target(&i, both, false).video else {
+            panic!("expected an encode");
+        };
+        assert_eq!((codec, hdr), (VideoCodec::Av1, HdrHandling::Keep));
     }
 }

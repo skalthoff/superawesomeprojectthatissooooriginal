@@ -60,8 +60,13 @@ impl Default for PlaybackRequest {
 pub struct EncoderSupport {
     pub hevc: bool,
     pub av1: bool,
-    /// 10-bit HEVC/AV1, needed to keep HDR.
+    /// 10-bit HEVC, needed to keep HDR in HEVC.
     pub ten_bit: bool,
+    /// 10-bit AV1, needed to keep HDR in AV1.
+    pub av1_ten_bit: bool,
+    /// Among the codecs a client takes, pick AV1, then HEVC, then H.264
+    /// (better picture per bit), instead of the client's own order.
+    pub prefer_av1: bool,
 }
 
 impl EncoderSupport {
@@ -70,6 +75,8 @@ impl EncoderSupport {
         hevc: false,
         av1: false,
         ten_bit: false,
+        av1_ten_bit: false,
+        prefer_av1: false,
     };
 
     fn can(self, c: VideoCodec) -> bool {
@@ -78,6 +85,33 @@ impl EncoderSupport {
             VideoCodec::Hevc => self.hevc,
             VideoCodec::Av1 => self.av1,
         }
+    }
+
+    /// Can this codec carry 10-bit HDR?
+    #[must_use]
+    pub fn ten_bit_for(self, c: VideoCodec) -> bool {
+        match c {
+            VideoCodec::H264 => false,
+            VideoCodec::Hevc => self.ten_bit,
+            VideoCodec::Av1 => self.av1_ten_bit,
+        }
+    }
+
+    /// The codecs to encode from `client` (the client's list, in its
+    /// order), best first: those we can encode, reordered AV1 first when
+    /// `prefer_av1` is set.
+    #[must_use]
+    pub fn order(self, client: &[VideoCodec]) -> Vec<VideoCodec> {
+        let mut v: Vec<VideoCodec> = client.iter().copied().filter(|c| self.can(*c)).collect();
+        if self.prefer_av1 {
+            let rank = |c: &VideoCodec| match c {
+                VideoCodec::Av1 => 0,
+                VideoCodec::Hevc => 1,
+                VideoCodec::H264 => 2,
+            };
+            v.sort_by_key(rank);
+        }
+        v
     }
 }
 
@@ -566,11 +600,8 @@ fn pick_video_codec(
     container: Option<&str>,
     enc: EncoderSupport,
 ) -> VideoCodec {
-    let wanted: Vec<VideoCodec> = tp_video
-        .split(',')
-        .filter_map(VideoCodec::parse)
-        .filter(|c| enc.can(*c))
-        .collect();
+    let client: Vec<VideoCodec> = tp_video.split(',').filter_map(VideoCodec::parse).collect();
+    let wanted = enc.order(&client);
     if is_hdr(source_range) {
         for c in &wanted {
             if *c != VideoCodec::H264 && hdr_kept(p, *c, source_range, enc) {
@@ -589,7 +620,7 @@ fn hdr_kept(
     source_range: Option<&str>,
     enc: EncoderSupport,
 ) -> bool {
-    if codec == VideoCodec::H264 || !enc.ten_bit {
+    if !enc.ten_bit_for(codec) {
         return false;
     }
     // What a Dolby Vision file falls back to when we re-encode it.
@@ -765,6 +796,8 @@ mod tests {
             hevc: true,
             av1: true,
             ten_bit: true,
+            av1_ten_bit: true,
+            prefer_av1: false,
         };
         let req = PlaybackRequest {
             max_streaming_bitrate: Some(8_000_000),
@@ -788,6 +821,54 @@ mod tests {
             VideoTarget::Encode {
                 codec: VideoCodec::H264,
                 hdr: HdrHandling::Tonemap,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn av1_preferred_when_the_client_takes_it() {
+        let info = movie("mkv", "mpeg2video", "aac");
+        let mut p = web_profile();
+        p.transcoding_profiles[0].video_codec = "h264,hevc,av1".into();
+        let mut gpu = EncoderSupport {
+            hevc: true,
+            av1: true,
+            ten_bit: true,
+            av1_ten_bit: true,
+            prefer_av1: true,
+        };
+        let req = PlaybackRequest::default();
+        let codec = |d: Decision| match d.target.unwrap().video {
+            VideoTarget::Encode { codec, .. } => codec,
+            VideoTarget::Copy => panic!("copied"),
+        };
+        let d = decide(&info, &p, &req, gpu);
+        assert_eq!(d.target.as_ref().unwrap().container, SegmentContainer::Mp4);
+        assert_eq!(codec(d), VideoCodec::Av1);
+        // Not offered by the client: HEVC next.
+        let mut no_av1 = p.clone();
+        no_av1.transcoding_profiles[0].video_codec = "h264,hevc".into();
+        assert_eq!(codec(decide(&info, &no_av1, &req, gpu)), VideoCodec::Hevc);
+        // Preference off: the client's order.
+        gpu.prefer_av1 = false;
+        assert_eq!(codec(decide(&info, &p, &req, gpu)), VideoCodec::H264);
+        // No AV1 encoder: never AV1.
+        gpu.prefer_av1 = true;
+        gpu.av1 = false;
+        assert_eq!(codec(decide(&info, &p, &req, gpu)), VideoCodec::Hevc);
+
+        // HDR the client keeps only in HEVC: kept in HEVC, not tone
+        // mapped into AV1.
+        let mut hdr = movie("mkv", "mpeg2video", "aac");
+        hdr.streams[0].video_range_type = Some("HDR10".into());
+        gpu.av1 = true;
+        let d = decide(&hdr, &p, &req, gpu);
+        assert!(matches!(
+            d.target.unwrap().video,
+            VideoTarget::Encode {
+                codec: VideoCodec::Hevc,
+                hdr: HdrHandling::Keep,
                 ..
             }
         ));
