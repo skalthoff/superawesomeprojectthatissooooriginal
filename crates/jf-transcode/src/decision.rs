@@ -8,7 +8,7 @@
 //!    audio (if anything) is re-encoded, which is light CPU work;
 //! 3. transcode: video is re-encoded on the GPU.
 
-use jf_core::media::{MediaInfo, MediaStream, is_text_subtitle};
+use jf_core::media::{MediaInfo, MediaStream};
 
 use crate::conditions::{Subject, failure_reason, holds};
 use crate::profile::{
@@ -273,79 +273,49 @@ fn transcoding_profile(p: &DeviceProfile) -> Option<&TranscodingProfile> {
         .or_else(|| video().next())
 }
 
-fn subtitle_format(codec: &str) -> &str {
-    match codec {
-        "subrip" => "srt",
-        "webvtt" => "vtt",
-        "hdmv_pgs_subtitle" | "pgs" => "pgssub",
-        "dvd_subtitle" => "dvdsub",
-        "dvb_subtitle" => "dvbsub",
-        "mov_text" => "ttxt",
-        other => other,
-    }
-}
-
-/// Upstream's `MediaStream.SupportsSubtitleConversionTo`: text subtitles
-/// convert between each other, except to or from ASS/SSA, whose styling
-/// and positioning would be lost (those are burned in instead).
-fn converts(from: &str, to: &str, from_is_text: bool) -> bool {
-    from_is_text && !matches!(from, "ass" | "ssa") && !matches!(to, "ass" | "ssa")
-}
-
-/// How the client can get subtitle `sub`, if at all without burning in:
-/// upstream's `StreamBuilder.GetSubtitleProfile`. Embedded in the file
-/// first, then a profile taking the subtitle's own format (in profile
-/// order), then one it can be converted to.
+/// How the client can get subtitle `sub`, if at all without burning in.
+/// The same choice `PlaybackInfo` reports per stream
+/// (`jf_subtitles::delivery::choose`, upstream's `GetSubtitleProfile`), so
+/// the plan and the advertised delivery method never disagree.
 fn subtitle_delivery(
     p: &DeviceProfile,
     sub: &MediaStream,
     container: Option<&str>,
     transcoding: bool,
 ) -> Option<SubtitleDelivery> {
-    let codec = sub
-        .codec
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    let format = subtitle_format(&codec);
-    let fmt = |f: &str| subtitle_format(&f.to_ascii_lowercase()).to_owned();
-    if !transcoding && !sub.is_external {
-        let embed = p.subtitle_profiles.iter().any(|sp| {
-            sp.method.eq_ignore_ascii_case("Embed")
-                && fmt(&sp.format) == format
-                && container_allows(&sp.container, container)
-        });
-        if embed {
-            return Some(SubtitleDelivery::Embed);
-        }
-    }
-    let text = sub.is_text_subtitle_stream || (sub.is_external && is_text_subtitle(&codec));
-    for allow_conversion in [false, true] {
-        for sp in &p.subtitle_profiles {
-            let method = if sp.method.eq_ignore_ascii_case("External") {
-                SubtitleDelivery::External
-            } else if sp.method.eq_ignore_ascii_case("Hls") && transcoding {
-                SubtitleDelivery::Hls
-            } else {
-                continue;
+    use jf_subtitles::delivery::{self, Method};
+    let profiles: Vec<delivery::SubtitleProfile> = p
+        .subtitle_profiles
+        .iter()
+        .filter_map(|sp| {
+            let method = match sp.method.to_ascii_lowercase().as_str() {
+                "embed" => Method::Embed,
+                "external" => Method::External,
+                "hls" => Method::Hls,
+                "encode" => Method::Encode,
+                "drop" => Method::Drop,
+                _ => return None,
             };
-            let to = fmt(&sp.format);
-            let usable = match method {
-                SubtitleDelivery::External => text == is_text_subtitle(&to),
-                _ => text,
-            };
-            if !usable {
-                continue;
-            }
-            if to == format {
-                return Some(method);
-            }
-            if allow_conversion && converts(format, &to, text) {
-                return Some(method);
-            }
-        }
+            Some(delivery::SubtitleProfile {
+                format: Some(sp.format.clone()),
+                method,
+                language: None,
+                container: Some(sp.container.clone()).filter(|c| !c.is_empty()),
+            })
+        })
+        .collect();
+    let play = if transcoding {
+        delivery::PlayMethod::Transcode
+    } else {
+        delivery::PlayMethod::DirectPlay
+    };
+    // Transcodes are HLS here.
+    match delivery::choose(sub, &profiles, play, container, true).method {
+        Method::Embed => Some(SubtitleDelivery::Embed),
+        Method::External => Some(SubtitleDelivery::External),
+        Method::Hls => Some(SubtitleDelivery::Hls),
+        Method::Encode | Method::Drop => None,
     }
-    None
 }
 
 /// Decide how `info` should reach a client with profile `p`.
@@ -913,6 +883,7 @@ mod tests {
         info.streams.push(pgs);
         let mut srt = stream("Subtitle", 3, "subrip");
         srt.is_text_subtitle_stream = true;
+        srt.supports_external_stream = true;
         info.streams.push(srt);
 
         let req = PlaybackRequest {
@@ -931,6 +902,20 @@ mod tests {
         let d = decide(&info, &web_profile(), &req, EncoderSupport::CPU);
         assert_eq!(d.method, PlayMethod::DirectPlay);
         assert_eq!(d.subtitle, Some(SubtitleDelivery::External));
+
+        // ASS without an ASS profile: burned in, not flattened to text.
+        let mut ass = stream("Subtitle", 4, "ass");
+        ass.is_text_subtitle_stream = true;
+        ass.supports_external_stream = true;
+        info.streams.push(ass);
+        let mut p = web_profile();
+        p.subtitle_profiles.retain(|sp| sp.format != "ass");
+        let req = PlaybackRequest {
+            subtitle_stream_index: Some(4),
+            ..PlaybackRequest::default()
+        };
+        let d = decide(&info, &p, &req, EncoderSupport::CPU);
+        assert_eq!(d.subtitle, Some(SubtitleDelivery::Encode));
     }
 
     #[test]

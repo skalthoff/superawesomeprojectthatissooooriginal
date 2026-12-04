@@ -300,6 +300,23 @@ impl Db {
         Ok(())
     }
 
+    /// A playback started: count it, as upstream does on every start.
+    pub async fn playback_started(&self, user: JfId, item: JfId) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO user_item_data (user_id, item_id, play_count, last_played_at)
+             VALUES (?, ?, 1, ?)
+             ON CONFLICT(user_id, item_id) DO UPDATE SET
+                play_count = play_count + 1,
+                last_played_at = excluded.last_played_at",
+        )
+        .bind(user.to_n())
+        .bind(item.to_n())
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Remember the audio and subtitle tracks a user is playing an item
     /// with (`None` leaves a pick as it is, `Some(None)` forgets it), as
     /// upstream does on every progress report.
@@ -366,9 +383,10 @@ impl Db {
                 true
             }
         };
+        // The play itself was counted when it started.
         if played {
             d.played = true;
-            d.play_count += 1;
+            d.play_count = d.play_count.max(1);
         }
         d.last_played_at = Some(Utc::now());
         self.put_user_data(user, item, &d).await?;

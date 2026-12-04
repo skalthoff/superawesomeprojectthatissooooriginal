@@ -113,10 +113,19 @@ async fn playback_info(
                 {
                     item = s.db.item(source_id).await?;
                 }
-                item.and_then(|i| {
-                    let m = crate::item_dto::media_info(&i)?;
-                    Some((source_id, m, i.path))
-                })
+                match item {
+                    Some(i) => match crate::item_dto::media_info(&i) {
+                        Some(mut m) => {
+                            // Sidecar subtitles too: a default one the
+                            // client can't render is burned in.
+                            m.streams
+                                .extend(crate::item_dto::external_streams(&i).await);
+                            Some((source_id, m, i.path))
+                        }
+                        None => None,
+                    },
+                    None => None,
+                }
             }
             Err(_) => None,
         };

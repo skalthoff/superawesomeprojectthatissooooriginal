@@ -24,3 +24,13 @@ last. The diff names streams by type and order instead.
 Known, accepted differences: top-level `TranscodeReasons` (12.4 leaves it
 empty), codec lists in transcoding URLs, `Container` spelling, and DTS
 in Chrome (12.4 says direct play, which Chrome can't decode).
+
+## Watch state
+
+`flowdiff.py <ref> <rs>` plays items the same way on both (start, progress,
+stop at various points, a player that dies and the device moving on) and
+diffs UserData, Continue Watching and Next Up after each step. Needs items
+longer than 5 minutes ("Long Movie", "Long Show"; see the script).
+Firefox's profile (`web-firefox.json`) is Chromium with a Firefox user agent,
+since Firefox can't be downloaded here; Jellyfin Web's Firefox branches
+(no MKV direct play) are what matter.
