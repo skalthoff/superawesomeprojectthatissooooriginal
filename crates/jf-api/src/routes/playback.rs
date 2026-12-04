@@ -85,6 +85,10 @@ async fn playback_info(
         .device
         .as_deref()
         .is_some_and(|d| d.to_ascii_lowercase().contains("firefox"));
+    if !is_audio && let Some(p) = &ask.profile {
+        // What this phone plays, for its downloads later.
+        s.downloads.remember(&crate::downloads::client_of(&auth), p);
+    }
     for src in &mut sources {
         let sid = src["Id"].as_str().unwrap_or_default().to_owned();
         let container = src["Container"].as_str().unwrap_or("mkv").to_owned();
@@ -194,6 +198,17 @@ async fn source_path(
     id: JfId,
     q: &Q,
 ) -> ApiResult<PathBuf> {
+    let (_, path) = source(s, v, id, q).await?;
+    Ok(path)
+}
+
+/// The item (or the version `MediaSourceId` names) and its file.
+async fn source(
+    s: &AppState,
+    v: &crate::routes::items::Viewer,
+    id: JfId,
+    q: &Q,
+) -> ApiResult<(jf_db::Item, PathBuf)> {
     let requested = visible_item(s, v, id).await?;
     let item = match q.id("MediaSourceId")? {
         Some(src) if src != id => {
@@ -210,14 +225,71 @@ async fn source_path(
     if item.kind.media_type().is_none() {
         return Err(ApiError::NotFound);
     }
-    let path = item.path.ok_or(ApiError::NotFound)?;
+    let path = item.path.clone().ok_or(ApiError::NotFound)?;
     if item.video_type.as_deref().is_some_and(|t| t != "VideoFile") {
         // Disc folders can't be served as one file; they need a remux.
         return Err(ApiError::BadRequest(
             "disc folders need transcoding, which is not available yet".into(),
         ));
     }
-    Ok(PathBuf::from(path))
+    Ok((item, PathBuf::from(path)))
+}
+
+/// A phone app downloading a film or episode gets a small copy (see
+/// `crate::downloads`): the copy when it's ready, else 503 with a
+/// `Retry-After` while it's made. `None`: serve the original.
+async fn phone_copy(
+    s: &AppState,
+    auth: &Authed,
+    v: &crate::routes::items::Viewer,
+    id: JfId,
+    q: &Q,
+    req: Request,
+    via_download_manager: bool,
+) -> ApiResult<Result<Response, Request>> {
+    let client = crate::downloads::client_of(auth);
+    let Some(dev) = s.downloads.phone(&client, via_download_manager) else {
+        return Ok(Err(req));
+    };
+    let (item, path) = source(s, v, id, q).await?;
+    if item.kind.media_type() != Some("Video") {
+        return Ok(Err(req));
+    }
+    let Some(info) = crate::item_dto::media_info(&item) else {
+        return Ok(Err(req));
+    };
+    match s.downloads.request(&path, &info, dev, true).await {
+        crate::downloads::Answer::Original => Ok(Err(req)),
+        crate::downloads::Answer::Pending { retry_after } => {
+            let mut resp = Response::new(Body::from(format!(
+                "A smaller copy for your phone is being made; ready in about {} min.",
+                retry_after.div_ceil(60)
+            )));
+            *resp.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+            let h = resp.headers_mut();
+            h.insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            Ok(Ok(resp))
+        }
+        crate::downloads::Answer::Ready(copy) => {
+            let mut resp = serve_file(copy.clone(), req, true).await?;
+            // Named like the original, with the copy's extension.
+            let stem = path
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download")
+                .replace('"', "");
+            let ext = copy.extension().and_then(|e| e.to_str()).unwrap_or("mkv");
+            if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{stem}.{ext}\""))
+            {
+                resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+            }
+            Ok(Ok(resp))
+        }
+    }
 }
 
 fn content_type(path: &std::path::Path) -> &'static str {
@@ -297,6 +369,22 @@ async fn video_file(
         return Err(ApiError::NotFound);
     }
     let v = viewer(&auth, None)?;
+    // Android's download manager fetching the file (Findroid's
+    // downloads): a phone copy. Players streaming it get the original.
+    let req = if q.bool("Static") == Some(true)
+        && req
+            .headers()
+            .get(header::USER_AGENT)
+            .and_then(|u| u.to_str().ok())
+            .is_some_and(|u| u.starts_with("AndroidDownloadManager"))
+    {
+        match phone_copy(&s, &auth, &v, id, &q, req, true).await? {
+            Ok(resp) => return Ok(resp),
+            Err(req) => req,
+        }
+    } else {
+        req
+    };
     let path = source_path(&s, &v, id, &q).await?;
     serve_file(path, req, false).await
 }
@@ -309,6 +397,10 @@ async fn download(
     req: Request,
 ) -> ApiResult<Response> {
     let v = viewer(&auth, None)?;
+    let req = match phone_copy(&s, &auth, &v, id, &q, req, false).await? {
+        Ok(resp) => return Ok(resp),
+        Err(req) => req,
+    };
     let path = source_path(&s, &v, id, &q).await?;
     serve_file(path, req, true).await
 }

@@ -264,6 +264,7 @@ async fn list(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Value>> {
 
 async fn items(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult<Json<Value>> {
     let v = viewer(&auth, q.id("UserId")?)?;
+    crate::downloads::prequeue(&state, &auth, &v, &q);
     list(&state, &v, &q).await
 }
 
