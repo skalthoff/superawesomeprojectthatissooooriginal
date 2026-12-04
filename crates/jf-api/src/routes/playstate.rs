@@ -686,7 +686,10 @@ async fn report_progress(s: &AppState, auth: &Authed, r: &PlaybackReport) -> Api
         if let Some(p) = r.position_ticks {
             s.db.set_progress(user, item, p).await?;
             for extra in extra_users(s, auth).await {
-                s.db.set_progress(extra, item, p).await?;
+                // A joined user's data never fails the device's report.
+                if let Err(e) = s.db.set_progress(extra, item, p).await {
+                    tracing::warn!(error = %e, user = %extra, "saving a joined user's progress");
+                }
             }
             // Other devices (and the web client's own cards) update their
             // resume bars from this, as with Jellyfin.
@@ -750,15 +753,13 @@ async fn report_stop(s: &AppState, auth: &Authed, r: &PlaybackReport) -> ApiResu
             )
             .await?;
         for extra in extras {
-            s.db.playback_stopped(
-                extra,
-                item,
-                PlaybackStop {
-                    position_ticks: r.position_ticks,
-                    run_time_ticks: run_time,
-                },
-            )
-            .await?;
+            let stop = PlaybackStop {
+                position_ticks: r.position_ticks,
+                run_time_ticks: run_time,
+            };
+            if let Err(e) = s.db.playback_stopped(extra, item, stop).await {
+                tracing::warn!(error = %e, user = %extra, "saving a joined user's playback");
+            }
         }
         let kind = if played {
             PlayEventKind::Finish

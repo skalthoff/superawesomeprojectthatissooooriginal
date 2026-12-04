@@ -121,6 +121,13 @@ impl LiveSessions {
         self.update(auth, |s| s.playing = None).await;
     }
 
+    /// Drop a deleted user from every session they had joined.
+    pub async fn remove_user(&self, user: JfId) {
+        for s in self.0.write().await.values_mut() {
+            s.additional_users.retain(|(u, _)| *u != user);
+        }
+    }
+
     /// Playbacks whose player hasn't reported for `quiet`: the player went
     /// away without saying it stopped. They are cleared and returned, as
     /// (token, user, what was playing).

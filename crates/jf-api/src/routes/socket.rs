@@ -352,8 +352,20 @@ async fn playable(
             return visible(s, v, entries.into_iter().map(|(_, i)| i)).await;
         }
         ItemKind::BoxSet => {
+            // Members play their own contents; a collection inside a
+            // collection isn't followed, so cycles can't loop.
             let members = s.db.collection_members(id).await?;
-            return visible(s, v, members.into_iter()).await;
+            let mut out = Vec::new();
+            for m in visible(s, v, members.into_iter()).await? {
+                match s.db.item(m).await? {
+                    Some(i) if i.kind == ItemKind::BoxSet => {}
+                    Some(i) if i.kind.is_folder() || i.kind == ItemKind::Playlist => {
+                        out.extend(Box::pin(playable(s, v, m)).await?);
+                    }
+                    _ => out.push(m),
+                }
+            }
+            return Ok(out);
         }
         ItemKind::Series => return series_episodes(s, v, id).await,
         ItemKind::MusicAlbum => ItemQuery {

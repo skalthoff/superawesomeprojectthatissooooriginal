@@ -442,8 +442,41 @@ async fn remote_control_viewing_extra_users_and_legacy_reports() {
     let play = next_of(&mut tv, "Play").await["Data"].clone();
     assert_eq!(ids(&play["ItemIds"]), episodes[..1]);
 
+    // A collection plays its members' contents.
+    let coll = h
+        .ok(
+            "phone",
+            "POST",
+            &format!("/Collections?name=Box&ids={series}"),
+        )
+        .await["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.ok(
+        "phone",
+        "POST",
+        &format!("/Sessions/{tv_id}/Playing?itemIds={coll}"),
+    )
+    .await;
+    let play = next_of(&mut tv, "Play").await["Data"].clone();
+    assert_eq!(ids(&play["ItemIds"]), episodes);
+
+    // Deleting a joined user leaves the device's reports working.
+    h.ok("phone", "POST", &format!("/Sessions/{phone_id}/User/{b}"))
+        .await;
     let mut bobs_ws = h.socket("bobs").await;
     h.ok("phone", "DELETE", &format!("/Users/{b}")).await;
     let m = next_of(&mut bobs_ws, "UserDeleted").await;
     assert_eq!(m["Data"], b);
+    assert_eq!(
+        h.session("phone", "phone").await["AdditionalUsers"],
+        json!([])
+    );
+    h.ok(
+        "phone",
+        "POST",
+        &format!("/PlayingItems/{ep}/Progress?positionTicks=3000"),
+    )
+    .await;
 }

@@ -125,6 +125,7 @@ pub(crate) async fn delete_user(
     s.hub.user_deleted(id).await;
     sign_out(&s, &auth, id).await?;
     s.db.delete_user(id).await?;
+    s.sessions.remove_user(id).await;
     user_event(&s, jf_webhook::NotificationType::UserDeleted, &u).await;
     Ok(StatusCode::NO_CONTENT)
 }
