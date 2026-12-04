@@ -9,6 +9,7 @@ mod edit;
 mod import;
 mod items;
 mod libraries;
+mod library_tasks;
 mod lyrics;
 mod music;
 mod names;
@@ -37,6 +38,7 @@ pub use edit::{EditField, EditValue, ItemEdit};
 pub use import::{ImportedSession, ImportedUser};
 pub use items::{Item, ItemQuery, ItemSort, LinkedFilter};
 pub use libraries::{LibraryRecord, ScanStats, library_id_for_name};
+pub use library_tasks::LoudnessTarget;
 pub use lyrics::StoredLyrics;
 pub use music::{
     AlbumTrackRow, AlbumUpdate, ArtTarget, Link, LinkType, LyricRow, TagTarget, TrackTagResult,

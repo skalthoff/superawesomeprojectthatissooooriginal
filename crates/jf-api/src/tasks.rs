@@ -85,12 +85,10 @@ impl Trigger {
                 let due = match last {
                     // Never run: in an hour, as Jellyfin does.
                     None => now + chrono::Duration::hours(1),
-                    Some(l) => {
-                        l.end_time_utc
-                            .max(l.start_time_utc)
-                            .max(now + chrono::Duration::minutes(1))
-                            + every
-                    }
+                    // An interval after the last run, but not in the past:
+                    // a restart doesn't push the run back a whole interval.
+                    Some(l) => (l.end_time_utc.max(l.start_time_utc) + every)
+                        .max(now + chrono::Duration::minutes(1)),
                 };
                 Some(due.min(now + chrono::Duration::days(7)))
             }
@@ -207,8 +205,47 @@ pub static TASKS: &[TaskDef] = &[
         name: "Generate Trickplay Images",
         description: "Creates trickplay previews for videos in enabled libraries.",
         category: LIBRARY,
-        // The worker also runs after every scan.
-        defaults: |_| vec![Trigger::every(Duration::from_secs(3600))],
+        // The worker also runs after every scan. With `[trickplay]
+        // enabled = false` it only runs when asked.
+        defaults: |s| {
+            if s.config.trickplay.enabled {
+                vec![Trigger::every(Duration::from_secs(3600))]
+            } else {
+                Vec::new()
+            }
+        },
+    },
+    TaskDef {
+        key: "TaskExtractMediaSegments",
+        id_seed: "MediaSegmentExtractionTask",
+        name: "Media Segment Scan",
+        description: "Extracts or obtains media segments from MediaSegment enabled plugins.",
+        category: LIBRARY,
+        defaults: |_| vec![Trigger::every(Duration::from_secs(12 * 3600))],
+    },
+    TaskDef {
+        key: "DownloadLyrics",
+        id_seed: "LyricScheduledTask",
+        name: "Download missing lyrics",
+        description: "Downloads lyrics for songs",
+        category: LIBRARY,
+        defaults: |_| vec![Trigger::every(Duration::from_secs(24 * 3600))],
+    },
+    TaskDef {
+        key: "DownloadSubtitles",
+        id_seed: "SubtitleScheduledTask",
+        name: "Download missing subtitles",
+        description: "Searches the internet for missing subtitles based on metadata configuration.",
+        category: LIBRARY,
+        defaults: |_| vec![Trigger::every(Duration::from_secs(24 * 3600))],
+    },
+    TaskDef {
+        key: "AudioNormalization",
+        id_seed: "AudioNormalizationTask",
+        name: "Audio Normalization",
+        description: "Scans files for audio normalization data.",
+        category: LIBRARY,
+        defaults: |_| vec![Trigger::every(Duration::from_secs(24 * 3600))],
     },
     TaskDef {
         key: "DeleteTranscodeFiles",
@@ -288,7 +325,15 @@ struct Slot {
     triggers: Option<Vec<Trigger>>,
     last: Option<TaskResult>,
     running: Option<Run>,
-    next: Option<DateTime<Utc>>,
+    /// When the task runs next, and the trigger that fires it.
+    next: Option<Due>,
+}
+
+/// The next run: when, and the firing trigger's runtime limit.
+#[derive(Clone, Copy)]
+struct Due {
+    at: DateTime<Utc>,
+    limit: Option<Duration>,
 }
 
 /// What a running task can see and report through.
@@ -634,20 +679,15 @@ impl Tasks {
                             continue;
                         };
                         match slot.next {
-                            Some(n) if n <= now && slot.running.is_none() => due.push(t),
-                            Some(n) => soonest = soonest.min(n),
+                            Some(n) if n.at <= now && slot.running.is_none() => {
+                                due.push((t, n.limit));
+                            }
+                            Some(n) => soonest = soonest.min(n.at),
                             None => {}
                         }
                     }
                 }
-                for t in due {
-                    let limit = this
-                        .task_triggers(&s, t)
-                        .iter()
-                        .filter_map(|tr| tr.max_runtime_ticks)
-                        .filter(|t| *t > 0)
-                        .min()
-                        .map(|t| Duration::from_micros((t / 10) as u64));
+                for (t, limit) in due {
                     this.launch(&s, t, limit);
                 }
                 let wait = (soonest - Utc::now())
@@ -668,11 +708,20 @@ fn next_due(
     now: DateTime<Utc>,
     last: Option<&TaskResult>,
     at_startup: bool,
-) -> Option<DateTime<Utc>> {
+) -> Option<Due> {
     triggers
         .iter()
-        .filter_map(|t| t.next_fire(now, last, at_startup))
-        .min()
+        .filter_map(|t| {
+            Some(Due {
+                at: t.next_fire(now, last, at_startup)?,
+                // Only the trigger that fired limits the run.
+                limit: t
+                    .max_runtime_ticks
+                    .filter(|r| *r > 0)
+                    .map(|r| Duration::from_micros((r / 10) as u64)),
+            })
+        })
+        .min_by_key(|d| d.at)
 }
 
 fn hms(d: chrono::Duration) -> String {
@@ -730,6 +779,10 @@ async fn run_task(key: &str, ctx: &Ctx) -> Result<(), String> {
             }
             Ok(())
         }
+        "TaskExtractMediaSegments" => crate::library_jobs::run_segment_scan(ctx).await,
+        "DownloadLyrics" => crate::library_jobs::run_missing_lyrics(ctx).await,
+        "DownloadSubtitles" => crate::library_jobs::run_missing_subtitles(ctx).await,
+        "AudioNormalization" => crate::library_jobs::run_audio_normalization(ctx).await,
         "DeleteTranscodeFiles" => {
             // Transcoded segments are a deliberate cache (fast restarts and
             // seeks); keep it to its size budget rather than emptying it.
@@ -829,11 +882,30 @@ mod tests {
             error_message: None,
             long_error_message: None,
         };
-        // Ended an hour ago: now + 1 minute is later, so that + 6 hours.
+        // Ended an hour ago: six hours after that, not after now (so a
+        // restart doesn't postpone it).
         assert_eq!(
             t.next_fire(now, Some(&last), false),
-            Some(at("2026-12-04T16:01:00Z"))
+            Some(at("2026-12-04T15:00:00Z"))
         );
+        // Overdue: a minute from now.
+        let later = at("2026-12-05T10:00:00Z");
+        assert_eq!(
+            t.next_fire(later, Some(&last), false),
+            Some(at("2026-12-05T10:01:00Z"))
+        );
+    }
+
+    #[test]
+    fn only_the_firing_trigger_limits_the_run() {
+        let now = at("2026-12-04T10:00:00Z");
+        let mut short = Trigger::startup();
+        short.max_runtime_ticks = Some(600_000_000);
+        let long = Trigger::every(Duration::from_secs(60));
+        let d = next_due(&[short.clone(), long.clone()], now, None, true).unwrap();
+        assert_eq!(d.limit, Some(Duration::from_secs(60)));
+        let d = next_due(&[short, long], now, None, false).unwrap();
+        assert_eq!(d.limit, None);
     }
 
     #[test]

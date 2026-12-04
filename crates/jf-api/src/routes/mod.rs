@@ -11,7 +11,7 @@ mod library;
 mod livetv;
 mod localization;
 pub(crate) mod logs;
-mod lyrics;
+pub(crate) mod lyrics;
 mod media_segments;
 pub(crate) mod music;
 mod names;

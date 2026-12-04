@@ -449,7 +449,7 @@ fn decode_base64(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn provider_id(item: &Item, key: &str) -> Option<String> {
+pub(crate) fn provider_id(item: &Item, key: &str) -> Option<String> {
     item.metadata
         .get("ProviderIds")?
         .as_object()?

@@ -16,6 +16,7 @@ mod events;
 mod housekeeping;
 mod hub;
 mod item_dto;
+mod library_jobs;
 pub mod lifecycle;
 mod live;
 mod network;

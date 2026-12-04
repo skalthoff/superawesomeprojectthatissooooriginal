@@ -58,8 +58,9 @@ const INFO_COLS: &str =
 
 impl Db {
     /// Probed video files the generator hasn't handled at their current
-    /// version, newest first, at most `limit`. Extras, disc folders and
-    /// videos shorter than `min_ticks` are left out.
+    /// version, newest first, at most `limit`. Extras, disc folders,
+    /// videos shorter than `min_ticks` and libraries whose options turn
+    /// trickplay off (`EnableTrickplayImageExtraction: false`) are left out.
     pub async fn trickplay_candidates(
         &self,
         min_ticks: i64,
@@ -76,6 +77,8 @@ impl Db {
                AND e.media_probed_at IS e.file_modified_at
                AND e.run_time_ticks >= ?
                AND (t.item_id IS NULL OR t.file_stamp IS NOT e.file_modified_at)
+               AND NOT EXISTS (SELECT 1 FROM libraries l WHERE l.id = e.library_id
+                   AND json_extract(l.options, '$.EnableTrickplayImageExtraction') = 0)
              ORDER BY e.created_at DESC
              LIMIT ?",
         )
@@ -111,7 +114,9 @@ impl Db {
                AND (e.video_type IS NULL OR e.video_type = 'VideoFile')
                AND e.media_probed_at IS NOT NULL
                AND e.media_probed_at IS e.file_modified_at
-               AND e.run_time_ticks >= ?",
+               AND e.run_time_ticks >= ?
+               AND NOT EXISTS (SELECT 1 FROM libraries l WHERE l.id = e.library_id
+                   AND json_extract(l.options, '$.EnableTrickplayImageExtraction') = 0)",
         )
         .bind(min_ticks)
         .fetch_one(&self.pool)

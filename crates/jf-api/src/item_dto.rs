@@ -726,7 +726,11 @@ fn music_fields(v: &mut Value, item: &Item, links: Option<&Vec<jf_db::Link>>, op
             .unwrap_or(false);
         v["HasLyrics"] = (item.lyric_path.is_some() || embedded).into();
     }
-    if let Some(g) = meta.get("NormalizationGain").filter(|g| g.is_number()) {
+    // Measured loudness wins over tagged gain, against Jellyfin's -18 LUFS
+    // reference (as ReplayGain 2.0).
+    if let Some(lufs) = meta.get("LUFS").and_then(Value::as_f64) {
+        v["NormalizationGain"] = json!(-18.0 - lufs);
+    } else if let Some(g) = meta.get("NormalizationGain").filter(|g| g.is_number()) {
         v["NormalizationGain"] = g.clone();
     }
 }
