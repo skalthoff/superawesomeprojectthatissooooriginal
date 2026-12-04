@@ -445,6 +445,15 @@ async fn scale() {
         .await
         .unwrap()
     );
+    timed!(
+        "scan: stored fingerprints",
+        db.stored_fingerprints(ids.music).await.unwrap().len()
+    );
+    timed!(
+        "scan: refresh targets",
+        db.refresh_targets(ids.music).await.unwrap().len()
+    );
+    timed!("scan: sync names", db.sync_names().await.unwrap());
     timed!("rec fingerprint", db.rec_fingerprint().await.unwrap());
     timed!("rec items", db.rec_items().await.unwrap().len());
     timed!(

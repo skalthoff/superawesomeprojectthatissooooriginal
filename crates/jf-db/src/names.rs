@@ -225,8 +225,26 @@ impl Db {
     pub async fn sync_names(&self) -> Result<()> {
         for kind in [ItemKind::Person, ItemKind::Genre, ItemKind::Studio] {
             let (all, _) = self.names(kind, &NameQuery::default()).await?;
+            // Only the new ones: after a scan of a large library there are
+            // tens of thousands of people, nearly all already recorded,
+            // and the write lock is shared with playback state.
+            let known: std::collections::HashSet<String> = self
+                .json_rows_bound::<String>(
+                    "SELECT json_group_array(id) FROM names WHERE kind = ?",
+                    kind.as_str(),
+                )
+                .await?
+                .into_iter()
+                .collect();
+            let new: Vec<String> = all
+                .into_iter()
+                .filter(|n| !known.contains(&name_id(kind, n).to_n()))
+                .collect();
+            if new.is_empty() {
+                continue;
+            }
             let mut tx = self.write_tx().await?;
-            for name in all {
+            for name in new {
                 sqlx::query(
                     "INSERT INTO names (id, kind, name) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
                 )

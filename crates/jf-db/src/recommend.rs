@@ -78,16 +78,6 @@ type ItemRow = (
 );
 
 impl Db {
-    /// The rows of a `SELECT json_group_array(json_array(...))` query.
-    ///
-    /// sqlx hands SQLite rows over one at a time, at about 10 µs each:
-    /// seconds for a full-library read. One JSON row parses in a fraction
-    /// of that.
-    async fn json_rows<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
-        let (json,): (String,) = sqlx::query_as(sql).fetch_one(&self.pool).await?;
-        Ok(serde_json::from_str(&json)?)
-    }
-
     /// Every item worth recommending or recommending from: no extras and no
     /// alternate versions.
     pub async fn rec_items(&self) -> Result<Vec<RecItem>> {

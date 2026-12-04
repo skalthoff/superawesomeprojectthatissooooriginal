@@ -143,6 +143,32 @@ impl Db {
         Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
     }
 
+    /// The rows of a `SELECT json_group_array(json_array(...))` query.
+    ///
+    /// sqlx hands SQLite rows over one at a time, at about 10 µs each:
+    /// seconds for a full-library read. One JSON row parses in a fraction
+    /// of that.
+    pub(crate) async fn json_rows<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+    ) -> Result<Vec<T>> {
+        let (json,): (String,) = sqlx::query_as(sql).fetch_one(&self.pool).await?;
+        Ok(serde_json::from_str(&json)?)
+    }
+
+    /// [`Self::json_rows`] with one bound parameter.
+    pub(crate) async fn json_rows_bound<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+        param: &str,
+    ) -> Result<Vec<T>> {
+        let (json,): (String,) = sqlx::query_as(sql)
+            .bind(param)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(serde_json::from_str(&json)?)
+    }
+
     /// Write a consistent copy of the whole database to `path` (which must
     /// not exist), while the server keeps running: `VACUUM INTO`, so the
     /// copy is compact and needs no WAL file beside it.

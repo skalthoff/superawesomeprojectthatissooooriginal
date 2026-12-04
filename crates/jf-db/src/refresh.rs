@@ -380,16 +380,19 @@ impl Db {
     /// Items of a library with their kind, path and season facts, for a
     /// local metadata pass.
     pub async fn refresh_targets(&self, library_id: JfId) -> Result<Vec<RefreshTarget>> {
-        let rows: Vec<RefreshTargetRow> = sqlx::query_as(
-            "SELECT i.id, i.kind, i.path, i.video_type, i.index_number, i.name,
-                    s.path AS series_path, i.local_fingerprint, i.parent_id,
-                    i.in_mixed_folder
-             FROM items i LEFT JOIN items s ON s.id = i.series_id
-             WHERE i.library_id = ? AND i.kind != 'Folder'",
-        )
-        .bind(library_id.to_n())
-        .fetch_all(&self.pool)
-        .await?;
+        // One JSON row: a whole library row by row costs seconds.
+        let rows: Vec<RefreshTargetRow> = self
+            .json_rows_bound(
+                "SELECT json_group_array(json_object(
+                    'id', i.id, 'kind', i.kind, 'path', i.path, 'video_type', i.video_type,
+                    'index_number', i.index_number, 'name', i.name, 'series_path', s.path,
+                    'local_fingerprint', i.local_fingerprint, 'parent_id', i.parent_id,
+                    'in_mixed_folder', i.in_mixed_folder))
+                 FROM items i LEFT JOIN items s ON s.id = i.series_id
+                 WHERE i.library_id = ? AND i.kind != 'Folder'",
+                &library_id.to_n(),
+            )
+            .await?;
         Ok(rows
             .into_iter()
             .filter_map(|r| {
@@ -464,7 +467,7 @@ pub struct RefreshTarget {
     pub in_mixed_folder: bool,
 }
 
-#[derive(FromRow)]
+#[derive(Debug, serde::Deserialize)]
 struct RefreshTargetRow {
     id: String,
     kind: String,
@@ -475,7 +478,14 @@ struct RefreshTargetRow {
     series_path: Option<String>,
     local_fingerprint: Option<String>,
     parent_id: Option<String>,
+    #[serde(deserialize_with = "int_bool")]
     in_mixed_folder: bool,
+}
+
+/// SQLite's 0/1 as a bool.
+fn int_bool<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    let n: i64 = serde::Deserialize::deserialize(d)?;
+    Ok(n != 0)
 }
 
 /// A stored image.
