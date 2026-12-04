@@ -174,6 +174,18 @@ impl Hub {
         self.send_to_user(user, &msg).await;
     }
 
+    /// Tell a user's devices their account changed (name, settings, policy
+    /// or password), with the user as they are now.
+    pub async fn user_updated(&self, user: JfId, dto: Value) {
+        self.send_to_user(user, &message("UserUpdated", dto)).await;
+    }
+
+    /// Tell a user's devices their account is gone, so they sign out.
+    pub async fn user_deleted(&self, user: JfId) {
+        self.send_to_user(user, &message("UserDeleted", json!(user.to_n())))
+            .await;
+    }
+
     /// Tell every socket that can see `library` what a refresh changed.
     pub async fn library_changed(
         &self,
@@ -258,6 +270,22 @@ mod tests {
         hub.close_user(a).await;
         assert!(ra.recv().await.is_none());
         assert!(hub.is_connected("b").await);
+    }
+
+    #[tokio::test]
+    async fn user_messages_reach_only_that_user() {
+        let hub = Hub::default();
+        let (a, b) = (JfId::new_random(), JfId::new_random());
+        let (_, mut ra) = hub.connect("a".into(), Some(a), None).await;
+        let (_, mut rb) = hub.connect("b".into(), Some(b), None).await;
+        hub.user_updated(a, json!({ "Id": a.to_n() })).await;
+        hub.user_deleted(a).await;
+        let m: Value = serde_json::from_str(&ra.recv().await.unwrap()).unwrap();
+        assert_eq!(m["MessageType"], "UserUpdated");
+        let m: Value = serde_json::from_str(&ra.recv().await.unwrap()).unwrap();
+        assert_eq!(m["MessageType"], "UserDeleted");
+        assert_eq!(m["Data"], json!(a.to_n()));
+        assert!(rb.try_recv().is_err());
     }
 
     #[tokio::test]

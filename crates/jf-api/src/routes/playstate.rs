@@ -48,6 +48,17 @@ pub fn router() -> Router<AppState> {
         .route("/sessions/playing", post(playing))
         .route("/sessions/playing/progress", post(progress))
         .route("/sessions/playing/stopped", post(stopped))
+        // Pre-10.x reports with everything in the query; still served.
+        .route("/playingitems/{id}", post(legacy_start).delete(legacy_stop))
+        .route("/playingitems/{id}/progress", post(legacy_progress))
+        .route(
+            "/users/{uid}/playingitems/{id}",
+            post(user_legacy_start).delete(user_legacy_stop),
+        )
+        .route(
+            "/users/{uid}/playingitems/{id}/progress",
+            post(user_legacy_progress),
+        )
         .route(
             "/sessions/playing/ping",
             post(|_: Authed| async { StatusCode::NO_CONTENT }),
@@ -442,6 +453,13 @@ pub struct PlaybackReport {
     pub play_method: Option<String>,
     pub event_name: Option<String>,
     pub failed: bool,
+    pub is_muted: bool,
+    pub volume_level: Option<i32>,
+    pub can_seek: Option<bool>,
+    pub repeat_mode: Option<String>,
+    pub playback_order: Option<String>,
+    pub live_stream_id: Option<String>,
+    pub next_media_type: Option<String>,
 }
 
 async fn log_event(
@@ -644,22 +662,26 @@ async fn playing(
     auth: Authed,
     Json(r): Json<PlaybackReport>,
 ) -> ApiResult<StatusCode> {
-    if let Some((user, item)) = report_target(&s, &auth, &r).await? {
-        log_event(&s, &auth, user, item, PlayEventKind::Start, Some(&r)).await;
-        if let Some((token, prev_user, prev)) = s.sessions.started(&auth, item, &r).await {
-            close_playback(&s, &token, prev_user, prev, "NewPlayback").await;
+    report_start(&s, &auth, &r).await
+}
+
+async fn report_start(s: &AppState, auth: &Authed, r: &PlaybackReport) -> ApiResult<StatusCode> {
+    if let Some((user, item)) = report_target(s, auth, r).await? {
+        log_event(s, auth, user, item, PlayEventKind::Start, Some(r)).await;
+        if let Some((token, prev_user, prev)) = s.sessions.started(auth, item, r).await {
+            close_playback(s, &token, prev_user, prev, "NewPlayback").await;
         }
         if let Err(e) = s.db.playback_started(user, item).await {
             tracing::warn!(error = %e, "counting a play");
         }
-        remember_tracks(&s, user, item, &r).await;
-        playback_activity(&s, &auth, user, item, false).await;
+        remember_tracks(s, user, item, r).await;
+        playback_activity(s, auth, user, item, false).await;
         playback_webhook(
-            &s,
-            &auth,
+            s,
+            auth,
             jf_webhook::NotificationType::PlaybackStart,
             item,
-            &r,
+            r,
             None,
         )
         .await;
@@ -704,14 +726,37 @@ async fn progress(
     auth: Authed,
     Json(r): Json<PlaybackReport>,
 ) -> ApiResult<StatusCode> {
-    if let Some((user, item)) = report_target(&s, &auth, &r).await? {
-        remember_tracks(&s, user, item, &r).await;
+    report_progress(&s, &auth, &r).await
+}
+
+/// Users sharing the reporting device (`POST /Sessions/{id}/User/{userId}`):
+/// their played state follows its playback, as upstream.
+async fn extra_users(s: &AppState, auth: &Authed) -> Vec<JfId> {
+    let Some((_, sess)) = auth.user.as_ref() else {
+        return Vec::new();
+    };
+    s.sessions
+        .get(&sess.token)
+        .await
+        .map(|l| l.additional_users.into_iter().map(|(u, _)| u).collect())
+        .unwrap_or_default()
+}
+
+async fn report_progress(s: &AppState, auth: &Authed, r: &PlaybackReport) -> ApiResult<StatusCode> {
+    if let Some((user, item)) = report_target(s, auth, r).await? {
+        remember_tracks(s, user, item, r).await;
         if let Some(p) = r.position_ticks {
             s.db.set_progress(user, item, p).await?;
+            for extra in extra_users(s, auth).await {
+                // A joined user's data never fails the device's report.
+                if let Err(e) = s.db.set_progress(extra, item, p).await {
+                    tracing::warn!(error = %e, user = %extra, "saving a joined user's progress");
+                }
+            }
             // Other devices (and the web client's own cards) update their
             // resume bars from this, as with Jellyfin.
-            if let Ok(v) = viewer(&auth, None)
-                && let Ok(dto) = data_dto(&s, &v, item).await
+            if let Ok(v) = viewer(auth, None)
+                && let Ok(dto) = data_dto(s, &v, item).await
             {
                 s.hub.user_data_changed(user, dto.0).await;
             }
@@ -727,15 +772,15 @@ async fn progress(
             _ => None,
         };
         if let Some(k) = kind {
-            log_event(&s, &auth, user, item, k, Some(&r)).await;
+            log_event(s, auth, user, item, k, Some(r)).await;
         }
-        s.sessions.progress(&auth, item, &r).await;
+        s.sessions.progress(auth, item, r).await;
         playback_webhook(
-            &s,
-            &auth,
+            s,
+            auth,
             jf_webhook::NotificationType::PlaybackProgress,
             item,
-            &r,
+            r,
             None,
         )
         .await;
@@ -748,13 +793,18 @@ async fn stopped(
     auth: Authed,
     Json(r): Json<PlaybackReport>,
 ) -> ApiResult<StatusCode> {
+    report_stop(&s, &auth, &r).await
+}
+
+async fn report_stop(s: &AppState, auth: &Authed, r: &PlaybackReport) -> ApiResult<StatusCode> {
     // The player left: its encodes stop now rather than when they idle
     // out. Their segments stay cached for coming back.
     if let Some(ps) = r.play_session_id.as_deref().filter(|p| !p.is_empty()) {
         s.transcoder.stop_owner(ps);
     }
-    if let Some((user, item)) = report_target(&s, &auth, &r).await? {
-        s.sessions.stopped(&auth).await;
+    if let Some((user, item)) = report_target(s, auth, r).await? {
+        let extras = extra_users(s, auth).await;
+        s.sessions.stopped(auth).await;
         if r.failed {
             return Ok(StatusCode::NO_CONTENT);
         }
@@ -769,26 +819,115 @@ async fn stopped(
                 },
             )
             .await?;
+        for extra in extras {
+            let stop = PlaybackStop {
+                position_ticks: r.position_ticks,
+                run_time_ticks: run_time,
+            };
+            if let Err(e) = s.db.playback_stopped(extra, item, stop).await {
+                tracing::warn!(error = %e, user = %extra, "saving a joined user's playback");
+            }
+        }
         let kind = if played {
             PlayEventKind::Finish
         } else {
             PlayEventKind::Stop
         };
-        log_event(&s, &auth, user, item, kind, Some(&r)).await;
-        playback_activity(&s, &auth, user, item, true).await;
+        log_event(s, auth, user, item, kind, Some(r)).await;
+        playback_activity(s, auth, user, item, true).await;
         playback_webhook(
-            &s,
-            &auth,
+            s,
+            auth,
             jf_webhook::NotificationType::PlaybackStop,
             item,
-            &r,
+            r,
             Some(played),
         )
         .await;
-        let v = viewer(&auth, None)?;
-        let _ = changed_because(&s, &v, item, "PlaybackFinished").await;
+        let v = viewer(auth, None)?;
+        let _ = changed_because(s, &v, item, "PlaybackFinished").await;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// A legacy `/PlayingItems/{id}` report: everything is in the query.
+fn legacy_report(item: JfId, q: &Q) -> PlaybackReport {
+    PlaybackReport {
+        item_id: Some(item),
+        position_ticks: q.int("PositionTicks"),
+        play_session_id: q.str("PlaySessionId").map(Into::into),
+        media_source_id: q.str("MediaSourceId").map(Into::into),
+        audio_stream_index: q.int("AudioStreamIndex"),
+        subtitle_stream_index: q.int("SubtitleStreamIndex"),
+        is_paused: q.bool("IsPaused").unwrap_or(false),
+        play_method: q.str("PlayMethod").map(Into::into),
+        is_muted: q.bool("IsMuted").unwrap_or(false),
+        volume_level: q.int("VolumeLevel"),
+        can_seek: q.bool("CanSeek"),
+        repeat_mode: q.str("RepeatMode").map(Into::into),
+        live_stream_id: q.str("LiveStreamId").map(Into::into),
+        next_media_type: q.str("NextMediaType").map(Into::into),
+        ..PlaybackReport::default()
+    }
+}
+
+async fn legacy_start(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path(id): Path<JfId>,
+    q: Q,
+) -> ApiResult<StatusCode> {
+    report_start(&s, &auth, &legacy_report(id, &q)).await
+}
+
+async fn legacy_progress(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path(id): Path<JfId>,
+    q: Q,
+) -> ApiResult<StatusCode> {
+    report_progress(&s, &auth, &legacy_report(id, &q)).await
+}
+
+async fn legacy_stop(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path(id): Path<JfId>,
+    q: Q,
+) -> ApiResult<StatusCode> {
+    report_stop(&s, &auth, &legacy_report(id, &q)).await
+}
+
+/// The `/Users/{userId}/PlayingItems/…` forms report for the caller; the
+/// user in the path must be them (or the caller an admin), as elsewhere.
+async fn user_legacy_start(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path((uid, id)): Path<(JfId, JfId)>,
+    q: Q,
+) -> ApiResult<StatusCode> {
+    viewer(&auth, Some(uid))?;
+    report_start(&s, &auth, &legacy_report(id, &q)).await
+}
+
+async fn user_legacy_progress(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path((uid, id)): Path<(JfId, JfId)>,
+    q: Q,
+) -> ApiResult<StatusCode> {
+    viewer(&auth, Some(uid))?;
+    report_progress(&s, &auth, &legacy_report(id, &q)).await
+}
+
+async fn user_legacy_stop(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path((uid, id)): Path<(JfId, JfId)>,
+    q: Q,
+) -> ApiResult<StatusCode> {
+    viewer(&auth, Some(uid))?;
+    report_stop(&s, &auth, &legacy_report(id, &q)).await
 }
 
 fn default_display_prefs(id: &str, client: &str) -> Value {
