@@ -21,7 +21,7 @@ pub mod tmdb;
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
-use jf_core::config::Config;
+use jf_core::config::{Config, Secret};
 use serde::{Deserialize, Serialize};
 
 /// Errors talking to a metadata service.
@@ -81,11 +81,17 @@ impl Providers {
     #[must_use]
     pub fn with_http(config: &Config, http: http::Http) -> Self {
         let m = &config.metadata;
-        let tmdb = m
-            .tmdb_api_key
-            .as_ref()
-            .filter(|k| !k.expose().trim().is_empty())
-            .map(|k| tmdb::Tmdb::new(http.clone(), k.expose()));
+        let set = |s: &Option<Secret>| {
+            s.as_ref()
+                .map(|k| k.expose().trim().to_owned())
+                .filter(|k| !k.is_empty())
+        };
+        // The v4 read token wins: it works for every endpoint we use.
+        let tmdb = match (set(&m.tmdb_read_token), set(&m.tmdb_api_key)) {
+            (Some(token), _) => Some(tmdb::Tmdb::with_read_token(http.clone(), token)),
+            (None, Some(key)) => Some(tmdb::Tmdb::new(http.clone(), key)),
+            (None, None) => None,
+        };
         let musicbrainz = m.musicbrainz.then(|| {
             let mb = musicbrainz::MusicBrainz::new(http.clone());
             match &m.musicbrainz_url {
@@ -218,6 +224,21 @@ mod tests {
             normalise_title("Law and Order")
         );
         assert_eq!(normalise_title("  WALL·E "), "wall e");
+    }
+
+    #[test]
+    fn tmdb_read_token_wins_over_api_key() {
+        let http = http::Http::new().unwrap();
+        let mut config = Config::default();
+        assert!(Providers::with_http(&config, http.clone()).tmdb.is_none());
+        config.metadata.tmdb_api_key = Some(Secret::new("v3key"));
+        let p = Providers::with_http(&config, http.clone());
+        assert!(!p.tmdb.unwrap().bearer);
+        config.metadata.tmdb_read_token = Some(Secret::new("v4token"));
+        let p = Providers::with_http(&config, http.clone());
+        assert!(p.tmdb.unwrap().bearer);
+        config.metadata.tmdb_read_token = Some(Secret::new("  "));
+        assert!(!Providers::with_http(&config, http).tmdb.unwrap().bearer);
     }
 
     #[test]

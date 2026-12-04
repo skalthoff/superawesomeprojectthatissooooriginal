@@ -18,6 +18,7 @@ jf-transcode.workspace = true
 jf-trickplay.workspace = true
 anyhow.workspace = true
 chrono-tz.workspace = true
+chrono.workspace = true
 jf-import.workspace = true
 jf-media.workspace = true
 jf-service.workspace = true

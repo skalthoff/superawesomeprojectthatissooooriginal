@@ -404,9 +404,46 @@ pub struct MediaInfo {
     pub tags: std::collections::BTreeMap<String, String>,
 }
 
+impl MediaInfo {
+    /// Do the stream indexes look like ffprobe's? A file's streams are
+    /// numbered from 0 with no repeats. Jellyfin numbered sidecar
+    /// subtitles first and shifted the file's own streams up; info
+    /// imported that way (before the importer renumbered) starts above 0,
+    /// and its indexes point at the wrong streams or past the last one.
+    #[must_use]
+    pub fn stream_indexes_ok(&self) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        self.streams.is_empty()
+            || (self
+                .streams
+                .iter()
+                .all(|s| s.index >= 0 && seen.insert(s.index))
+                && self.streams.iter().any(|s| s.index == 0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shifted_stream_indexes() {
+        let st = |index, kind: &str| MediaStream {
+            index,
+            kind: kind.into(),
+            ..MediaStream::default()
+        };
+        let mut m = MediaInfo {
+            streams: vec![st(0, "Video"), st(1, "Audio"), st(3, "Subtitle")],
+            ..MediaInfo::default()
+        };
+        assert!(m.stream_indexes_ok());
+        m.streams = vec![st(1, "Video"), st(2, "Audio")];
+        assert!(!m.stream_indexes_ok());
+        m.streams = vec![st(0, "Video"), st(0, "Audio")];
+        assert!(!m.stream_indexes_ok());
+        assert!(MediaInfo::default().stream_indexes_ok());
+    }
 
     #[test]
     fn display_titles() {

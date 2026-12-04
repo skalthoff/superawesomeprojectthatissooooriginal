@@ -85,6 +85,24 @@ async fn stored_fingerprints(
     Ok(rows.into_iter().map(|(id, p, f)| (id, (p, f))).collect())
 }
 
+impl Db {
+    /// Each stored item of a library: id to (path, scan fingerprint), read
+    /// as one JSON row.
+    pub(crate) async fn stored_fingerprints(
+        &self,
+        library_id: JfId,
+    ) -> Result<HashMap<String, (Option<String>, Option<String>)>> {
+        let rows: Vec<(String, Option<String>, Option<String>)> = self
+            .json_rows_bound(
+                "SELECT json_group_array(json_array(id, path, scan_fingerprint))
+                 FROM items WHERE library_id = ?",
+                &library_id.to_n(),
+            )
+            .await?;
+        Ok(rows.into_iter().map(|(id, p, f)| (id, (p, f))).collect())
+    }
+}
+
 fn scan_fingerprint(item: &ScannedItem) -> String {
     use md5::{Digest, Md5};
     format!("{:x}", Md5::digest(format!("{item:?}").as_bytes()))
@@ -229,6 +247,11 @@ impl Db {
     /// Names and years that metadata has filled in are kept; the scan only
     /// sets them on items that have not had a metadata refresh.
     pub async fn apply_scan(&self, library_id: JfId, items: &[ScannedItem]) -> Result<ScanStats> {
+        // Read what's stored before taking the write lock: on a 180k-item
+        // library this read takes seconds through row-at-a-time fetching,
+        // and every other write (playback state, favourites) would wait
+        // behind it. Only the scanner writes paths and fingerprints.
+        let mut existing = self.stored_fingerprints(library_id).await?;
         let mut tx = self.write_tx().await?;
         // Parents may come after children in scan order; check foreign keys
         // at commit.
@@ -236,7 +259,6 @@ impl Db {
             .execute(&mut *tx)
             .await?;
 
-        let mut existing = stored_fingerprints(&mut tx, library_id).await?;
         // Items that changed kind (or id) at the same path go first, before
         // any stored fingerprint is trusted: deleting a folder takes its
         // children with it, and those must then be written again.
@@ -303,7 +325,9 @@ impl Db {
                     series_id = excluded.series_id,
                     season_id = excluded.season_id,
                     owner_id = excluded.owner_id,
-                    primary_version_id = excluded.primary_version_id,
+                    primary_version_id = COALESCE(
+                        (SELECT primary_id FROM version_links WHERE alt_id = excluded.id),
+                        excluded.primary_version_id),
                     extra_type = excluded.extra_type,
                     name = CASE WHEN items.metadata_refreshed_at IS NULL
                                 THEN excluded.name ELSE items.name END,

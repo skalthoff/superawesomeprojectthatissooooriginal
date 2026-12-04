@@ -74,16 +74,8 @@ async fn restore(
         return Err(ApiError::NotFound);
     }
     s.backups.schedule_restore(&path).await.map_err(err)?;
-    // Answer first, then stop; the container's restart policy brings the
-    // server back up, and the restore is applied before the database opens.
-    let stop = s.shutdown.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        stop.notify_one();
-        // Open websockets can hold a graceful stop; don't wait for them.
-        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-        tracing::warn!("open connections didn't close; exiting for the restore");
-        std::process::exit(0);
-    });
+    // Answer first, then restart; the restore is applied before the
+    // database opens again.
+    crate::lifecycle::stop_server(&s, true).await;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -57,6 +57,9 @@ async fn run(
     mut socket: WebSocket,
 ) {
     let (conn, mut rx) = s.hub.connect(sid, user, libraries).await;
+    if auth.is_admin() {
+        s.hub.mark_admin(conn).await;
+    }
     let hello = message("ForceKeepAlive", json!(KEEP_ALIVE_SECS));
     if socket.send(Message::Text(hello.into())).await.is_err() {
         s.hub.disconnect(conn).await;
@@ -67,6 +70,9 @@ async fn run(
     // "ScheduledTasksInfoStart" does the same for the task list, which the
     // dashboard's Scheduled Tasks page and scan button show progress from.
     let mut tasks_every: Option<tokio::time::Interval> = None;
+    // "ActivityLogEntryStart": the dashboard's activity list refetches
+    // when told a new entry was written.
+    let mut activity: Option<tokio::sync::broadcast::Receiver<()>> = None;
     let mut idle = tokio::time::interval(Duration::from_secs(KEEP_ALIVE_SECS * 2));
     idle.tick().await;
     // A logged-out session loses its socket within this long.
@@ -87,6 +93,18 @@ async fn run(
                     i.tick().await;
                 }
                 None => std::future::pending::<()>().await,
+            }
+        };
+        let activity_tick = async {
+            match activity.as_mut() {
+                Some(r) => {
+                    use tokio::sync::broadcast::error::RecvError;
+                    match r.recv().await {
+                        Ok(()) | Err(RecvError::Lagged(_)) => true,
+                        Err(RecvError::Closed) => false,
+                    }
+                }
+                None => std::future::pending::<bool>().await,
             }
         };
         tokio::select! {
@@ -137,11 +155,25 @@ async fn run(
                         tasks_every = Some(tokio::time::interval(Duration::from_millis(every)));
                     }
                     "ScheduledTasksInfoStop" => tasks_every = None,
+                    "ActivityLogEntryStart" if auth.is_admin() => {
+                        activity = Some(s.activity_feed.subscribe());
+                    }
+                    "ActivityLogEntryStop" => activity = None,
                     _ => {}
                 }
             }
+            open = activity_tick => {
+                if !open {
+                    activity = None;
+                    continue;
+                }
+                let msg = message("ActivityLogEntry", json!([]));
+                if socket.send(Message::Text(msg.into())).await.is_err() {
+                    break;
+                }
+            }
             () = tasks_tick => {
-                let list = crate::routes::admin::task_list(&s);
+                let list = Value::Array(s.tasks.infos(&s).await);
                 let msg = message("ScheduledTasksInfo", list);
                 if socket.send(Message::Text(msg.into())).await.is_err() {
                     break;

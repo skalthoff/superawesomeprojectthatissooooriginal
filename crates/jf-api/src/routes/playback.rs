@@ -72,6 +72,18 @@ async fn playback_info(
     if let Some(ms) = q.str("MediaSourceId") {
         sources.retain(|src| src["Id"].as_str() == Some(ms));
     }
+    // The user's starting tracks; the decision below uses them when the
+    // client doesn't pick tracks itself.
+    if !is_audio {
+        let prefs = crate::stream_select::prefs_for(&s, v.user).await;
+        let data = match v.user {
+            Some(u) => s.db.user_data(u, &[item.id]).await?.remove(&item.id),
+            None => None,
+        };
+        for src in &mut sources {
+            crate::stream_select::apply(src, &prefs, data.as_ref());
+        }
+    }
     let token = auth.client.token.clone().unwrap_or_default();
     let play_session = format!(
         "{:x}",
@@ -87,6 +99,10 @@ async fn playback_info(
         .as_deref()
         .is_some_and(|d| d.to_ascii_lowercase().contains("firefox"));
     crate::policy::limit_video_playback(&auth, &mut ask.request);
+    if !is_audio && let Some(p) = &ask.profile {
+        // What this phone plays, for its downloads later.
+        s.downloads.remember(&crate::downloads::client_of(&auth), p);
+    }
     for src in &mut sources {
         let sid = src["Id"].as_str().unwrap_or_default().to_owned();
         let container = src["Container"].as_str().unwrap_or("mkv").to_owned();
@@ -111,13 +127,58 @@ async fn playback_info(
                 {
                     item = s.db.item(source_id).await?;
                 }
-                item.and_then(|i| {
-                    let m = crate::item_dto::media_info(&i)?;
-                    Some((source_id, m, i.path))
-                })
+                match item {
+                    Some(i) => match crate::item_dto::media_info(&i) {
+                        Some(mut m) => {
+                            // Sidecar subtitles too: a default one the
+                            // client can't render is burned in.
+                            m.streams
+                                .extend(crate::item_dto::external_streams(&i).await);
+                            Some((source_id, m, i.path))
+                        }
+                        None => None,
+                    },
+                    None => None,
+                }
             }
             Err(_) => None,
         };
+        // Tracks: the client's picks, else the user's defaults.
+        let mut ask = ask.clone();
+        let default_of = |k: &str| src[k].as_i64().and_then(|i| i32::try_from(i).ok());
+        if ask.request.audio_stream_index.is_none() {
+            ask.request.audio_stream_index = default_of("DefaultAudioStreamIndex");
+        }
+        if ask.request.subtitle_stream_index.is_none() {
+            ask.request.subtitle_stream_index = default_of("DefaultSubtitleStreamIndex");
+        }
+        // What will play is what the client should show as selected.
+        if let Some(a) = ask.request.audio_stream_index {
+            src["DefaultAudioStreamIndex"] = a.into();
+        }
+        if let Some(i) = ask.request.subtitle_stream_index {
+            src["DefaultSubtitleStreamIndex"] = i.into();
+        }
+        // Fonts for ASS/SSA subtitles.
+        if let Some((source_id, m, Some(path))) = &info
+            && m.streams.iter().any(|st| {
+                st.kind == "Subtitle"
+                    && !st.is_external
+                    && st.codec.as_deref().is_some_and(|c| {
+                        c.eq_ignore_ascii_case("ass") || c.eq_ignore_ascii_case("ssa")
+                    })
+            })
+        {
+            src["MediaAttachments"] = crate::routes::subtitles::media_attachments(
+                &s,
+                id,
+                *source_id,
+                std::path::Path::new(path),
+                &token,
+            )
+            .await
+            .into();
+        }
         let mut plan = None;
         if let Some((source_id, m, path)) = info
             && m.streams.iter().any(|st| st.kind == "Video")
@@ -142,7 +203,10 @@ async fn playback_info(
         let (method, out_container, hls) = match &plan {
             Some(p) if p.transcoding_url.is_some() => {
                 src["SupportsDirectPlay"] = false.into();
-                src["SupportsDirectStream"] = p.direct_stream.into();
+                // Clients read "direct stream" as "fetch the file as it is
+                // (Static=true)" and skip the TranscodingUrl, so a remux
+                // or partial transcode must not say so.
+                src["SupportsDirectStream"] = false.into();
                 src["SupportsTranscoding"] = true.into();
                 src["TranscodingUrl"] = p.transcoding_url.clone().into();
                 src["TranscodingSubProtocol"] = "hls".into();
@@ -197,6 +261,17 @@ async fn source_path(
     id: JfId,
     q: &Q,
 ) -> ApiResult<PathBuf> {
+    let (_, path) = source(s, v, id, q).await?;
+    Ok(path)
+}
+
+/// The item (or the version `MediaSourceId` names) and its file.
+async fn source(
+    s: &AppState,
+    v: &crate::routes::items::Viewer,
+    id: JfId,
+    q: &Q,
+) -> ApiResult<(jf_db::Item, PathBuf)> {
     let requested = visible_item(s, v, id).await?;
     let item = match q.id("MediaSourceId")? {
         Some(src) if src != id => {
@@ -213,14 +288,71 @@ async fn source_path(
     if item.kind.media_type().is_none() {
         return Err(ApiError::NotFound);
     }
-    let path = item.path.ok_or(ApiError::NotFound)?;
+    let path = item.path.clone().ok_or(ApiError::NotFound)?;
     if item.video_type.as_deref().is_some_and(|t| t != "VideoFile") {
         // Disc folders can't be served as one file; they need a remux.
         return Err(ApiError::BadRequest(
             "disc folders need transcoding, which is not available yet".into(),
         ));
     }
-    Ok(PathBuf::from(path))
+    Ok((item, PathBuf::from(path)))
+}
+
+/// A phone app downloading a film or episode gets a small copy (see
+/// `crate::downloads`): the copy when it's ready, else 503 with a
+/// `Retry-After` while it's made. `None`: serve the original.
+async fn phone_copy(
+    s: &AppState,
+    auth: &Authed,
+    v: &crate::routes::items::Viewer,
+    id: JfId,
+    q: &Q,
+    req: Request,
+    via_download_manager: bool,
+) -> ApiResult<Result<Response, Request>> {
+    let client = crate::downloads::client_of(auth);
+    let Some(dev) = s.downloads.phone(&client, via_download_manager) else {
+        return Ok(Err(req));
+    };
+    let (item, path) = source(s, v, id, q).await?;
+    if item.kind.media_type() != Some("Video") {
+        return Ok(Err(req));
+    }
+    let Some(info) = crate::item_dto::media_info(&item) else {
+        return Ok(Err(req));
+    };
+    match s.downloads.request(&path, &info, dev, true).await {
+        crate::downloads::Answer::Original => Ok(Err(req)),
+        crate::downloads::Answer::Pending { retry_after } => {
+            let mut resp = Response::new(Body::from(format!(
+                "A smaller copy for your phone is being made; ready in about {} min.",
+                retry_after.div_ceil(60)
+            )));
+            *resp.status_mut() = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+            let h = resp.headers_mut();
+            h.insert(header::RETRY_AFTER, HeaderValue::from(retry_after));
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            Ok(Ok(resp))
+        }
+        crate::downloads::Answer::Ready(copy) => {
+            let mut resp = serve_file(copy.clone(), req, true).await?;
+            // Named like the original, with the copy's extension.
+            let stem = path
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download")
+                .replace('"', "");
+            let ext = copy.extension().and_then(|e| e.to_str()).unwrap_or("mkv");
+            if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{stem}.{ext}\""))
+            {
+                resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+            }
+            Ok(Ok(resp))
+        }
+    }
 }
 
 fn content_type(path: &std::path::Path) -> &'static str {
@@ -301,6 +433,22 @@ async fn video_file(
     }
     crate::policy::require_playback(&auth)?;
     let v = viewer(&auth, None)?;
+    // Android's download manager fetching the file (Findroid's
+    // downloads): a phone copy. Players streaming it get the original.
+    let req = if q.bool("Static") == Some(true)
+        && req
+            .headers()
+            .get(header::USER_AGENT)
+            .and_then(|u| u.to_str().ok())
+            .is_some_and(|u| u.starts_with("AndroidDownloadManager"))
+    {
+        match phone_copy(&s, &auth, &v, id, &q, req, true).await? {
+            Ok(resp) => return Ok(resp),
+            Err(req) => req,
+        }
+    } else {
+        req
+    };
     let path = source_path(&s, &v, id, &q).await?;
     serve_file(path, req, false).await
 }
@@ -314,6 +462,10 @@ async fn download(
 ) -> ApiResult<Response> {
     crate::policy::require_download(&auth)?;
     let v = viewer(&auth, None)?;
+    let req = match phone_copy(&s, &auth, &v, id, &q, req, false).await? {
+        Ok(resp) => return Ok(resp),
+        Err(req) => req,
+    };
     let path = source_path(&s, &v, id, &q).await?;
     serve_file(path, req, true).await
 }

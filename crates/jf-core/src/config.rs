@@ -67,6 +67,8 @@ pub struct Config {
     pub detect_segments: bool,
     /// How video is transcoded: GPU, quality ladder, segment cache.
     pub transcoding: Transcoding,
+    /// Small copies for phone downloads.
+    pub downloads: Downloads,
     /// Seek-bar preview thumbnails.
     pub trickplay: TrickplayConfig,
     /// Database backups (the dashboard's Backups page, and nightly ones).
@@ -213,6 +215,36 @@ impl Default for Transcoding {
     }
 }
 
+/// The `[downloads]` table: what phone apps get when they download a film
+/// or episode.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Downloads {
+    /// Phone apps (Jellyfin for Android, Findroid) get a small copy
+    /// encoded on the GPU (AV1 where the phone plays it, else HEVC)
+    /// instead of the original file. Off: always the original.
+    pub phone_copies: bool,
+    /// Tallest picture in a copy.
+    pub max_height: i32,
+    /// AV1 video bitrate at `max_height`, kbit/s. HEVC copies get about
+    /// 1.2x, H.264 about 1.8x. 1000 makes a two-hour film about 1 GB.
+    pub av1_kbps: i64,
+    /// Size budget for kept copies, GB; the least recently downloaded
+    /// go first.
+    pub cache_max_gb: u64,
+}
+
+impl Default for Downloads {
+    fn default() -> Self {
+        Self {
+            phone_copies: true,
+            max_height: 720,
+            av1_kbps: 1000,
+            cache_max_gb: 30,
+        }
+    }
+}
+
 /// A credential: kept out of `Debug` output and logs.
 #[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
@@ -239,7 +271,8 @@ impl std::fmt::Debug for Secret {
 /// The `[metadata]` section: internet metadata providers.
 ///
 /// Credentials can also come from the environment
-/// (`JELLYFIN_RS_TMDB_API_KEY`, `JELLYFIN_RS_DISCOGS_TOKEN`), which wins
+/// (`JELLYFIN_RS_TMDB_API_KEY`, `JELLYFIN_RS_TMDB_READ_TOKEN`,
+/// `JELLYFIN_RS_DISCOGS_TOKEN`), which wins
 /// over the file, so a key never has to sit in a config file that is
 /// checked in or baked into an image.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -251,6 +284,9 @@ pub struct MetadataConfig {
     /// The server owner's own TMDB API key (v3 key or v4 read token).
     /// Without it, movies and series get no internet metadata.
     pub tmdb_api_key: Option<Secret>,
+    /// A TMDB v4 API read access token, sent as a bearer token. Used
+    /// instead of `tmdb_api_key` when both are set.
+    pub tmdb_read_token: Option<Secret>,
     /// A Discogs personal access token, for artist photos and biographies.
     pub discogs_token: Option<Secret>,
     /// MusicBrainz (and the Cover Art Archive) for albums and artists.
@@ -282,6 +318,7 @@ impl Default for MetadataConfig {
         Self {
             enabled: true,
             tmdb_api_key: None,
+            tmdb_read_token: None,
             discogs_token: None,
             musicbrainz: true,
             musicbrainz_url: None,
@@ -310,6 +347,7 @@ impl Default for Config {
             opensubtitles: OpenSubtitlesConfig::default(),
             detect_segments: true,
             transcoding: Transcoding::default(),
+            downloads: Downloads::default(),
             trickplay: TrickplayConfig::default(),
             backup: BackupConfig::default(),
         }
@@ -338,6 +376,9 @@ impl Config {
         let secret = |name: &str| get(name).filter(|v| !v.trim().is_empty()).map(Secret::new);
         if let Some(k) = secret("JELLYFIN_RS_TMDB_API_KEY") {
             self.metadata.tmdb_api_key = Some(k);
+        }
+        if let Some(t) = secret("JELLYFIN_RS_TMDB_READ_TOKEN") {
+            self.metadata.tmdb_read_token = Some(t);
         }
         if let Some(t) = secret("JELLYFIN_RS_DISCOGS_TOKEN") {
             self.metadata.discogs_token = Some(t);
@@ -370,6 +411,13 @@ impl Config {
             .dir
             .clone()
             .unwrap_or_else(|| self.data_dir.join("backups"))
+    }
+
+    /// Where the server's log files are written (and clients' uploaded
+    /// logs), as Jellyfin's `log` directory.
+    #[must_use]
+    pub fn log_dir(&self) -> PathBuf {
+        self.data_dir.join("log")
     }
 
     /// Where trickplay tiles are kept (Jellyfin's `data/trickplay`).
@@ -453,6 +501,12 @@ mod tests {
         c.apply_env(|k| (k == "JELLYFIN_RS_TMDB_API_KEY").then(|| "from-env".to_owned()));
         assert_eq!(c.metadata.tmdb_api_key, Some(Secret::new("from-env")));
         assert!(c.metadata.discogs_token.is_none());
+        assert!(c.metadata.tmdb_read_token.is_none());
+        c.apply_env(|k| (k == "JELLYFIN_RS_TMDB_READ_TOKEN").then(|| "eyJtoken".to_owned()));
+        assert_eq!(c.metadata.tmdb_read_token, Some(Secret::new("eyJtoken")));
+        // Empty variables (compose maps unset ones to "") change nothing.
+        c.apply_env(|_| Some(String::new()));
+        assert_eq!(c.metadata.tmdb_api_key, Some(Secret::new("from-env")));
         assert!(c.opensubtitles.api_key.is_none());
         let mut o = Config::parse("[opensubtitles]\napi_key = \"k\"\nusername = \"me\"").unwrap();
         o.apply_env(|k| (k == "JELLYFIN_RS_OPENSUBTITLES_PASSWORD").then(|| "pw".to_owned()));

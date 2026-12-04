@@ -186,6 +186,8 @@ impl BurnIn {
 #[derive(Debug, Clone)]
 pub enum VideoOut {
     Copy,
+    /// Music: audio only, cut on the fixed grid like an encode.
+    None,
     Encode {
         codec: VideoCodec,
         hdr: HdrHandling,
@@ -204,6 +206,8 @@ pub struct EncodeSpec {
     pub video_out: VideoOut,
     pub audio_out: Option<AudioTarget>,
     pub burn_in: Option<BurnIn>,
+    /// Output sample rate; `None` is 48 kHz.
+    pub audio_sample_rate: Option<i32>,
 }
 
 /// Can the Arc GPU decode this stream? Intel hardware has no H.264 High 10
@@ -357,6 +361,86 @@ pub fn build(
     start: u32,
     out_dir: &Path,
 ) -> Vec<OsString> {
+    let (mut a, seek) = head(spec, tier, tb, start, None);
+    let encode = !matches!(spec.video_out, VideoOut::Copy);
+
+    // Output: HLS segments on the grid.
+    let ext = spec.container.extension();
+    push(
+        &mut a,
+        &[
+            "-max_muxing_queue_size",
+            "2048",
+            "-output_ts_offset",
+            &secs(seek + TIMESTAMP_BASE),
+        ],
+    );
+    if spec.container == SegmentContainer::Ts {
+        push(&mut a, &["-muxdelay", "0", "-muxpreload", "0"]);
+    }
+    // A copy is cut at every keyframe (`hls_time` 0) into GOP files,
+    // which the manager joins into the segments of the keyframe grid: the
+    // muxer's own cuts depend on where the encode started.
+    let copy = !encode;
+    push(
+        &mut a,
+        &[
+            "-f",
+            "hls",
+            "-hls_time",
+            &if copy {
+                "0".to_owned()
+            } else {
+                secs(spec.layout.segment)
+            },
+            "-hls_list_size",
+            "0",
+            "-hls_playlist_type",
+            "vod",
+            "-hls_flags",
+            "temp_file",
+            "-start_number",
+            &if copy { 0 } else { start }.to_string(),
+        ],
+    );
+    match spec.container {
+        SegmentContainer::Ts => push(&mut a, &["-hls_segment_type", "mpegts"]),
+        SegmentContainer::Mp4 => push(
+            &mut a,
+            &[
+                "-hls_segment_type",
+                "fmp4",
+                "-hls_fmp4_init_filename",
+                &format!("init-{start}.mp4"),
+                "-hls_segment_options",
+                "movflags=+frag_discont",
+            ],
+        ),
+    }
+    a.push("-hls_segment_filename".into());
+    if copy {
+        a.push(
+            gop_dir(out_dir, start)
+                .join(format!("%d.{ext}"))
+                .into_os_string(),
+        );
+    } else {
+        a.push(out_dir.join(format!("%d.{ext}")).into_os_string());
+    }
+    a.push(out_dir.join(format!("job-{start}.m3u8")).into_os_string());
+    a
+}
+
+/// Devices, input, video and audio: everything before the output. Also
+/// returns where in the source the input was seeked to.
+#[allow(clippy::too_many_lines)]
+fn head(
+    spec: &EncodeSpec,
+    tier: Tier,
+    tb: &Toolbox,
+    start: u32,
+    file_subtitles: Option<&[i32]>,
+) -> (Vec<OsString>, f64) {
     let t0 = spec.layout.start(start);
     let mut a: Vec<OsString> = Vec::with_capacity(96);
     push(
@@ -373,7 +457,7 @@ pub fn build(
 
     let render = tb.render_node.to_string_lossy().into_owned();
     let encode = match &spec.video_out {
-        VideoOut::Copy => None,
+        VideoOut::Copy | VideoOut::None => None,
         VideoOut::Encode { codec, hdr, level } => Some((*codec, *hdr, *level)),
     };
     let ocl = encode.is_some_and(|(_, h, _)| h == HdrHandling::Tonemap)
@@ -433,7 +517,7 @@ pub fn build(
     // `Layout::copy_entry`), so the audio is there from the segment's
     // first frame; the video before it is thrown away.
     let seek = match spec.layout.copy_entry(start) {
-        Some((_, seek)) if encode.is_none() => seek,
+        Some((_, seek)) if matches!(spec.video_out, VideoOut::Copy) => seek,
         _ => t0,
     };
     if seek > 0.0 {
@@ -445,7 +529,9 @@ pub fn build(
     // Video.
     let vin = &spec.video_in;
     let mut map_video = format!("0:{}", vin.index);
+    let audio_only = matches!(spec.video_out, VideoOut::None);
     match encode {
+        None if audio_only => a.push("-vn".into()),
         None => {
             push(&mut a, &["-c:v:0", "copy"]);
             // Apple players take HEVC in fMP4 only as `hvc1`.
@@ -471,14 +557,31 @@ pub fn build(
     }
 
     // Maps.
-    push(&mut a, &["-map", &map_video]);
+    if !audio_only {
+        push(&mut a, &["-map", &map_video]);
+    }
     if let Some(ai) = spec.audio_index {
         push(&mut a, &["-map", &format!("0:{ai}")]);
     }
-    push(
-        &mut a,
-        &["-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn"],
-    );
+    match file_subtitles {
+        // A whole file keeps its chapters and the subtitles asked for.
+        Some(subs) => {
+            push(&mut a, &["-map_metadata", "-1"]);
+            for i in subs {
+                push(&mut a, &["-map", &format!("0:{i}")]);
+            }
+            if subs.is_empty() {
+                a.push("-sn".into());
+            } else {
+                push(&mut a, &["-c:s", "copy"]);
+            }
+            a.push("-dn".into());
+        }
+        None => push(
+            &mut a,
+            &["-map_metadata", "-1", "-map_chapters", "-1", "-sn", "-dn"],
+        ),
+    }
 
     // Audio.
     match spec.audio_out {
@@ -497,7 +600,7 @@ pub fn build(
                     "-ac:a:0",
                     &channels.to_string(),
                     "-ar:a:0",
-                    "48000",
+                    &spec.audio_sample_rate.unwrap_or(48_000).to_string(),
                 ],
             );
             if let Some(b) = bitrate {
@@ -510,70 +613,72 @@ pub fn build(
         }
     }
 
-    // Output: HLS segments on the grid.
-    let ext = spec.container.extension();
-    push(
-        &mut a,
-        &[
-            "-max_muxing_queue_size",
-            "2048",
-            "-output_ts_offset",
-            &secs(seek + TIMESTAMP_BASE),
-        ],
-    );
-    if spec.container == SegmentContainer::Ts {
-        push(&mut a, &["-muxdelay", "0", "-muxpreload", "0"]);
+    (a, seek)
+}
+
+/// The container of a whole-file encode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileContainer {
+    /// MP4 with the index at the front, for players that read it as a
+    /// download or over HTTP (Apple's need this).
+    Mp4,
+    /// Matroska: keeps text and bitmap subtitles.
+    Mkv,
+}
+
+impl FileContainer {
+    #[must_use]
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+        }
     }
-    // A copy is cut at every keyframe (`hls_time` 0) into GOP files,
-    // which the manager joins into the segments of the keyframe grid: the
-    // muxer's own cuts depend on where the encode started.
-    let copy = encode.is_none();
+}
+
+/// Build the ffmpeg arguments for encoding all of `spec`'s input into one
+/// file `out` (a download copy), on `tier`. `subtitles` are ffprobe
+/// indexes of subtitle streams copied along (Matroska only). Progress is
+/// written to stdout (`-progress pipe:1`).
+#[must_use]
+pub fn build_file(
+    spec: &EncodeSpec,
+    tier: Tier,
+    tb: &Toolbox,
+    container: FileContainer,
+    subtitles: &[i32],
+    out: &Path,
+) -> Vec<OsString> {
+    let subs: &[i32] = match container {
+        FileContainer::Mkv => subtitles,
+        FileContainer::Mp4 => &[],
+    };
+    let (mut a, _) = head(spec, tier, tb, 0, Some(subs));
+    // A file is not played as it arrives, so the rate can swing more
+    // than a stream's: hard scenes get bits from easy ones.
+    if let VideoOut::Encode { level, .. } = &spec.video_out {
+        for (flag, factor) in [("-maxrate:v:0", 2), ("-bufsize:v:0", 4)] {
+            if let Some(i) = a.iter().position(|x| x == flag)
+                && let Some(v) = a.get_mut(i + 1)
+            {
+                *v = (level.video_bitrate * factor).to_string().into();
+            }
+        }
+    }
     push(
         &mut a,
-        &[
-            "-f",
-            "hls",
-            "-hls_time",
-            &if copy {
-                "0".to_owned()
-            } else {
-                secs(spec.layout.segment)
-            },
-            "-hls_list_size",
-            "0",
-            "-hls_playlist_type",
-            "vod",
-            "-hls_flags",
-            "temp_file",
-            "-start_number",
-            &if copy { 0 } else { start }.to_string(),
-        ],
+        &["-max_muxing_queue_size", "4096", "-progress", "pipe:1"],
     );
-    match spec.container {
-        SegmentContainer::Ts => push(&mut a, &["-hls_segment_type", "mpegts"]),
-        SegmentContainer::Mp4 => push(
+    match container {
+        FileContainer::Mp4 => push(&mut a, &["-f", "mp4", "-movflags", "+faststart"]),
+        // Room for the seek index at the front, so a player can seek
+        // without reading to the end first.
+        FileContainer::Mkv => push(
             &mut a,
-            &[
-                "-hls_segment_type",
-                "fmp4",
-                "-hls_fmp4_init_filename",
-                &format!("init-{start}.mp4"),
-                "-hls_segment_options",
-                "movflags=+frag_discont",
-            ],
+            &["-f", "matroska", "-reserve_index_space", "1048576"],
         ),
     }
-    a.push("-hls_segment_filename".into());
-    if copy {
-        a.push(
-            gop_dir(out_dir, start)
-                .join(format!("%d.{ext}"))
-                .into_os_string(),
-        );
-    } else {
-        a.push(out_dir.join(format!("%d.{ext}")).into_os_string());
-    }
-    a.push(out_dir.join(format!("job-{start}.m3u8")).into_os_string());
+    a.push(out.as_os_str().to_owned());
     a
 }
 
@@ -868,6 +973,7 @@ mod tests {
                 bitrate: Some(192_000),
             }),
             burn_in: None,
+            audio_sample_rate: None,
         }
     }
 
@@ -886,6 +992,33 @@ mod tests {
             .map(|s| s.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    #[test]
+    fn audio_only_music_segments() {
+        let mut s = spec();
+        s.video_out = VideoOut::None;
+        s.audio_index = Some(0);
+        s.container = SegmentContainer::Mp4;
+        // AAC at 48 kHz: 141 frames of 1024 samples per segment.
+        s.layout = Layout::new(240.0, Some(46.875), 3.0);
+        let a = joined(&build(
+            &s,
+            Tier::Gpu(Accel::Qsv),
+            &tb(None),
+            10,
+            Path::new("/cache/x"),
+        ));
+        assert!(!a.contains("hw"), "{a}");
+        assert!(a.contains("-ss 30.080000 -i"), "{a}");
+        assert!(a.contains("-vn"), "{a}");
+        assert!(
+            !a.contains("-c:v") && !a.contains("-map 0:0 -map 0:0"),
+            "{a}"
+        );
+        assert!(a.contains("-map 0:0 -map_metadata"), "{a}");
+        assert!(a.contains("-hls_time 3.008000"), "{a}");
+        assert!(a.contains("-start_number 10"), "{a}");
     }
 
     #[test]

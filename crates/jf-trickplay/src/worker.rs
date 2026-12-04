@@ -1,19 +1,25 @@
-//! The background job: after each library refresh (and hourly), make tile
-//! sets for videos that have none, one at a time, newest first.
+//! The background job: make tile sets for videos that have none, one at a
+//! time, newest first. After each library refresh it covers libraries
+//! that extract during the scan; once a day, and when run from the
+//! dashboard, every library with trickplay on. Also moves tile sets
+//! between the data folder and the media when a library's "save with
+//! media" setting changes.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
-use jf_db::Db;
+use jf_db::{Db, TrickplayScope};
 use tokio::sync::{Notify, broadcast};
 
-use crate::{Generator, Thumbs};
+use crate::{Generator, Thumbs, item_dir, media_dir, place_set, set_name};
 
 #[derive(Default)]
 struct State {
     running: AtomicBool,
+    moving: AtomicBool,
     stop: AtomicBool,
     /// Videos handled in this pass, and how many there were to do.
     done: AtomicI64,
@@ -21,7 +27,7 @@ struct State {
     wake: Notify,
 }
 
-/// Where the job stands, for the scheduled-task list.
+/// Where a job stands, for the scheduled-task list.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Progress {
     pub running: bool,
@@ -34,18 +40,18 @@ pub struct Progress {
 pub struct Worker {
     db: Db,
     generator: Generator,
-    /// Make tiles on its own after scans; off, only when asked.
-    automatic: bool,
+    /// The server-wide switch; a library's own setting wins.
+    enabled: bool,
     state: Arc<State>,
 }
 
 impl Worker {
     #[must_use]
-    pub fn new(db: Db, generator: Generator, automatic: bool) -> Self {
+    pub fn new(db: Db, generator: Generator, enabled: bool) -> Self {
         Self {
             db,
             generator,
-            automatic,
+            enabled,
             state: Arc::default(),
         }
     }
@@ -67,7 +73,14 @@ impl Worker {
         }
     }
 
-    /// Start a pass now (the dashboard's "run" button).
+    /// Whether tile sets are being moved.
+    #[must_use]
+    pub fn moving(&self) -> bool {
+        self.state.moving.load(Ordering::Relaxed)
+    }
+
+    /// Start a pass over every library now (the dashboard's "run" button,
+    /// or a refresh that asked for tiles to be made again).
     pub fn trigger(&self) {
         self.state.wake.notify_one();
     }
@@ -83,29 +96,42 @@ impl Worker {
         self.generator.interval_ms() * 10_000
     }
 
-    /// Handle every video that needs it. Returns how many were handled.
+    fn scope(&self, after_scan: bool) -> TrickplayScope {
+        TrickplayScope {
+            enabled: self.enabled,
+            after_scan,
+        }
+    }
+
+    /// Handle every video that needs it: only in libraries that extract
+    /// during the scan when `after_scan`. Returns how many were handled.
     ///
     /// # Errors
     /// If the database fails.
-    pub async fn run_pass(&self) -> Result<usize, jf_db::DbError> {
+    pub async fn run_pass(&self, after_scan: bool) -> Result<usize, jf_db::DbError> {
         let s = &self.state;
-        s.running.store(true, Ordering::Relaxed);
+        if s.running.swap(true, Ordering::Relaxed) {
+            return Ok(0);
+        }
         s.stop.store(false, Ordering::Relaxed);
         s.done.store(0, Ordering::Relaxed);
-        let r = self.pass().await;
+        let r = self.pass(self.scope(after_scan)).await;
         s.running.store(false, Ordering::Relaxed);
         s.stop.store(false, Ordering::Relaxed);
         r
     }
 
-    async fn pass(&self) -> Result<usize, jf_db::DbError> {
+    async fn pass(&self, scope: TrickplayScope) -> Result<usize, jf_db::DbError> {
         let s = &self.state;
-        let (_, waiting) = self.db.trickplay_progress(self.min_ticks()).await?;
+        let (_, waiting) = self.db.trickplay_progress(scope, self.min_ticks()).await?;
         s.total.store(waiting, Ordering::Relaxed);
         let mut seen = HashSet::new();
         let mut done = 0;
         loop {
-            let batch = self.db.trickplay_candidates(self.min_ticks(), 16).await?;
+            let batch = self
+                .db
+                .trickplay_candidates(scope, self.min_ticks(), 16)
+                .await?;
             let fresh: Vec<_> = batch.into_iter().filter(|c| seen.insert(c.id)).collect();
             if fresh.is_empty() {
                 return Ok(done);
@@ -134,7 +160,11 @@ impl Worker {
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(path = %c.path, error = %e, "no trickplay thumbnails");
+                        if crate::generate::quiet_failure(&e) {
+                            tracing::debug!(path = %c.path, error = %e, "no trickplay thumbnails");
+                        } else {
+                            tracing::warn!(path = %c.path, error = %e, "no trickplay thumbnails");
+                        }
                         self.db.trickplay_failed(c.id, &e).await?;
                     }
                 }
@@ -144,9 +174,61 @@ impl Worker {
         }
     }
 
-    /// Run passes in the background: shortly after start, after each
-    /// library refresh event, hourly, and when triggered. Without
-    /// `automatic`, only when triggered.
+    /// Move every tile set to where its library wants it: beside the media
+    /// or in the data folder (upstream's "Migrate Trickplay Image
+    /// Location"). Returns how many sets moved; a set that can't be
+    /// written beside read-only media stays where it is.
+    ///
+    /// # Errors
+    /// If the database fails.
+    pub async fn move_pass(&self) -> Result<usize, jf_db::DbError> {
+        if self.state.moving.swap(true, Ordering::Relaxed) {
+            return Ok(0);
+        }
+        let r = self.moves().await;
+        self.state.moving.store(false, Ordering::Relaxed);
+        r
+    }
+
+    async fn moves(&self) -> Result<usize, jf_db::DbError> {
+        let placements = self.db.trickplay_placements().await?;
+        let ids: Vec<_> = placements.iter().map(|(id, _, _)| *id).collect();
+        let sets = self.db.trickplay_infos(&ids).await?;
+        let root = self.generator.root();
+        let mut moved = 0;
+        for (id, path, with_media) in placements {
+            for i in sets.get(&id).into_iter().flatten() {
+                let name = set_name(i.width, i.tile_width, i.tile_height);
+                let ours = item_dir(root, id).join(&name);
+                let beside = media_dir(&path).join(&name);
+                let (from, to) = if with_media {
+                    (ours, beside)
+                } else {
+                    (beside, ours)
+                };
+                if !has_tiles(&from) || has_tiles(&to) {
+                    continue;
+                }
+                match place_set(&from, &to).await {
+                    Ok(()) => moved += 1,
+                    Err(e) => tracing::warn!(
+                        from = %from.display(),
+                        to = %to.display(),
+                        error = %e,
+                        "moving trickplay tiles"
+                    ),
+                }
+            }
+            // Drop an emptied item folder in the data folder.
+            let _ = tokio::fs::remove_dir(item_dir(root, id)).await;
+        }
+        tracing::info!(moved, "trickplay tiles moved");
+        Ok(moved)
+    }
+
+    /// Run passes in the background: after each library refresh event
+    /// (libraries that extract during the scan), daily, and when triggered
+    /// (every library with trickplay on).
     pub fn spawn<T: Clone + Send + 'static>(
         self,
         mut events: broadcast::Receiver<T>,
@@ -154,29 +236,38 @@ impl Worker {
         tokio::spawn(async move {
             // Let startup (and a first scan) settle; a click on "run"
             // meanwhile starts at once.
-            let mut run = tokio::select! {
-                () = tokio::time::sleep(Duration::from_secs(60)) => self.automatic,
-                () = self.state.wake.notified() => true,
+            let mut after_scan = tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(60)) => false,
+                () = self.state.wake.notified() => false,
             };
+            // The daily pass keeps its own deadline, so refresh events
+            // (every 12 hours by default) don't keep putting it off.
+            const DAY: Duration = Duration::from_secs(24 * 3600);
+            let mut daily = tokio::time::Instant::now() + DAY;
             loop {
-                if run {
-                    match self.run_pass().await {
-                        Ok(0) => {}
-                        Ok(n) => tracing::info!(videos = n, "trickplay pass finished"),
-                        Err(e) => tracing::warn!(error = %e, "trickplay pass failed"),
-                    }
+                if !after_scan {
+                    daily = tokio::time::Instant::now() + DAY;
+                }
+                match self.run_pass(after_scan).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(videos = n, "trickplay pass finished"),
+                    Err(e) => tracing::warn!(error = %e, "trickplay pass failed"),
                 }
                 tokio::select! {
                     r = events.recv() => {
                         if matches!(r, Err(broadcast::error::RecvError::Closed)) {
                             return;
                         }
-                        run = self.automatic;
+                        after_scan = true;
                     }
-                    () = tokio::time::sleep(Duration::from_secs(3600)) => run = self.automatic,
-                    () = self.state.wake.notified() => run = true,
+                    () = tokio::time::sleep_until(daily) => after_scan = false,
+                    () = self.state.wake.notified() => after_scan = false,
                 }
             }
         })
     }
+}
+
+fn has_tiles(dir: &Path) -> bool {
+    dir.join("0.jpg").is_file()
 }

@@ -166,6 +166,7 @@ fn spec(
             bitrate: Some(192_000),
         }),
         burn_in: None,
+        audio_sample_rate: None,
     }
 }
 

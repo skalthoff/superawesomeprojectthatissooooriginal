@@ -44,6 +44,16 @@ async fn sign_out(s: &AppState, auth: &Authed, id: JfId) -> ApiResult<()> {
 /// A user webhook (created, deleted, updated, password changed), with the
 /// user as they are now (or were, when deleted).
 async fn user_event(s: &AppState, kind: jf_webhook::NotificationType, u: &User) {
+    use jf_webhook::NotificationType as N;
+    let activity = match kind {
+        N::UserCreated => Some("UserCreated"),
+        N::UserDeleted => Some("UserDeleted"),
+        N::UserPasswordChanged => Some("UserPasswordChanged"),
+        _ => None,
+    };
+    if let Some(a) = activity {
+        crate::activity::user_changed(s, u, a).await;
+    }
     let u = match s.db.user_by_id(u.id).await {
         Ok(Some(now)) => now,
         _ => u.clone(),

@@ -31,13 +31,41 @@ pub struct TrickplayCandidate {
     pub run_time_ticks: i64,
     /// The stored ffprobe result.
     pub media_info: Option<serde_json::Value>,
-    /// An earlier version of the file was handled: tiles on disk are of
-    /// that version, not this one.
+    /// An earlier version of the file was handled (or tiles were asked to
+    /// be made again): tiles on disk are not of this version.
     pub changed: bool,
+    /// The library keeps tiles beside the media (`movie.trickplay/`).
+    pub save_with_media: bool,
 }
 
-/// id, path, run time, media info, handled before.
-type CandidateRow = (String, String, Option<i64>, Option<String>, i64);
+/// id, path, run time, media info, handled before, save with media.
+type CandidateRow = (String, String, Option<i64>, Option<String>, i64, i64);
+
+/// Which libraries a pass covers. A library's own `LibraryOptions` flags
+/// win; where it has none, `enabled` stands in for both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrickplayScope {
+    /// The server-wide switch (`[trickplay] enabled`).
+    pub enabled: bool,
+    /// Only libraries that make tiles during their scan
+    /// (`ExtractTrickplayImagesDuringLibraryScan`).
+    pub after_scan: bool,
+}
+
+/// `SaveTrickplayWithMedia` of the item's library (`l`), as 0 or 1.
+const SAVE_WITH_MEDIA: &str =
+    "COALESCE(json_extract(l.options, '$.SaveTrickplayWithMedia'), 0) = 1";
+
+/// Videos the generator wants, in libraries (`l`) with trickplay on.
+/// Binds: enabled, after_scan, enabled, min_ticks.
+const WANTED: &str = "e.kind IN ('Movie', 'Episode', 'MusicVideo', 'Video')
+    AND e.path IS NOT NULL AND e.owner_id IS NULL
+    AND (e.video_type IS NULL OR e.video_type = 'VideoFile')
+    AND e.media_probed_at IS NOT NULL
+    AND e.media_probed_at IS e.file_modified_at
+    AND COALESCE(json_extract(l.options, '$.EnableTrickplayImageExtraction'), ?) = 1
+    AND (? = 0 OR COALESCE(json_extract(l.options, '$.ExtractTrickplayImagesDuringLibraryScan'), ?) = 1)
+    AND e.run_time_ticks >= ?";
 
 type InfoRow = (String, i64, i64, i64, i64, i64, i64, i64);
 
@@ -58,40 +86,44 @@ const INFO_COLS: &str =
 
 impl Db {
     /// Probed video files the generator hasn't handled at their current
-    /// version, newest first, at most `limit`. Extras, disc folders and
-    /// videos shorter than `min_ticks` are left out.
+    /// version, newest first, at most `limit`, in libraries with trickplay
+    /// on. Extras, disc folders and videos shorter than `min_ticks` are
+    /// left out.
     pub async fn trickplay_candidates(
         &self,
+        scope: TrickplayScope,
         min_ticks: i64,
         limit: i64,
     ) -> Result<Vec<TrickplayCandidate>> {
-        let rows: Vec<CandidateRow> = sqlx::query_as(
-            "SELECT e.id, e.path, e.run_time_ticks, e.media_info, t.item_id IS NOT NULL
+        let sql = format!(
+            "SELECT e.id, e.path, e.run_time_ticks, e.media_info, t.item_id IS NOT NULL,
+                    {SAVE_WITH_MEDIA}
              FROM items e
+             LEFT JOIN libraries l ON l.id = e.library_id
              LEFT JOIN trickplay_status t ON t.item_id = e.id
-             WHERE e.kind IN ('Movie', 'Episode', 'MusicVideo', 'Video')
-               AND e.path IS NOT NULL AND e.owner_id IS NULL
-               AND (e.video_type IS NULL OR e.video_type = 'VideoFile')
-               AND e.media_probed_at IS NOT NULL
-               AND e.media_probed_at IS e.file_modified_at
-               AND e.run_time_ticks >= ?
+             WHERE {WANTED}
                AND (t.item_id IS NULL OR t.file_stamp IS NOT e.file_modified_at)
              ORDER BY e.created_at DESC
-             LIMIT ?",
-        )
-        .bind(min_ticks)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
+             LIMIT ?"
+        );
+        let rows: Vec<CandidateRow> = sqlx::query_as(&sql)
+            .bind(scope.enabled)
+            .bind(scope.after_scan)
+            .bind(scope.enabled)
+            .bind(min_ticks)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows
             .into_iter()
-            .filter_map(|(id, path, rt, mi, changed)| {
+            .filter_map(|(id, path, rt, mi, changed, with_media)| {
                 Some(TrickplayCandidate {
                     id: id.parse().ok()?,
                     path,
                     run_time_ticks: rt.unwrap_or(0),
                     media_info: mi.and_then(|m| serde_json::from_str(&m).ok()),
                     changed: changed == 1,
+                    save_with_media: with_media == 1,
                 })
             })
             .collect())
@@ -99,24 +131,66 @@ impl Db {
 
     /// How many videos are done and how many are still waiting, for the
     /// scheduled task's progress.
-    pub async fn trickplay_progress(&self, min_ticks: i64) -> Result<(i64, i64)> {
-        let (done, waiting): (i64, i64) = sqlx::query_as(
+    pub async fn trickplay_progress(
+        &self,
+        scope: TrickplayScope,
+        min_ticks: i64,
+    ) -> Result<(i64, i64)> {
+        let sql = format!(
             "SELECT
                COALESCE(SUM(t.item_id IS NOT NULL AND t.file_stamp IS e.file_modified_at), 0),
                COALESCE(SUM(t.item_id IS NULL OR t.file_stamp IS NOT e.file_modified_at), 0)
              FROM items e
+             LEFT JOIN libraries l ON l.id = e.library_id
              LEFT JOIN trickplay_status t ON t.item_id = e.id
-             WHERE e.kind IN ('Movie', 'Episode', 'MusicVideo', 'Video')
-               AND e.path IS NOT NULL AND e.owner_id IS NULL
-               AND (e.video_type IS NULL OR e.video_type = 'VideoFile')
-               AND e.media_probed_at IS NOT NULL
-               AND e.media_probed_at IS e.file_modified_at
-               AND e.run_time_ticks >= ?",
-        )
-        .bind(min_ticks)
-        .fetch_one(&self.pool)
-        .await?;
+             WHERE {WANTED}"
+        );
+        let (done, waiting): (i64, i64) = sqlx::query_as(&sql)
+            .bind(scope.enabled)
+            .bind(scope.after_scan)
+            .bind(scope.enabled)
+            .bind(min_ticks)
+            .fetch_one(&self.pool)
+            .await?;
         Ok((done, waiting))
+    }
+
+    /// Have the generator make an item's tiles again (and those of every
+    /// video under it, for a library, series or season), even where tiles
+    /// are on disk.
+    pub async fn regenerate_trickplay(&self, under: JfId) -> Result<u64> {
+        let r = sqlx::query(
+            "INSERT INTO trickplay_status (item_id, file_stamp, done_at, error)
+             SELECT id, 'regenerate', ?, NULL FROM items
+             WHERE (id = ? OR library_id = ? OR series_id = ? OR season_id = ?)
+               AND kind IN ('Movie', 'Episode', 'MusicVideo', 'Video')
+             ON CONFLICT(item_id) DO UPDATE SET file_stamp = 'regenerate', error = NULL",
+        )
+        .bind(now())
+        .bind(under.to_n())
+        .bind(under.to_n())
+        .bind(under.to_n())
+        .bind(under.to_n())
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected())
+    }
+
+    /// Videos with tile sets: id, file path, and whether their library
+    /// keeps tiles beside the media.
+    pub async fn trickplay_placements(&self) -> Result<Vec<(JfId, String, bool)>> {
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(&format!(
+            "SELECT e.id, e.path, {SAVE_WITH_MEDIA} FROM items e
+             LEFT JOIN libraries l ON l.id = e.library_id
+             WHERE e.path IS NOT NULL
+               AND EXISTS (SELECT 1 FROM trickplay t WHERE t.item_id = e.id)"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, path, m)| Some((id.parse().ok()?, path, m == 1)))
+            .collect())
     }
 
     /// Store an item's tile sets, replacing any it had, and mark its

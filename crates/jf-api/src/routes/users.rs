@@ -36,15 +36,17 @@ async fn authenticate_by_name(
     State(state): State<AppState>,
     client: ClientInfo,
     remote: Remote,
+    crate::network::ClientIp(ip): crate::network::ClientIp,
     Json(body): Json<AuthenticateUserByName>,
 ) -> ApiResult<Json<Value>> {
     let name = body.username.unwrap_or_default();
     let pw = body.pw.unwrap_or_default();
     let Some(user) = state.db.user_by_name(name.trim()).await? else {
         auth_failed(&state, &client, name.trim(), None).await;
+        crate::activity::sign_in_failed(&state, name.trim(), ip).await;
         return Err(ApiError::Unauthorized);
     };
-    password_sign_in(&state, &client, remote, user, pw).await
+    password_sign_in(&state, &client, remote, ip, user, pw).await
 }
 
 /// The legacy `POST /Users/{id}/Authenticate?pw=`, kept for old clients.
@@ -52,6 +54,7 @@ async fn authenticate_by_id(
     State(state): State<AppState>,
     client: ClientInfo,
     remote: Remote,
+    crate::network::ClientIp(ip): crate::network::ClientIp,
     Path(id): Path<JfId>,
     q: Q,
     body: Option<Json<Value>>,
@@ -62,13 +65,14 @@ async fn authenticate_by_id(
         .map(str::to_owned)
         .or_else(|| body.and_then(|Json(b)| b["Pw"].as_str().map(str::to_owned)))
         .unwrap_or_default();
-    password_sign_in(&state, &client, remote, user, pw).await
+    password_sign_in(&state, &client, remote, ip, user, pw).await
 }
 
 async fn password_sign_in(
     state: &AppState,
     client: &ClientInfo,
     Remote(remote): Remote,
+    ip: Option<String>,
     user: User,
     pw: String,
 ) -> ApiResult<Json<Value>> {
@@ -76,6 +80,7 @@ async fn password_sign_in(
     if !verify_password(&user, pw.clone()).await? {
         crate::policy::failed_login(&state, &user).await?;
         auth_failed(&state, &client, &user.name, Some(user.id)).await;
+        crate::activity::sign_in_failed(&state, &user.name, ip).await;
         return Err(ApiError::Unauthorized);
     }
     // An imported Jellyfin hash is replaced with Argon2 on first login.
@@ -95,7 +100,9 @@ async fn password_sign_in(
     }
     crate::policy::successful_login(&state, &user).await?;
 
-    Ok(Json(sign_in(&state, &user, &client).await?))
+    let result = sign_in(&state, &user, &client).await?;
+    crate::activity::signed_in(&state, &user, ip).await;
+    Ok(Json(result))
 }
 
 /// The "authentication failure" webhook.

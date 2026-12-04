@@ -36,6 +36,10 @@ pub(crate) struct OldLibrary {
     pub name: String,
     pub collection_type: Option<String>,
     pub paths: Vec<String>,
+    /// The library's settings from `options.xml`, as `LibraryOptions` JSON
+    /// (scalar settings and string lists; `PathInfos` and `TypeOptions`
+    /// left out). Empty when there's no file.
+    pub options: Value,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +216,79 @@ type Obj = Map<String, Value>;
 type PrefMaps = (Obj, Obj);
 /// A display preference key and the top-level and custom fields to set.
 type PrefUpdate = ((JfId, String, String), Obj, Obj);
+
+/// `LibraryOptions` JSON from a library's `options.xml`: elements holding
+/// text become booleans, numbers or strings, and elements holding only
+/// `<string>` children become string lists. Nested settings (`PathInfos`,
+/// `TypeOptions`) and empty elements are left out, so defaults apply.
+pub(crate) fn library_options(xml: &str) -> Value {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut out = Map::new();
+    // Depth 1 is <LibraryOptions>, 2 a setting, 3 a list entry.
+    let mut depth = 0usize;
+    let mut key: Option<String> = None;
+    let mut text = String::new();
+    let mut list: Vec<Value> = Vec::new();
+    let mut nested = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                depth += 1;
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                match depth {
+                    2 => {
+                        key = Some(name);
+                        text.clear();
+                        list.clear();
+                        nested = false;
+                    }
+                    3 if name == "string" => text.clear(),
+                    d if d >= 3 => nested = true,
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if let Ok(t) = t.unescape() {
+                    text.push_str(&t);
+                }
+            }
+            Ok(Event::End(_)) => {
+                match depth {
+                    3 if !nested => list.push(Value::String(text.trim().to_owned())),
+                    2 => {
+                        if let Some(k) = key.take()
+                            && !nested
+                        {
+                            let t = text.trim();
+                            let v = if !list.is_empty() {
+                                Some(Value::Array(std::mem::take(&mut list)))
+                            } else if t.eq_ignore_ascii_case("true") {
+                                Some(Value::Bool(true))
+                            } else if t.eq_ignore_ascii_case("false") {
+                                Some(Value::Bool(false))
+                            } else if let Ok(n) = t.parse::<i64>() {
+                                Some(Value::from(n))
+                            } else if t.is_empty() {
+                                None
+                            } else {
+                                Some(Value::String(t.to_owned()))
+                            };
+                            if let Some(v) = v {
+                                out.insert(k, v);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    Value::Object(out)
+}
 
 fn id(s: Option<String>) -> Option<JfId> {
     s.and_then(|s| s.parse().ok())
@@ -776,6 +853,60 @@ impl OldServer {
         Ok(out)
     }
 
+    /// The dashboard's activity log (`ActivityLogs`), oldest first. User
+    /// ids are as the old server had them.
+    pub(crate) async fn activity_log(&self) -> Result<Vec<jf_db::NewActivity>, sqlx::Error> {
+        let rows = self
+            .select(
+                "ActivityLogs",
+                &[
+                    "Name",
+                    "Overview",
+                    "ShortOverview",
+                    "Type",
+                    "UserId",
+                    "ItemId",
+                    "DateCreated",
+                    "LogSeverity",
+                ],
+                "ORDER BY DateCreated",
+            )
+            .await?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (Some(name), Some(kind), Some(when)) = (
+                row.try_get::<Option<String>, _>("Name")?,
+                row.try_get::<Option<String>, _>("Type")?,
+                date(row.try_get("DateCreated")?),
+            ) else {
+                continue;
+            };
+            // Microsoft.Extensions.Logging.LogLevel, stored as a number.
+            let severity = match row.try_get::<Option<i64>, _>("LogSeverity").ok().flatten() {
+                Some(0) => "Trace",
+                Some(1) => "Debug",
+                Some(3) => "Warning",
+                Some(4) => "Error",
+                Some(5) => "Critical",
+                _ => "Information",
+            };
+            out.push(jf_db::NewActivity {
+                name,
+                overview: row.try_get("Overview")?,
+                short_overview: row.try_get("ShortOverview")?,
+                kind,
+                item_id: row
+                    .try_get::<Option<String>, _>("ItemId")?
+                    .filter(|i| !i.is_empty())
+                    .map(|i| i.parse::<JfId>().map_or(i, |id| id.to_n())),
+                user_id: id(row.try_get("UserId")?).filter(|u| *u != JfId::nil()),
+                severity: Some(severity.into()),
+                date: Some(when),
+            });
+        }
+        Ok(out)
+    }
+
     pub(crate) async fn api_keys(
         &self,
     ) -> Result<Vec<(String, String, Option<DateTime<Utc>>)>, sqlx::Error> {
@@ -846,7 +977,9 @@ impl OldServer {
             }
             // Newer releases keep the folders in options.xml (PathInfos)
             // rather than, or as well as, .mblink shortcut files.
-            if let Ok(x) = std::fs::read_to_string(dir.join("options.xml"))
+            let xml = std::fs::read_to_string(dir.join("options.xml")).ok();
+            let options = xml.as_deref().map_or_else(|| json!({}), library_options);
+            if let Some(x) = xml
                 && let Some(infos) = x
                     .find("<PathInfos>")
                     .and_then(|a| Some(&x[a..a + x[a..].find("</PathInfos>")?]))
@@ -878,6 +1011,7 @@ impl OldServer {
                 name,
                 collection_type: collection_type.filter(|c| c != "mixed"),
                 paths,
+                options,
             });
         }
         Ok(out)
@@ -1014,6 +1148,7 @@ impl OldServer {
         if out.is_empty() {
             return Ok(out);
         }
+        let mut external_before: HashMap<JfId, i32> = HashMap::new();
         for row in self
             .select(
                 "MediaStreamInfos",
@@ -1064,7 +1199,10 @@ impl OldServer {
             )
             .await?
         {
-            let Some(m) = id(row.try_get("ItemId")?).and_then(|i| out.get_mut(&i)) else {
+            let Some(m_id) = id(row.try_get("ItemId")?) else {
+                continue;
+            };
+            let Some(m) = out.get_mut(&m_id) else {
                 continue;
             };
             let s = |c: &str| {
@@ -1086,6 +1224,7 @@ impl OldServer {
             // playback time; stored here they'd be offered twice and read
             // as if embedded.
             if b("IsExternal") == Some(true) {
+                *external_before.entry(m_id).or_default() += 1;
                 continue;
             }
             let kind = match n("StreamType") {
@@ -1099,7 +1238,11 @@ impl OldServer {
             };
             let mut st = MediaStream {
                 kind: kind.to_owned(),
-                index: i("StreamIndex").unwrap_or_default(),
+                // Jellyfin numbers sidecar subtitles first and shifts the
+                // file's own streams up by as many; ffmpeg (and this
+                // server) number the file's streams from 0.
+                index: i("StreamIndex").unwrap_or_default()
+                    - external_before.get(&m_id).copied().unwrap_or(0),
                 codec: s("Codec"),
                 codec_tag: s("CodecTag"),
                 profile: s("Profile"),
@@ -1375,10 +1518,50 @@ impl OldServer {
         Ok(out)
     }
 
+    /// Per item, Jellyfin's stream index to this server's. Jellyfin numbers
+    /// sidecar subtitles 0..k and the file's own streams from k; this
+    /// server numbers the file's streams as ffmpeg does, from 0, and the
+    /// sidecars after them. Items without sidecars need no entry.
+    async fn stream_index_maps(&self) -> Result<HashMap<JfId, HashMap<i32, i32>>, sqlx::Error> {
+        let mut streams: HashMap<JfId, Vec<(i32, bool)>> = HashMap::new();
+        for row in self
+            .select(
+                "MediaStreamInfos",
+                &["ItemId", "StreamIndex", "IsExternal"],
+                "ORDER BY ItemId, StreamIndex",
+            )
+            .await?
+        {
+            let Some(item) = id(row.try_get("ItemId")?) else {
+                continue;
+            };
+            let Some(index) = row
+                .try_get::<Option<i64>, _>("StreamIndex")
+                .ok()
+                .flatten()
+                .and_then(|n| i32::try_from(n).ok())
+            else {
+                continue;
+            };
+            let external = row
+                .try_get::<Option<i64>, _>("IsExternal")
+                .ok()
+                .flatten()
+                .is_some_and(|v| v != 0);
+            streams.entry(item).or_default().push((index, external));
+        }
+        Ok(streams
+            .into_iter()
+            .filter(|(_, s)| s.iter().any(|(_, ext)| *ext))
+            .map(|(item, s)| (item, map_stream_indexes(&s)))
+            .collect())
+    }
+
     /// `(item, user, custom data key, data)` rows.
     pub(crate) async fn user_data(
         &self,
     ) -> Result<Vec<(JfId, JfId, Option<String>, UserData)>, sqlx::Error> {
+        let index_maps = self.stream_index_maps().await.unwrap_or_default();
         let rows = self
             .select(
                 "UserData",
@@ -1406,11 +1589,18 @@ impl OldServer {
                 continue;
             };
             let likes: Option<bool> = row.try_get("Likes")?;
+            let map = index_maps.get(&item);
             let idx = |c: &str| {
-                row.try_get::<Option<i64>, _>(c)
+                let n = row
+                    .try_get::<Option<i64>, _>(c)
                     .ok()
                     .flatten()
-                    .and_then(|n| i32::try_from(n).ok())
+                    .and_then(|n| i32::try_from(n).ok())?;
+                // -1 is "none"; a stream that no longer exists is dropped.
+                match map {
+                    Some(m) if n >= 0 => m.get(&n).copied(),
+                    _ => Some(n),
+                }
             };
             out.push((
                 item,
@@ -1653,6 +1843,27 @@ impl OldServer {
             .collect())
     }
 
+    /// Versions merged by hand (`MergeVersions`): (alternate, primary)
+    /// pairs from `LinkedChildren` rows of type LinkedAlternateVersion.
+    pub(crate) async fn merged_versions(&self) -> Result<Vec<(JfId, JfId)>, sqlx::Error> {
+        let rows = self
+            .select(
+                "LinkedChildren",
+                &["ParentId", "ChildId"],
+                "WHERE ChildType = 3",
+            )
+            .await?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let (Some(primary), Some(alt)) =
+                (id(row.try_get("ParentId")?), id(row.try_get("ChildId")?))
+            {
+                out.push((alt, primary));
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) async fn trickplay(&self) -> Result<Vec<OldTrickplay>, sqlx::Error> {
         let rows = self
             .select(
@@ -1798,6 +2009,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn library_options_from_xml() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<LibraryOptions xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <Enabled>true</Enabled>
+  <EnableTrickplayImageExtraction>false</EnableTrickplayImageExtraction>
+  <AutomaticRefreshIntervalDays>30</AutomaticRefreshIntervalDays>
+  <SeasonZeroDisplayName>Specials &amp; Extras</SeasonZeroDisplayName>
+  <SubtitleDownloadLanguages>
+    <string>eng</string>
+    <string>spa</string>
+  </SubtitleDownloadLanguages>
+  <DisabledLyricFetchers />
+  <PathInfos>
+    <MediaPathInfo><Path>/data/movies</Path></MediaPathInfo>
+  </PathInfos>
+  <TypeOptions><TypeOptions><Type>Movie</Type></TypeOptions></TypeOptions>
+</LibraryOptions>"#;
+        let o = library_options(xml);
+        assert_eq!(
+            o,
+            json!({
+                "Enabled": true,
+                "EnableTrickplayImageExtraction": false,
+                "AutomaticRefreshIntervalDays": 30,
+                "SeasonZeroDisplayName": "Specials & Extras",
+                "SubtitleDownloadLanguages": ["eng", "spa"],
+            })
+        );
+    }
+
+    #[test]
     fn virtual_paths_expand() {
         let v = [
             ("%AppDataPath%", "/config/data".to_owned()),
@@ -1864,5 +2106,52 @@ mod tests {
             select_list(&schema, "T", "t", &["A", "B"]),
             "t.\"A\" AS \"A\", NULL AS \"B\""
         );
+    }
+}
+
+/// Jellyfin's `(index, external)` streams of one item, in index order, to
+/// this server's numbering: the file's own streams from 0 in their order,
+/// then the sidecars.
+fn map_stream_indexes(streams: &[(i32, bool)]) -> HashMap<i32, i32> {
+    let mut map = HashMap::new();
+    let mut external_before = 0;
+    let mut last_internal = -1;
+    for &(index, external) in streams {
+        if external {
+            external_before += 1;
+        } else {
+            let new = index - external_before;
+            last_internal = last_internal.max(new);
+            map.insert(index, new);
+        }
+    }
+    let mut next = last_internal + 1;
+    for &(index, external) in streams {
+        if external {
+            map.insert(index, next);
+            next += 1;
+        }
+    }
+    map
+}
+
+#[cfg(test)]
+mod stream_index_tests {
+    use super::map_stream_indexes;
+
+    #[test]
+    fn sidecars_move_after_the_files_streams() {
+        // Jellyfin: 0 sidecar srt, 1 video, 2 audio, 3 audio, 4 embedded srt.
+        let m = map_stream_indexes(&[(0, true), (1, false), (2, false), (3, false), (4, false)]);
+        assert_eq!(m[&1], 0);
+        assert_eq!(m[&2], 1);
+        assert_eq!(m[&4], 3);
+        assert_eq!(m[&0], 4);
+    }
+
+    #[test]
+    fn no_sidecars_no_change() {
+        let m = map_stream_indexes(&[(0, false), (1, false)]);
+        assert_eq!((m[&0], m[&1]), (0, 1));
     }
 }

@@ -390,6 +390,64 @@ async fn image_effects_and_by_name_urls() {
     let conf = h.get("/System/Configuration").await;
     assert_eq!(conf["ContentTypes"], json!([]));
 
+    // Identify and the image picker answer in Jellyfin's shapes even with
+    // no metadata services configured.
+    let (st, v) = h
+        .call(
+            "POST",
+            "/Items/RemoteSearch/Movie",
+            Some(json!({"SearchInfo": {"Name": "Alien", "Year": 1979, "ProviderIds": {"Tmdb": null}}, "ItemId": id})),
+        )
+        .await;
+    assert_eq!((st, v), (StatusCode::OK, json!([])));
+    let (st, _) = h
+        .call("POST", "/Items/RemoteSearch/Game", Some(json!({})))
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let v = h
+        .get(&format!(
+            "/Items/{id}/RemoteImages?type=Primary&startIndex=0&limit=30"
+        ))
+        .await;
+    assert_eq!(
+        v,
+        json!({"Images": [], "TotalRecordCount": 0, "Providers": []})
+    );
+    assert_eq!(
+        h.get(&format!("/Items/{id}/RemoteImages/Providers")).await,
+        json!([])
+    );
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Items/RemoteSearch/Apply/{id}?replaceAllImages=false"),
+            Some(json!({"Name": "Alien", "ProviderIds": {"Tmdb": "348"}})),
+        )
+        .await;
+    // The ids are kept even with no service to look them up in.
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let item = h
+        .get(&format!("/Users/{}/Items/{id}?Fields=ProviderIds", h.user))
+        .await;
+    assert_eq!(item["ProviderIds"]["Tmdb"], "348");
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Items/{id}/RemoteImages/Download?type=Primary"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // Refresh with images off is accepted.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Items/{id}/Refresh?metadataRefreshMode=FullRefresh&imageRefreshMode=None&replaceAllMetadata=true&replaceAllImages=false"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
     // By name: no studio images here (404, routed), and a person with no
     // photo is the same.
     for uri in [
@@ -402,4 +460,78 @@ async fn image_effects_and_by_name_urls() {
         let (st, _, _) = h.raw("GET", uri, None).await;
         assert_eq!(st, StatusCode::NOT_FOUND, "{uri}");
     }
+}
+
+#[tokio::test]
+async fn kept_person_photos_are_served_and_tagged() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    let nfo = m.join("movies/Alien (1979)/movie.nfo");
+    std::fs::write(
+        &nfo,
+        "<movie><title>Alien</title><actor><name>Sigourney Weaver</name><role>Ripley</role></actor></movie>",
+    )
+    .unwrap();
+    // A photo kept for her (as the importer keeps Jellyfin's).
+    poster(m, "photos/sigourney.jpg");
+    let h = Harness::new().await;
+    let pid = jf_db::name_id(jf_core::item::ItemKind::Person, "Sigourney Weaver");
+    h.state
+        .db
+        .put_name_images(
+            pid,
+            "imported",
+            &["Primary", "Thumb"].map(|t| jf_db::ImageRecord {
+                image_type: t.into(),
+                path: m
+                    .join("photos/sigourney.jpg")
+                    .to_string_lossy()
+                    .into_owned(),
+                width: Some(400),
+                height: Some(600),
+                blurhash: None,
+                modified_at: "2024-01-01T00:00:00Z".into(),
+            }),
+        )
+        .await
+        .unwrap();
+    let movies_path = m.join("movies").to_string_lossy().into_owned();
+    h.call(
+        "POST",
+        "/Library/VirtualFolders?collectionType=movies&refreshLibrary=false&name=Movies",
+        Some(json!({"LibraryOptions": {"PathInfos": [{"Path": movies_path}]}})),
+    )
+    .await;
+    let lib = h.get("/Library/VirtualFolders").await[0]["ItemId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+    let movies = h
+        .get("/Items?IncludeItemTypes=Movie&Recursive=true&Fields=People")
+        .await;
+    let person = &movies["Items"][0]["People"][0];
+    assert_eq!(person["Name"], "Sigourney Weaver");
+    assert!(person["PrimaryImageTag"].is_string(), "{person}");
+
+    let (st, _, ct) = h
+        .raw(
+            "GET",
+            &format!("/Items/{}/Images/Primary", pid.to_n()),
+            None,
+        )
+        .await;
+    assert_eq!((st, ct.as_str()), (StatusCode::OK, "image/jpeg"));
+    let p = h.get("/Persons/Sigourney%20Weaver").await;
+    assert!(p["ImageTags"]["Primary"].is_string(), "{p}");
+    assert!(p["ImageTags"]["Thumb"].is_string(), "{p}");
+    let (st, _, _) = h
+        .raw("GET", "/Persons/Sigourney%20Weaver/Images/Thumb/0", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "every kept type is served");
 }

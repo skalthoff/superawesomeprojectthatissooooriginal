@@ -1,0 +1,384 @@
+{
+ "Name": "AndroidTV-Default",
+ "MaxStaticBitrate": 100000000,
+ "MaxStreamingBitrate": 100000000,
+ "TranscodingProfiles": [
+  {
+   "Type": "Video",
+   "Context": "Streaming",
+   "Container": "ts",
+   "Protocol": "hls",
+   "VideoCodec": "hevc,h264",
+   "AudioCodec": "aac,ac3,eac3,mp3",
+   "CopyTimestamps": false,
+   "EnableSubtitlesInManifest": true,
+   "Conditions": []
+  },
+  {
+   "Type": "Video",
+   "Context": "Streaming",
+   "Container": "mp4",
+   "Protocol": "hls",
+   "VideoCodec": "hevc,h264",
+   "AudioCodec": "aac,ac3,eac3,mp3,alac,flac,opus",
+   "CopyTimestamps": false,
+   "EnableSubtitlesInManifest": true,
+   "Conditions": []
+  },
+  {
+   "Type": "Audio",
+   "Context": "Streaming",
+   "Container": "ts",
+   "Protocol": "hls",
+   "AudioCodec": "aac",
+   "Conditions": []
+  }
+ ],
+ "DirectPlayProfiles": [
+  {
+   "Type": "Video",
+   "Container": "asf,hls,m4v,mkv,mov,mp4,ogm,ogv,ts,vob,webm,wmv,xvid",
+   "VideoCodec": "av1,h264,hevc,mpeg,mpeg2video,vc1,vp8,vp9",
+   "AudioCodec": "aac,aac_latm,ac3,alac,eac3,flac,mlp,mp2,mp3,opus,pcm_alaw,pcm_mulaw,pcm_s16le,pcm_s20le,pcm_s24le,vorbis"
+  },
+  {
+   "Type": "Audio",
+   "AudioCodec": "aac,aac_latm,ac3,alac,eac3,flac,mlp,mp2,mp3,opus,pcm_alaw,pcm_mulaw,pcm_s16le,pcm_s20le,pcm_s24le,vorbis"
+  }
+ ],
+ "ContainerProfiles": [],
+ "CodecProfiles": [
+  {
+   "Type": "Video",
+   "Codec": "h264",
+   "Conditions": [
+    {
+     "Condition": "EqualsAny",
+     "Property": "VideoProfile",
+     "Value": "high|main|baseline|constrained baseline|high 10",
+     "IsRequired": false
+    }
+   ],
+   "ApplyConditions": []
+  },
+  {
+   "Type": "Video",
+   "Codec": "h264",
+   "Conditions": [
+    {
+     "Condition": "LessThanEqual",
+     "Property": "VideoLevel",
+     "Value": "52",
+     "IsRequired": false
+    }
+   ],
+   "ApplyConditions": [
+    {
+     "Condition": "EqualsAny",
+     "Property": "VideoProfile",
+     "Value": "high|main|baseline|constrained baseline",
+     "IsRequired": false
+    }
+   ]
+  },
+  {
+   "Type": "Video",
+   "Codec": "h264",
+   "Conditions": [
+    {
+     "Condition": "LessThanEqual",
+     "Property": "VideoLevel",
+     "Value": "52",
+     "IsRequired": false
+    }
+   ],
+   "ApplyConditions": [
+    {
+     "Condition": "Equals",
+     "Property": "VideoProfile",
+     "Value": "high 10",
+     "IsRequired": false
+    }
+   ]
+  },
+  {
+   "Type": "Video",
+   "Codec": "h264",
+   "Conditions": [
+    {
+     "Condition": "LessThanEqual",
+     "Property": "RefFrames",
+     "Value": "12",
+     "IsRequired": false
+    }
+   ],
+   "ApplyConditions": [
+    {
+     "Condition": "GreaterThanEqual",
+     "Property": "Width",
+     "Value": "1200",
+     "IsRequired": false
+    }
+   ]
+  },
+  {
+   "Type": "Video",
+   "Codec": "h264",
+   "Conditions": [
+    {
+     "Condition": "LessThanEqual",
+     "Property": "RefFrames",
+     "Value": "4",
+     "IsRequired": false
+    }
+   ],
+   "ApplyConditions": [
+    {
+     "Condition": "GreaterThanEqual",
+     "Property": "Width",
+     "Value": "1900",
+     "IsRequired": false
+    }
+   ]
+  },
+  {
+   "Type": "Video",
+   "Codec": "hevc",
+   "Conditions": [
+    {
+     "Condition": "EqualsAny",
+     "Property": "VideoProfile",
+     "Value": "main|main 10",
+     "IsRequired": false
+    }
+   ],
+   "ApplyConditions": []
+  },
+  {
+   "Type": "Video",
+   "Codec": "hevc",
+   "Conditions": [
+    {
+     "Condition": "LessThanEqual",
+     "Property": "VideoLevel",
+     "Value": "153",
+     "IsRequired": false
+    }
+   ],
+   "ApplyConditions": [
+    {
+     "Condition": "Equals",
+     "Property": "VideoProfile",
+     "Value": "main",
+     "IsRequired": false
+    }
+   ]
+  },
+  {
+   "Type": "Video",
+   "Codec": "hevc",
+   "Conditions": [
+    {
+     "Condition": "LessThanEqual",
+     "Property": "VideoLevel",
+     "Value": "153",
+     "IsRequired": false
+    }
+   ],
+   "ApplyConditions": [
+    {
+     "Condition": "Equals",
+     "Property": "VideoProfile",
+     "Value": "main 10",
+     "IsRequired": false
+    }
+   ]
+  },
+  {
+   "Type": "Video",
+   "Codec": "av1",
+   "Conditions": [
+    {
+     "Condition": "Equals",
+     "Property": "VideoProfile",
+     "Value": "none",
+     "IsRequired": false
+    }
+   ],
+   "ApplyConditions": []
+  },
+  {
+   "Type": "Video",
+   "Codec": "vc1",
+   "Conditions": [
+    {
+     "Condition": "NotEquals",
+     "Property": "VideoProfile",
+     "Value": "none",
+     "IsRequired": false
+    }
+   ],
+   "ApplyConditions": []
+  },
+  {
+   "Type": "Video",
+   "Codec": "h264",
+   "Conditions": [
+    {
+     "Condition": "LessThanEqual",
+     "Property": "Width",
+     "Value": "4096",
+     "IsRequired": false
+    },
+    {
+     "Condition": "LessThanEqual",
+     "Property": "Height",
+     "Value": "2304",
+     "IsRequired": false
+    }
+   ],
+   "ApplyConditions": []
+  },
+  {
+   "Type": "Video",
+   "Codec": "hevc",
+   "Conditions": [
+    {
+     "Condition": "LessThanEqual",
+     "Property": "Width",
+     "Value": "4096",
+     "IsRequired": false
+    },
+    {
+     "Condition": "LessThanEqual",
+     "Property": "Height",
+     "Value": "2304",
+     "IsRequired": false
+    }
+   ],
+   "ApplyConditions": []
+  },
+  {
+   "Type": "Video",
+   "Codec": "hevc",
+   "Conditions": [
+    {
+     "Condition": "NotEquals",
+     "Property": "VideoRangeType",
+     "Value": "DOVIInvalid|DOVIWithEL|DOVIWithELHDR10Plus|DOVI|HDR10Plus",
+     "IsRequired": false
+    }
+   ],
+   "ApplyConditions": [
+    {
+     "Condition": "EqualsAny",
+     "Property": "VideoRangeType",
+     "Value": "DOVIInvalid|DOVIWithEL|DOVIWithELHDR10Plus|DOVI|HDR10Plus",
+     "IsRequired": false
+    }
+   ]
+  },
+  {
+   "Type": "VideoAudio",
+   "Conditions": [
+    {
+     "Condition": "LessThanEqual",
+     "Property": "AudioChannels",
+     "Value": "8",
+     "IsRequired": false
+    }
+   ],
+   "ApplyConditions": []
+  }
+ ],
+ "SubtitleProfiles": [
+  {
+   "Format": "vtt",
+   "Method": "Embed"
+  },
+  {
+   "Format": "vtt",
+   "Method": "External"
+  },
+  {
+   "Format": "vtt",
+   "Method": "Hls"
+  },
+  {
+   "Format": "webvtt",
+   "Method": "Embed"
+  },
+  {
+   "Format": "webvtt",
+   "Method": "External"
+  },
+  {
+   "Format": "webvtt",
+   "Method": "Hls"
+  },
+  {
+   "Format": "srt",
+   "Method": "Embed"
+  },
+  {
+   "Format": "srt",
+   "Method": "External"
+  },
+  {
+   "Format": "subrip",
+   "Method": "Embed"
+  },
+  {
+   "Format": "subrip",
+   "Method": "External"
+  },
+  {
+   "Format": "ttml",
+   "Method": "Embed"
+  },
+  {
+   "Format": "ttml",
+   "Method": "External"
+  },
+  {
+   "Format": "dvbsub",
+   "Method": "Embed"
+  },
+  {
+   "Format": "dvbsub",
+   "Method": "Encode"
+  },
+  {
+   "Format": "dvdsub",
+   "Method": "Embed"
+  },
+  {
+   "Format": "dvdsub",
+   "Method": "Encode"
+  },
+  {
+   "Format": "idx",
+   "Method": "Embed"
+  },
+  {
+   "Format": "idx",
+   "Method": "Encode"
+  },
+  {
+   "Format": "pgs",
+   "Method": "Encode"
+  },
+  {
+   "Format": "pgssub",
+   "Method": "Encode"
+  },
+  {
+   "Format": "ass",
+   "Method": "Encode"
+  },
+  {
+   "Format": "ssa",
+   "Method": "Encode"
+  }
+ ]
+}

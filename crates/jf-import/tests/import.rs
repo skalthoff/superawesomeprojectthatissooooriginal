@@ -51,6 +51,8 @@ CREATE TABLE Devices (Id INTEGER PRIMARY KEY, AccessToken TEXT, AppName TEXT, Ap
   IsActive INTEGER, UserId TEXT);
 CREATE TABLE ApiKeys (Id INTEGER PRIMARY KEY, AccessToken TEXT, DateCreated TEXT,
   DateLastActivity TEXT, Name TEXT);
+CREATE TABLE ActivityLogs (Id INTEGER PRIMARY KEY, Name TEXT, Overview TEXT, ShortOverview TEXT,
+  Type TEXT, UserId TEXT, ItemId TEXT, DateCreated TEXT, LogSeverity INTEGER, RowVersion INTEGER);
 CREATE TABLE BaseItems (Id TEXT PRIMARY KEY, Type TEXT, Path TEXT, Name TEXT, OriginalTitle TEXT,
   ForcedSortName TEXT, Overview TEXT, Tagline TEXT, OfficialRating TEXT, CommunityRating REAL,
   CriticRating REAL, ProductionYear INTEGER, PremiereDate TEXT, EndDate TEXT, IndexNumber INTEGER,
@@ -127,7 +129,7 @@ async fn imports_users_libraries_metadata_and_history() {
         &cfg,
         "root/default/Movies/options.xml",
         format!(
-            "<?xml version=\"1.0\"?>\n<LibraryOptions>\n  <PathInfos>\n    <MediaPathInfo>\n      <Path>{}</Path>\n    </MediaPathInfo>\n  </PathInfos>\n</LibraryOptions>\n",
+            "<?xml version=\"1.0\"?>\n<LibraryOptions>\n  <EnableLUFSScan>false</EnableLUFSScan>\n  <PathInfos>\n    <MediaPathInfo>\n      <Path>{}</Path>\n    </MediaPathInfo>\n  </PathInfos>\n</LibraryOptions>\n",
             media.join("movies").display()
         )
         .as_bytes(),
@@ -143,6 +145,11 @@ async fn imports_users_libraries_metadata_and_history() {
     // A poster in Jellyfin's own metadata folder.
     touch(&cfg, "metadata/library/ab/alien/poster.jpg", b"jpeg");
     touch(&cfg, "users/alice/profile.png", b"png");
+    touch(
+        &cfg,
+        "metadata/People/S/Sigourney Weaver/folder.jpg",
+        b"jpeg",
+    );
 
     let movie = JfId::for_item(
         ItemKind::Movie.type_full_name(),
@@ -206,6 +213,14 @@ async fn imports_users_libraries_metadata_and_history() {
             (chrono::Utc::now() - chrono::Duration::days(2)).format("%Y-%m-%d %H:%M:%S"),
             g(alice)
         )),
+        q(format!(
+            "INSERT INTO ActivityLogs (Name, ShortOverview, Type, UserId, DateCreated, LogSeverity)
+             VALUES ('alice successfully authenticated', 'IP address: 10.0.0.2',
+                     'AuthenticationSucceeded', '{}', '2025-03-01 10:00:00', 2),
+                    ('Scan Media Library failed', NULL, 'TaskFailed',
+                     '00000000-0000-0000-0000-000000000000', '2025-03-02 10:00:00', 4)",
+            g(alice)
+        )),
         q("INSERT INTO ApiKeys (AccessToken, Name, DateCreated)
              VALUES ('seerrkey', 'Jellyseerr', '2025-01-01 00:00:00')"
             .into()),
@@ -251,6 +266,17 @@ async fn imports_users_libraries_metadata_and_history() {
                 0, 1000, 1500, X'4c4b4e', '2024-01-01 00:00:00')",
             g(JfId::new_random()),
             g(movie)
+        )),
+        // A cast photo, on the old Person item under metadata/People.
+        q(format!(
+            "INSERT INTO BaseItems (Id, Type, Path, Name) VALUES ('{p}',
+               'MediaBrowser.Controller.Entities.Person',
+               '%MetadataPath%/People/S/Sigourney Weaver', 'Sigourney Weaver');
+             INSERT INTO BaseItemImageInfos VALUES ('{}', '{p}',
+               '%MetadataPath%/People/S/Sigourney Weaver/folder.jpg', 0, 400, 600, NULL,
+               '2024-01-01 00:00:00')",
+            g(JfId::new_random()),
+            p = g(person)
         )),
         q(format!(
             "INSERT INTO UserData (ItemId, UserId, CustomDataKey, IsFavorite, LastPlayedDate,
@@ -379,11 +405,14 @@ async fn imports_users_libraries_metadata_and_history() {
                WHERE Id = '{m}';
              UPDATE BaseItems SET Size = 999 WHERE Id = '{e}';
              INSERT INTO MediaStreamInfos VALUES
-               ('{m}', 0, 1, 'hevc', NULL, NULL, 1920, 1080, 10, 23.976, 'smpte2084', 1, NULL, 0),
-               ('{m}', 1, 0, 'eac3', 'eng', '5.1', NULL, NULL, NULL, NULL, NULL, 1, 6, 0),
-               ('{m}', 2, 2, 'srt', 'eng', NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, 1),
+               ('{m}', 0, 2, 'srt', 'eng', NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, 1),
+               ('{m}', 1, 1, 'hevc', NULL, NULL, 1920, 1080, 10, 23.976, 'smpte2084', 1, NULL, 0),
+               ('{m}', 2, 0, 'eac3', 'eng', '5.1', NULL, NULL, NULL, NULL, NULL, 1, 6, 0),
                ('{e}', 0, 1, 'h264', NULL, NULL, 1280, 720, 8, 25.0, NULL, 1, NULL, 0);
-             INSERT INTO Chapters VALUES ('{m}', 0, 0, 'Opening'), ('{m}', 1, 6000000000, 'Nostromo');",
+             INSERT INTO Chapters VALUES ('{m}', 0, 0, 'Opening'), ('{m}', 1, 6000000000, 'Nostromo');
+             UPDATE UserData SET AudioStreamIndex = 2, SubtitleStreamIndex = 0
+               WHERE ItemId = '{m}' AND UserId = '{a}' AND CustomDataKey = 'k1';",
+            a = g(alice),
             m = g(movie),
             e = g(episode)
         )
@@ -650,7 +679,21 @@ async fn imports_users_libraries_metadata_and_history() {
         (1, 1, 0),
         "libraries came from the prescan"
     );
+    assert_eq!(video.activity_log, 2);
+    let (log, _) = db.activity(&jf_db::ActivityQuery::default()).await.unwrap();
+    assert_eq!(log[0].severity, "Error");
+    assert_eq!(log[0].user_id, None);
+    assert_eq!(log[1].user_id, Some(alice));
+    assert_eq!(
+        log[1].short_overview.as_deref(),
+        Some("IP address: 10.0.0.2")
+    );
     assert_eq!(db.libraries().await.unwrap().len(), 2);
+    assert_eq!(
+        db.library(movies_lib).await.unwrap().unwrap().options,
+        serde_json::json!({ "EnableLUFSScan": false }),
+        "library settings come across"
+    );
     assert!(
         db.item(late).await.unwrap().is_some(),
         "rescanned at import"
@@ -677,6 +720,12 @@ async fn imports_users_libraries_metadata_and_history() {
     assert_eq!(info.streams.len(), 2, "the sidecar subtitle isn't stored");
     assert_eq!(info.streams[0].video_range_type.as_deref(), Some("HDR10"));
     assert_eq!(info.streams[1].channels, Some(6));
+    // Jellyfin numbered the sidecar subtitle 0 and the file's streams from 1.
+    assert_eq!(
+        (info.streams[0].index, info.streams[1].index),
+        (0, 1),
+        "the file's streams keep ffmpeg's numbering"
+    );
     assert_eq!(info.chapters[1].name.as_deref(), Some("Nostromo"));
     assert_eq!(m.container.as_deref(), Some("mkv"));
     let movies_needing_probe = db.items_needing_probe(movies_lib).await.unwrap();
@@ -721,6 +770,16 @@ async fn imports_users_libraries_metadata_and_history() {
         hooks.discord_options.len(),
         2,
         "both servers' Discord hooks carried over"
+    );
+    assert_eq!(video.name_images, 1);
+    let photo = db
+        .name_images(jf_db::name_id(ItemKind::Person, "Sigourney Weaver"))
+        .await
+        .unwrap();
+    assert_eq!(photo.len(), 1, "cast photo kept by the person's id");
+    assert!(
+        photo[0].path.starts_with(image_dir.to_str().unwrap()),
+        "copied out of the old config folder"
     );
     let settings = db.server_settings("x").await.unwrap();
     assert_eq!(settings.server_id, server_id, "clients see the same server");
@@ -832,6 +891,15 @@ async fn imports_users_libraries_metadata_and_history() {
     let d = db.user_data(alice, &[movie, gone]).await.unwrap();
     assert!(d[&movie].played && d[&movie].is_favorite && d[&movie].play_count == 2);
     assert!(d[&gone].played);
+    // Remembered tracks follow the renumbering: the audio was Jellyfin's 2,
+    // the sidecar subtitle its 0.
+    assert_eq!(
+        (
+            d[&movie].audio_stream_index,
+            d[&movie].subtitle_stream_index
+        ),
+        (Some(1), Some(2))
+    );
     let d = db.user_data(bob, &[movie, song]).await.unwrap();
     // The music server's older row for the movie doesn't erase the newer
     // resume point, but fills in the subtitle choice the video server lacked.

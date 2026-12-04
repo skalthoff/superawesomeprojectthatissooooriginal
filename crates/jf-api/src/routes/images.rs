@@ -92,7 +92,7 @@ pub fn router() -> Router<AppState> {
 
 /// `primary` → `Primary`, `backdrop` → `Backdrop` (paths arrive
 /// lowercased).
-fn image_type(kind: &str) -> Option<&'static str> {
+pub(crate) fn image_type(kind: &str) -> Option<&'static str> {
     const TYPES: [&str; 12] = [
         "Primary",
         "Art",
@@ -360,12 +360,21 @@ async fn serve(
     q: &Q,
 ) -> ApiResult<Response> {
     let kind = image_type(kind).ok_or(ApiError::NotFound)?;
-    let found = state
+    let mut found = state
         .db
         .item_images(id)
         .await?
         .into_iter()
         .find(|i| i.image_type == kind && i.idx == index);
+    // People, genres and studios keep theirs by name id.
+    if found.is_none() {
+        found = state
+            .db
+            .name_images(id)
+            .await?
+            .into_iter()
+            .find(|i| i.image_type == kind && i.idx == index);
+    }
     let img = match found {
         Some(i) => i,
         None if kind == "Primary" && index == 0 => {

@@ -514,7 +514,21 @@ async fn log_event(
 /// it had: progress is saved and the play is logged.
 pub(crate) async fn close_stale_playbacks(state: &AppState, quiet: chrono::Duration) {
     for (token, user, np) in state.sessions.take_stale(quiet).await {
-        let session = state.db.session(&token).await.ok().flatten();
+        close_playback(state, &token, user, np, "NoReports").await;
+    }
+}
+
+/// Stop a playback the player never reported stopped, at its last known
+/// position, with the usual resume and played rules.
+async fn close_playback(
+    state: &AppState,
+    token: &str,
+    user: JfId,
+    np: crate::live::NowPlaying,
+    reason: &str,
+) {
+    {
+        let session = state.db.session(token).await.ok().flatten();
         let run_time = state
             .db
             .item(np.item_id)
@@ -548,7 +562,7 @@ pub(crate) async fn close_stale_playbacks(state: &AppState, quiet: chrono::Durat
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(error = %e, "closing a playback nobody stopped");
-                continue;
+                return;
             }
         };
         let device_id = session.as_ref().map(|s| s.device_id.as_str());
@@ -582,7 +596,7 @@ pub(crate) async fn close_stale_playbacks(state: &AppState, quiet: chrono::Durat
                 "PlayStarted": so_far.started.map(|t| t.to_rfc3339()),
                 "PlaybackMethod": so_far.play_method.unwrap_or_else(|| "DirectPlay".into()),
                 "DeviceName": session.as_ref().map(|s| s.device_name.clone()),
-                "StopReason": "NoReports",
+                "StopReason": reason,
             })),
         };
         if let Err(err) = state.db.record_play_event(&e).await {
@@ -617,6 +631,14 @@ async fn report_target(
     }
 }
 
+/// The activity log's "is playing" / "has finished playing" entry.
+async fn playback_activity(s: &AppState, auth: &Authed, user: JfId, item: JfId, stopped: bool) {
+    if let Ok(Some(i)) = s.db.item(item).await {
+        let device = auth.client.device.as_deref().unwrap_or("Unknown device");
+        crate::activity::playback_entry(s, user, &i, device, stopped).await;
+    }
+}
+
 async fn playing(
     State(s): State<AppState>,
     auth: Authed,
@@ -624,7 +646,14 @@ async fn playing(
 ) -> ApiResult<StatusCode> {
     if let Some((user, item)) = report_target(&s, &auth, &r).await? {
         log_event(&s, &auth, user, item, PlayEventKind::Start, Some(&r)).await;
-        s.sessions.started(&auth, item, &r).await;
+        if let Some((token, prev_user, prev)) = s.sessions.started(&auth, item, &r).await {
+            close_playback(&s, &token, prev_user, prev, "NewPlayback").await;
+        }
+        if let Err(e) = s.db.playback_started(user, item).await {
+            tracing::warn!(error = %e, "counting a play");
+        }
+        remember_tracks(&s, user, item, &r).await;
+        playback_activity(&s, &auth, user, item, false).await;
         playback_webhook(
             &s,
             &auth,
@@ -638,12 +667,45 @@ async fn playing(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Remember the tracks a video plays with, so the next start picks them
+/// again (upstream's `RememberAudioSelections` and
+/// `RememberSubtitleSelections`; turning one off forgets the pick).
+async fn remember_tracks(s: &AppState, user: JfId, item: JfId, r: &PlaybackReport) {
+    if r.audio_stream_index.is_none() && r.subtitle_stream_index.is_none() {
+        return;
+    }
+    let Ok(Some(i)) = s.db.item(item).await else {
+        return;
+    };
+    if i.kind.media_type() != Some("Video") {
+        return;
+    }
+    let prefs = crate::stream_select::prefs_for(s, Some(user)).await;
+    let pick = |remember: bool, v: Option<i32>| match (remember, v) {
+        (true, Some(v)) => Some(Some(v)),
+        (true, None) => None,
+        (false, _) => Some(None),
+    };
+    if let Err(e) =
+        s.db.set_track_picks(
+            user,
+            item,
+            pick(prefs.remember_audio, r.audio_stream_index),
+            pick(prefs.remember_subtitles, r.subtitle_stream_index),
+        )
+        .await
+    {
+        tracing::warn!(error = %e, "could not remember track picks");
+    }
+}
+
 async fn progress(
     State(s): State<AppState>,
     auth: Authed,
     Json(r): Json<PlaybackReport>,
 ) -> ApiResult<StatusCode> {
     if let Some((user, item)) = report_target(&s, &auth, &r).await? {
+        remember_tracks(&s, user, item, &r).await;
         if let Some(p) = r.position_ticks {
             s.db.set_progress(user, item, p).await?;
             // Other devices (and the web client's own cards) update their
@@ -686,6 +748,11 @@ async fn stopped(
     auth: Authed,
     Json(r): Json<PlaybackReport>,
 ) -> ApiResult<StatusCode> {
+    // The player left: its encodes stop now rather than when they idle
+    // out. Their segments stay cached for coming back.
+    if let Some(ps) = r.play_session_id.as_deref().filter(|p| !p.is_empty()) {
+        s.transcoder.stop_owner(ps);
+    }
     if let Some((user, item)) = report_target(&s, &auth, &r).await? {
         s.sessions.stopped(&auth).await;
         if r.failed {
@@ -708,6 +775,7 @@ async fn stopped(
             PlayEventKind::Stop
         };
         log_event(&s, &auth, user, item, kind, Some(&r)).await;
+        playback_activity(&s, &auth, user, item, true).await;
         playback_webhook(
             &s,
             &auth,

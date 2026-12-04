@@ -335,7 +335,8 @@ async fn mkv_on_ios_gets_hls_with_levels_and_seekable_segments() {
 
     // H.264 the client can play: the video is remuxed, cut at the MKV's
     // keyframes (every 250 frames here), one level.
-    assert_eq!(src["SupportsDirectStream"], true, "{src}");
+    // Not "direct stream": clients would fetch the file as it is.
+    assert_eq!(src["SupportsDirectStream"], false, "{src}");
     let master = h.text(&url).await;
     let variants: Vec<&str> = master.lines().filter(|l| l.starts_with("hls1/")).collect();
     assert_eq!(variants.len(), 1, "{master}");
@@ -359,6 +360,29 @@ async fn mkv_on_ios_gets_hls_with_levels_and_seekable_segments() {
     // Master playlist: several levels, all advertising codecs.
     let master = h.text(&url).await;
     assert!(master.starts_with("#EXTM3U"));
+    assert!(!master.contains("IMAGE-STREAM"), "{master}");
+    // With trickplay tiles, the master playlist lists them, as upstream.
+    let jid: jf_core::id::JfId = id.parse().unwrap();
+    let set = jf_db::TrickplayInfo {
+        width: 320,
+        height: 180,
+        tile_width: 10,
+        tile_height: 10,
+        thumbnail_count: 12,
+        interval_ms: 10_000,
+        bandwidth: 5000,
+    };
+    h.state.db.save_trickplay(jid, &[set]).await.unwrap();
+    let with = h.text(&url).await;
+    assert!(
+        with.contains(&format!(
+            "#EXT-X-IMAGE-STREAM-INF:BANDWIDTH=5000,RESOLUTION=320x180,CODECS=\"jpeg\",URI=\"Trickplay/320/tiles.m3u8?MediaSourceId={}&ApiKey=",
+            jid.to_n()
+        )),
+        "{with}"
+    );
+    let without = h.text(&format!("{url}&EnableTrickplay=false")).await;
+    assert!(!without.contains("IMAGE-STREAM"), "{without}");
     let variants: Vec<&str> = master.lines().filter(|l| l.starts_with("hls1/")).collect();
     assert!(variants.len() >= 2, "{master}");
     assert!(master.contains("CODECS=\"avc1."));
@@ -412,6 +436,13 @@ async fn mkv_on_ios_gets_hls_with_levels_and_seekable_segments() {
         )
         .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
+}
+
+/// Bytes in a temporary file, for ffprobe.
+fn media_dir_file(bytes: &[u8]) -> tempfile::NamedTempFile {
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    std::io::Write::write_all(&mut f, bytes).unwrap();
+    f
 }
 
 fn ffmpeg_audio(file: &std::path::Path, codec: &str) {
@@ -515,14 +546,56 @@ async fn universal_audio_direct_and_transcoded() {
         std::fs::metadata(dir.join("01 Flac.flac")).unwrap().len()
     );
 
-    // ALAC on Web: AAC in ADTS.
+    // ALAC on Web: AAC over HLS, as upstream (master playlist from the
+    // universal URL, `main.m3u8` and fMP4 segments under `/Audio/{id}`).
     let (st, b, ct) = h
         .raw("GET", &format!("/Audio/{alac}/universal?{web}"), None)
         .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(ct, "audio/aac");
-    assert!(b.len() > 10_000, "{} bytes", b.len());
-    assert_eq!((b[0], b[1] & 0xF0), (0xFF, 0xF0), "ADTS sync");
+    assert_eq!(ct, "application/vnd.apple.mpegurl");
+    let master = String::from_utf8(b.to_vec()).unwrap();
+    assert!(master.contains("CODECS=\"mp4a.40.2\""), "{master}");
+    let variant = master
+        .lines()
+        .find(|l| l.starts_with("main.m3u8?"))
+        .unwrap();
+    let (st, b, _) = h
+        .raw("GET", &format!("/Audio/{alac}/{variant}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let media = String::from_utf8(b.to_vec()).unwrap();
+    let init = media
+        .lines()
+        .find_map(|l| l.strip_prefix("#EXT-X-MAP:URI=\""))
+        .map(|l| l.trim_end_matches('"'))
+        .unwrap();
+    assert!(init.starts_with("hls1/main/-1.mp4?"), "{media}");
+    let segs: Vec<&str> = media
+        .lines()
+        .filter(|l| l.starts_with("hls1/main/"))
+        .collect();
+    assert!(segs.len() >= 2, "{media}");
+    let mut whole = Vec::new();
+    for uri in std::iter::once(init).chain(segs.iter().copied()) {
+        let (st, b, ct) = h.raw("GET", &format!("/Audio/{alac}/{uri}"), None).await;
+        assert_eq!(st, StatusCode::OK, "{uri}");
+        assert_eq!(ct, "audio/mp4");
+        whole.extend_from_slice(&b);
+    }
+    let out = media_dir_file(&whole);
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(out.path())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "aac");
 
     // ALAC on Jellify today: the file.
     let (st, _, ct) = h

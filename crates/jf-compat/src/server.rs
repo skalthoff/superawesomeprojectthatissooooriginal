@@ -33,6 +33,13 @@ pub async fn start(dir: &Path) -> anyhow::Result<Local> {
             enabled: false,
             ..Default::default()
         },
+        // Scenarios are checked against real Jellyfin, whose downloads are
+        // always the original file; phone copies have their own test
+        // (jf-api tests/downloads.rs).
+        downloads: jf_core::config::Downloads {
+            phone_copies: false,
+            ..Default::default()
+        },
         ffmpeg: std::env::var_os("JF_COMPAT_FFMPEG").map_or_else(|| "ffmpeg".into(), Into::into),
         ffprobe: std::env::var_os("JF_COMPAT_FFPROBE").map_or_else(|| "ffprobe".into(), Into::into),
         ..Config::default()

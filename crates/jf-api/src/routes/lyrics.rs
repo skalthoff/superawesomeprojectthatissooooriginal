@@ -93,7 +93,7 @@ fn signature(item: &Item) -> Option<(String, String, Option<String>, Option<f64>
 }
 
 /// Lyrics for a track from any source, looking LRCLIB up if needed.
-async fn find(s: &AppState, item: &Item) -> ApiResult<Option<Lyrics>> {
+pub(crate) async fn lyrics_for_track(s: &AppState, item: &Item) -> ApiResult<Option<Lyrics>> {
     if let Some(text) = local(item).await {
         return Ok(Some(parse(&text)));
     }
@@ -132,7 +132,10 @@ async fn lyrics(
     Path(id): Path<JfId>,
 ) -> ApiResult<Json<Lyrics>> {
     let item = track(&s, &auth, id).await?;
-    find(&s, &item).await?.map(Json).ok_or(ApiError::NotFound)
+    lyrics_for_track(&s, &item)
+        .await?
+        .map(Json)
+        .ok_or(ApiError::NotFound)
 }
 
 /// Upstream's `LyricManagement` policy: admins, or users allowed to

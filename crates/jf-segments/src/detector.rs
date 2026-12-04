@@ -40,6 +40,17 @@ impl Detector {
     /// # Errors
     /// If the database fails.
     pub async fn run_pass(&self) -> Result<usize, jf_db::DbError> {
+        self.run_pass_until(|| false).await
+    }
+
+    /// [`run_pass`](Self::run_pass), stopping between seasons once `stop`
+    /// says so. Passes never overlap: a second waits for the first.
+    ///
+    /// # Errors
+    /// If the database fails.
+    pub async fn run_pass_until(&self, stop: impl Fn() -> bool) -> Result<usize, jf_db::DbError> {
+        static PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _one_at_a_time = PASS.lock().await;
         let mut done = 0;
         let mut seen = std::collections::HashSet::new();
         loop {
@@ -49,6 +60,9 @@ impl Detector {
                 return Ok(done);
             }
             for season in fresh {
+                if stop() {
+                    return Ok(done);
+                }
                 self.analyze(season).await?;
                 done += 1;
             }

@@ -152,6 +152,16 @@ impl Db {
         .await?;
         Ok(u64::try_from(n).unwrap_or(0))
     }
+
+    /// The collections an item belongs to.
+    pub async fn collections_containing(&self, item: JfId) -> Result<Vec<JfId>> {
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT collection_id FROM collection_items WHERE item_id = ?")
+                .bind(item.to_n())
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows.into_iter().filter_map(|(c,)| c.parse().ok()).collect())
+    }
 }
 
 #[cfg(test)]

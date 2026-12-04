@@ -23,6 +23,7 @@ use jf_db::{Db, ImageRecord, ImportedSession, MetadataUpdate, UserData};
 use jf_service::Refresher;
 use serde_json::{Value, json};
 
+use old::OldImage;
 pub use old::OldServer;
 
 #[derive(Debug, thiserror::Error)]
@@ -100,6 +101,8 @@ pub struct Report {
     pub user_images: usize,
     pub sessions: usize,
     pub api_keys: usize,
+    /// Dashboard activity log entries carried over.
+    pub activity_log: usize,
     pub libraries: usize,
     pub items_matched: usize,
     pub items_unmatched: usize,
@@ -112,6 +115,8 @@ pub struct Report {
     pub user_data_dropped: usize,
     pub display_preferences: usize,
     pub segments: usize,
+    /// Versions merged by hand, carried over.
+    pub merged_versions: usize,
     pub play_events: usize,
     pub collections: usize,
     pub collection_items: usize,
@@ -143,6 +148,8 @@ pub struct Report {
     /// folder was missing or incomplete (made again by the generator).
     pub trickplay: usize,
     pub trickplay_missing: usize,
+    /// Photos of people (and genre and studio images), kept by name.
+    pub name_images: usize,
 }
 
 /// Import every source, in order. The first source's users keep their ids;
@@ -317,6 +324,12 @@ async fn import_libraries(
             if l.paths != lib.paths {
                 db.update_library_paths(lib.id, &lib.paths).await?;
             }
+            // A prescan made it without the old server's settings.
+            if l.options.as_object().is_none_or(serde_json::Map::is_empty)
+                && lib.options.as_object().is_some_and(|o| !o.is_empty())
+            {
+                db.update_library_options(lib.id, &lib.options).await?;
+            }
             l.name.clone()
         } else {
             let name = if existing
@@ -332,7 +345,7 @@ async fn import_libraries(
                 &name,
                 lib.collection_type.as_deref(),
                 &lib.paths,
-                &json!({}),
+                &lib.options,
             )
             .await?;
             created += 1;
@@ -436,6 +449,14 @@ async fn import_one(
         }
     }
 
+    for mut a in old.activity_log().await? {
+        // Entries about a user who was merged into another point at them.
+        a.user_id = a.user_id.map(|u| user_map.get(&u).copied().unwrap_or(u));
+        if db.import_activity(&a).await? {
+            r.activity_log += 1;
+        }
+    }
+
     r.libraries = import_libraries(db, refresher, old, src, opts, libs_done).await?;
 
     // Collections keep their old ids. Created before metadata is matched,
@@ -535,6 +556,21 @@ async fn import_one(
             if it.kind.is_some_and(|k| k.media_type().is_some()) {
                 r.items_unmatched += 1;
             }
+            // People, genres and studios have no item here; their photos
+            // are kept by their by-name id.
+            if let (
+                Some(kind @ (ItemKind::Person | ItemKind::Genre | ItemKind::Studio)),
+                Some(name),
+                Some(imgs),
+            ) = (it.kind, it.update.name.as_deref(), images.get(&it.id))
+            {
+                let nid = jf_db::name_id(kind, name);
+                let records = image_records(imgs, src, nid, &opts.image_dir);
+                if !records.is_empty() {
+                    r.name_images += records.len();
+                    db.put_name_images(nid, "imported", &records).await?;
+                }
+            }
             continue;
         };
         r.items_matched += 1;
@@ -563,29 +599,12 @@ async fn import_one(
                 .into_iter()
                 .map(|i| i.path)
                 .collect();
-            let mut records = Vec::new();
-            for img in imgs {
-                let Some(path) = translate(&img.path, src) else {
-                    continue;
-                };
-                if local.contains(&path) {
-                    continue;
-                }
-                let Some(stored) = copy_image(&path, src, id, &opts.image_dir) else {
-                    continue;
-                };
-                records.push(ImageRecord {
-                    image_type: img.image_type.clone(),
-                    path: stored,
-                    width: img.width,
-                    height: img.height,
-                    blurhash: img.blurhash.clone(),
-                    modified_at: img
-                        .modified
-                        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
-                        .unwrap_or_default(),
-                });
-            }
+            let fresh: Vec<OldImage> = imgs
+                .iter()
+                .filter(|i| translate(&i.path, src).is_none_or(|p| !local.contains(&p)))
+                .cloned()
+                .collect();
+            let records = image_records(&fresh, src, id, &opts.image_dir);
             r.images += records.len();
             if !records.is_empty() {
                 db.replace_images(id, "imported", &records).await?;
@@ -604,7 +623,9 @@ async fn import_one(
         let Some((size, modified)) = facts.get(id) else {
             continue;
         };
-        if m.size.is_none() || *size != m.size {
+        // Stale, or numbered in a way that would point at wrong streams:
+        // the file is probed again instead.
+        if m.size.is_none() || *size != m.size || !m.info.stream_indexes_ok() {
             r.media_info_stale += 1;
             continue;
         }
@@ -808,6 +829,18 @@ async fn import_one(
         db.upsert_media_segment(s.id, item, &s.kind, s.start, s.end, s.provider.as_deref())
             .await?;
         r.segments += 1;
+    }
+
+    // Versions merged by hand on the old server.
+    let mut merges: HashMap<JfId, Vec<JfId>> = HashMap::new();
+    for (alt, primary) in old.merged_versions().await? {
+        if let (Some(&alt), Some(&primary)) = (id_map.get(&alt), id_map.get(&primary)) {
+            merges.entry(primary).or_default().push(alt);
+        }
+    }
+    for (primary, alts) in &merges {
+        db.merge_versions(*primary, alts).await?;
+        r.merged_versions += alts.len();
     }
 
     // Trickplay tiles, so seek previews needn't be made again.
@@ -1055,6 +1088,28 @@ fn translate(path: &str, src: &Source) -> Option<String> {
     }
     // Media paths stay as they are unless remapped.
     path.starts_with('/').then(|| src.map_media(path))
+}
+
+/// The old server's images of an item as records here, copied out of its
+/// config folder.
+fn image_records(imgs: &[OldImage], src: &Source, id: JfId, dir: &Path) -> Vec<ImageRecord> {
+    imgs.iter()
+        .filter_map(|img| {
+            let path = translate(&img.path, src)?;
+            let stored = copy_image(&path, src, id, dir)?;
+            Some(ImageRecord {
+                image_type: img.image_type.clone(),
+                path: stored,
+                width: img.width,
+                height: img.height,
+                blurhash: img.blurhash.clone(),
+                modified_at: img
+                    .modified
+                    .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+                    .unwrap_or_default(),
+            })
+        })
+        .collect()
 }
 
 /// Copy an image out of the old config folder, so the import doesn't
