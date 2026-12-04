@@ -48,17 +48,29 @@ struct Source {
 }
 
 /// Can `info`'s video be remuxed? Copied video is cut at the source's
-/// keyframes, so it needs the file's keyframe index (Matroska Cues);
-/// without one the video is encoded.
+/// keyframes, so it needs the file's keyframe index (Matroska Cues) or
+/// keyframes the Keyframe Extractor task stored; without either the
+/// video is encoded.
 pub async fn keyframes(
     s: &AppState,
     path: &std::path::Path,
     info: &MediaInfo,
 ) -> Option<std::sync::Arc<[f64]>> {
     let video = jf_transcode::decision::main_video(info)?;
-    s.transcoder
+    if let Some(k) = s
+        .transcoder
         .keyframes(path, info.container.as_deref(), video.index)
         .await
+    {
+        return Some(k);
+    }
+    // Found earlier by the Keyframe Extractor task, for this very file.
+    let (size, mtime) = crate::library_jobs::file_stamp(path).await?;
+    let p = path.to_str()?;
+    match s.db.stored_keyframes(p, size, mtime).await {
+        Ok(Some(t)) if !t.is_empty() => Some(t.into()),
+        _ => None,
+    }
 }
 
 async fn source(s: &AppState, auth: &Authed, id: JfId, q: &Q) -> ApiResult<Source> {
