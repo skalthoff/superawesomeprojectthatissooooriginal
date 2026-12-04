@@ -18,6 +18,7 @@ mod housekeeping;
 mod hub;
 mod image_effects;
 mod item_dto;
+mod library_images;
 mod library_jobs;
 pub mod lifecycle;
 mod live;

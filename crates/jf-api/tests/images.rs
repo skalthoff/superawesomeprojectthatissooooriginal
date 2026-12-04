@@ -535,3 +535,105 @@ async fn kept_person_photos_are_served_and_tagged() {
         .await;
     assert_eq!(st, StatusCode::OK, "every kept type is served");
 }
+
+#[tokio::test]
+async fn library_tiles_get_a_picture_like_jellyfins() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    poster(m, "movies/Alien (1979)/poster.jpg");
+    let h = Harness::new().await;
+    let movies_path = m.join("movies").to_string_lossy().into_owned();
+    let (st, _) = h
+        .call(
+            "POST",
+            "/Library/VirtualFolders?collectionType=movies&refreshLibrary=false&name=Movies",
+            Some(json!({"LibraryOptions": {"PathInfos": [{"Path": movies_path}]}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let lib = h.get("/Library/VirtualFolders").await[0]["ItemId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let view_tag = || async {
+        let views = h.get(&format!("/UserViews?userId={}", h.user)).await;
+        views["Items"][0]["ImageTags"]["Primary"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    // An empty library has nothing to make one from.
+    assert_eq!(view_tag().await, None);
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+    // Made in the background once the refresh finishes.
+    let mut made = None;
+    for _ in 0..100 {
+        made = view_tag().await;
+        if made.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let made = made.expect("library picture made after the scan");
+    let views = h.get(&format!("/UserViews?userId={}", h.user)).await;
+    assert!(
+        views["Items"][0]["PrimaryImageAspectRatio"]
+            .as_f64()
+            .unwrap()
+            > 1.7
+    );
+    let (st, bytes, ct) = h
+        .raw("GET", &format!("/Items/{lib}/Images/Primary"), None)
+        .await;
+    assert_eq!((st, ct.as_str()), (StatusCode::OK, "image/png"));
+    let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
+    assert_eq!(img.dimensions(), (960, 540));
+    // The poster, darkened, at the top; the name in white in the middle.
+    let top = img.get_pixel(5, 5).0;
+    assert!(top[0] > 80 && top[0] < 140 && top[1] < 30, "{top:?}");
+    assert!((0..960).any(|x| img.get_pixel(x, 270).0 == [255, 255, 255]));
+
+    // A picture a person uploads wins, and stays.
+    let st = h
+        .send(
+            "POST",
+            &format!("/Items/{lib}/Images/Primary"),
+            "image/png",
+            png_b64(640, 360, [0, 0, 255]),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let list = h.get(&format!("/Items/{lib}/Images")).await;
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list[0]["Width"], 640);
+
+    // Removing it brings a made one back.
+    let (st, _) = h
+        .call("DELETE", &format!("/Items/{lib}/Images/Primary"), None)
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let list = h.get(&format!("/Items/{lib}/Images")).await;
+    assert_eq!(list[0]["Width"], 960, "{list}");
+
+    // Renaming the library makes it again, with the new name.
+    let (st, _) = h
+        .call(
+            "POST",
+            "/Library/VirtualFolders/Name?name=Movies&newName=Films",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let renamed = view_tag().await.unwrap();
+    assert_ne!(renamed, made);
+}

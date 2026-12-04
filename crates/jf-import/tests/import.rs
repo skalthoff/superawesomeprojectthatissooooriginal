@@ -144,6 +144,8 @@ async fn imports_users_libraries_metadata_and_history() {
     touch(&cfg, "root/default/Collections/boxsets.collection", b"");
     // A poster in Jellyfin's own metadata folder.
     touch(&cfg, "metadata/library/ab/alien/poster.jpg", b"jpeg");
+    // The Movies library's tile picture.
+    touch(&cfg, "metadata/library/cd/movies/poster.png", b"png");
     touch(&cfg, "users/alice/profile.png", b"png");
     touch(
         &cfg,
@@ -266,6 +268,12 @@ async fn imports_users_libraries_metadata_and_history() {
                 0, 1000, 1500, X'4c4b4e', '2024-01-01 00:00:00')",
             g(JfId::new_random()),
             g(movie)
+        )),
+        q(format!(
+            "INSERT INTO BaseItemImageInfos VALUES ('{}', '{}', '/config/metadata/library/cd/movies/poster.png',
+                0, 960, 540, NULL, '2024-01-01 00:00:00')",
+            g(JfId::new_random()),
+            g(movies_lib)
         )),
         // A cast photo, on the old Person item under metadata/People.
         q(format!(
@@ -704,6 +712,17 @@ async fn imports_users_libraries_metadata_and_history() {
         "library folders follow the source"
     );
     assert_eq!(video.images, 1);
+    assert_eq!(video.library_images, 1, "the Movies tile picture");
+    let tile = db.item_images(movies_lib).await.unwrap();
+    assert_eq!(
+        (
+            tile[0].image_type.as_str(),
+            tile[0].width,
+            tile[0].source.as_str()
+        ),
+        ("Primary", Some(960), "imported")
+    );
+    assert!(std::path::Path::new(&tile[0].path).is_file());
     assert_eq!(
         video.sessions_stale, 1,
         "the unused dev client stays behind"
