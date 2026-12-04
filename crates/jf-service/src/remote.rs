@@ -59,11 +59,29 @@ enum Outcome {
     Partial,
 }
 
+/// What a lookup does with artwork (Jellyfin's `ImageRefreshMode` and
+/// `ReplaceAllImages`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImagePolicy {
+    /// Leave images alone.
+    Skip,
+    /// Download types the item has none of.
+    #[default]
+    FillMissing,
+    /// Drop every image that isn't next to the media or embedded in it
+    /// (downloads, Jellyfin's, uploads) and download a fresh set.
+    ReplaceAll,
+}
+
 pub(crate) struct Remote<'a> {
     pub db: &'a Db,
     pub providers: &'a Providers,
     pub locale: Locale,
     pub mode: RemoteMode,
+    /// False for an artwork-only refresh: metadata is looked up but not
+    /// written.
+    pub metadata: bool,
+    pub images: ImagePolicy,
     /// Stop starting new lookups after this, so a huge first pass (20,000
     /// albums at MusicBrainz's one a second) doesn't hold up refreshes of
     /// other libraries. What's left is picked up by the next refresh.
@@ -174,7 +192,8 @@ impl Remote<'_> {
 
     async fn lookup(&self, t: &RemoteTarget) -> Result<Outcome, ProviderError> {
         match t.kind {
-            ItemKind::Movie => self.movie(t).await,
+            ItemKind::Movie | ItemKind::Trailer => self.movie(t).await,
+            ItemKind::BoxSet => self.boxset(t).await,
             ItemKind::Series => self.series(t).await,
             ItemKind::MusicAlbum => self.album(t).await,
             ItemKind::MusicArtist => self.artist(t).await,
@@ -209,6 +228,33 @@ impl Remote<'_> {
         }
     }
 
+    /// A collection, by its TMDB id or else the best-named search hit.
+    async fn boxset(&self, t: &RemoteTarget) -> Result<Outcome, ProviderError> {
+        let Some(tmdb) = &self.providers.tmdb else {
+            return Ok(Outcome::Unavailable);
+        };
+        let mut id = t
+            .provider_ids
+            .get("Tmdb")
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        if id.is_none() {
+            let want = jf_providers::normalise_title(&t.name);
+            let hits = tmdb.search_collection(&t.name, &self.locale).await?;
+            id = hits
+                .iter()
+                .find(|h| jf_providers::normalise_title(&h.title) == want)
+                .or(hits.first())
+                .map(|h| h.id);
+        }
+        let Some(id) = id else {
+            return Ok(Outcome::NotFound);
+        };
+        match tmdb.collection(id, &self.locale).await? {
+            Some(m) => self.apply(t, m).await,
+            None => Ok(Outcome::NotFound),
+        }
+    }
+
     async fn series(&self, t: &RemoteTarget) -> Result<Outcome, ProviderError> {
         let Some(tmdb) = &self.providers.tmdb else {
             return Ok(Outcome::Unavailable);
@@ -226,7 +272,7 @@ impl Remote<'_> {
     }
 
     /// A series' TMDB id from its ids, else (when given) its name and year.
-    async fn series_tmdb_id(
+    pub(crate) async fn series_tmdb_id(
         &self,
         ids: &BTreeMap<String, String>,
         search: Option<(&str, Option<i32>)>,
@@ -352,7 +398,14 @@ impl Remote<'_> {
         let release_id = t.provider_ids.get("MusicBrainzAlbum").cloned();
         // Tagged with an id and has its own cover: tags already say what
         // MusicBrainz would, so spare the one-a-second budget.
-        if release_id.is_some() && has_cover {
+        // (Only for routine lookups: an Identify or a "replace all" asks
+        // for the lookup to run.)
+        if release_id.is_some()
+            && has_cover
+            && self.mode == RemoteMode::FillMissing
+            && self.images == ImagePolicy::FillMissing
+            && self.metadata
+        {
             return Ok(Outcome::Skipped);
         }
         let release_id = match release_id {
@@ -444,12 +497,34 @@ impl Remote<'_> {
         mut m: RemoteMetadata,
     ) -> Result<Outcome, ProviderError> {
         let all_images = std::mem::take(&mut m.images);
-        let images = self.pick_images(t, &all_images);
-        let update = to_update(m);
-        self.db
-            .apply_remote_metadata(t.id, &update, self.mode)
-            .await
-            .map_err(db_err)?;
+        if self.metadata {
+            let update = to_update(m);
+            self.db
+                .apply_remote_metadata(t.id, &update, self.mode)
+                .await
+                .map_err(db_err)?;
+        }
+        let replace_images = self.images == ImagePolicy::ReplaceAll;
+        let mut own = t.own_image_types.clone();
+        if replace_images {
+            self.db
+                .drop_images(t.id, &["remote", "imported", "user"])
+                .await
+                .map_err(db_err)?;
+            own = self
+                .db
+                .item_images(t.id)
+                .await
+                .map_err(db_err)?
+                .into_iter()
+                .map(|i| i.image_type)
+                .collect();
+        }
+        let images = if self.images == ImagePolicy::Skip {
+            Vec::new()
+        } else {
+            self.pick_images(&own, &all_images)
+        };
         let mut records = Vec::new();
         let mut retry_images = false;
         for img in images {
@@ -472,7 +547,9 @@ impl Remote<'_> {
                 }
             }
         }
-        if !records.is_empty() || self.mode == RemoteMode::ReplaceAll {
+        if !records.is_empty()
+            || (self.mode == RemoteMode::ReplaceAll && self.images != ImagePolicy::Skip)
+        {
             self.db
                 .replace_images(t.id, "remote", &records)
                 .await
@@ -487,10 +564,10 @@ impl Remote<'_> {
 
     /// One image per type (several backdrops), skipping types the item
     /// already has from its own files or from Jellyfin.
-    fn pick_images<'i>(&self, t: &RemoteTarget, all: &'i [RemoteImage]) -> Vec<&'i RemoteImage> {
+    fn pick_images<'i>(&self, own: &[String], all: &'i [RemoteImage]) -> Vec<&'i RemoteImage> {
         let mut out: Vec<&RemoteImage> = Vec::new();
         for img in all {
-            if t.own_image_types.iter().any(|k| k == img.image_type) {
+            if own.iter().any(|k| k == img.image_type) {
                 continue;
             }
             let have = out
