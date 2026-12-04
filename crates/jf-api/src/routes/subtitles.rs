@@ -45,6 +45,7 @@ pub fn router() -> Router<AppState> {
             "/providers/subtitles/subtitles/{subtitle_id}",
             get(remote_fetch),
         )
+        .route("/videos/{id}/{source}/attachments/{index}", get(attachment))
         .route(
             "/fallbackfont/fonts",
             get(|| async { Json(Vec::<Value>::new()) }),
@@ -595,4 +596,114 @@ mod tests {
             PathBuf::from("/m/Movie (2000)/Movie (2000).x.sdh.srt")
         );
     }
+}
+
+/// The fonts a file carries for its ASS/SSA subtitles, as `MediaAttachments`
+/// (Jellyfin Web hands their URLs to its subtitle renderer). Read from the
+/// file when asked, so already-scanned files need no rescan.
+pub async fn media_attachments(
+    s: &AppState,
+    item: JfId,
+    source: JfId,
+    path: &FsPath,
+    token: &str,
+) -> Vec<Value> {
+    let Ok(list) = jf_subtitles::fonts::attachments(&s.config.ffprobe, path).await else {
+        return Vec::new();
+    };
+    list.into_iter()
+        .filter(jf_subtitles::fonts::is_font)
+        .map(|a| {
+            serde_json::json!({
+                "Codec": a.codec,
+                "Index": a.index,
+                "FileName": a.file_name,
+                "MimeType": font_mime(&a),
+                "DeliveryUrl": format!(
+                    "/Videos/{item}/{source}/Attachments/{}?api_key={token}",
+                    a.index
+                ),
+            })
+        })
+        .collect()
+}
+
+/// A font type Jellyfin Web accepts: files often say
+/// `application/octet-stream`, which it would skip.
+fn font_mime(a: &jf_subtitles::fonts::Attachment) -> &'static str {
+    let name = a
+        .file_name
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mime = a
+        .mime_type
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if name.ends_with(".woff2") {
+        "font/woff2"
+    } else if name.ends_with(".woff") {
+        "font/woff"
+    } else if name.ends_with(".otf")
+        || mime.contains("opentype")
+        || a.codec.as_deref() == Some("otf")
+    {
+        "font/otf"
+    } else {
+        "font/ttf"
+    }
+}
+
+/// One attachment (a font) of a file, extracted once into the cache.
+async fn attachment(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path((id, source, index)): Path<(JfId, JfId, i32)>,
+    req: axum::extract::Request,
+) -> ApiResult<Response> {
+    let v = viewer(&auth, None)?;
+    let requested = visible_item(&s, &v, id).await?;
+    let item = if source == id {
+        requested
+    } else {
+        let other = visible_item(&s, &v, source).await?;
+        let group = |i: &Item| i.primary_version_id.unwrap_or(i.id);
+        if group(&other) != group(&requested) {
+            return Err(ApiError::NotFound);
+        }
+        other
+    };
+    let path = PathBuf::from(item.path.ok_or(ApiError::NotFound)?);
+    let dir = jf_subtitles::fonts::fonts_dir(
+        &s.config.ffmpeg,
+        &s.config.ffprobe,
+        &s.config.cache_dir,
+        &path,
+    )
+    .await
+    .ok()
+    .flatten()
+    .ok_or(ApiError::NotFound)?;
+    let prefix = format!("{index}-");
+    let mut rd = tokio::fs::read_dir(&dir)
+        .await
+        .map_err(|_| ApiError::NotFound)?;
+    while let Ok(Some(e)) = rd.next_entry().await {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) || name == format!("attachment-{index}.ttf") {
+            let mut resp = crate::routes::playback::serve_file(e.path(), req, false).await?;
+            let mime = if name.to_ascii_lowercase().ends_with(".otf") {
+                "font/otf"
+            } else if name.to_ascii_lowercase().ends_with(".woff2") {
+                "font/woff2"
+            } else {
+                "font/ttf"
+            };
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+            return Ok(resp);
+        }
+    }
+    Err(ApiError::NotFound)
 }

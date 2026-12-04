@@ -145,6 +145,26 @@ async fn playback_info(
         if let Some(i) = ask.request.subtitle_stream_index {
             src["DefaultSubtitleStreamIndex"] = i.into();
         }
+        // Fonts for ASS/SSA subtitles.
+        if let Some((source_id, m, Some(path))) = &info
+            && m.streams.iter().any(|st| {
+                st.kind == "Subtitle"
+                    && !st.is_external
+                    && st.codec.as_deref().is_some_and(|c| {
+                        c.eq_ignore_ascii_case("ass") || c.eq_ignore_ascii_case("ssa")
+                    })
+            })
+        {
+            src["MediaAttachments"] = crate::routes::subtitles::media_attachments(
+                &s,
+                id,
+                *source_id,
+                std::path::Path::new(path),
+                &token,
+            )
+            .await
+            .into();
+        }
         let mut plan = None;
         if let Some((source_id, m, path)) = info
             && m.streams.iter().any(|st| st.kind == "Video")
