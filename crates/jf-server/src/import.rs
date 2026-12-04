@@ -280,8 +280,13 @@ fn print_report(label: &str, r: &Report) {
         r.entries_unresolved
     );
     println!(
-        "items: {} matched, {} not found on disk; images: {}; stream info carried over for {} ({} changed since, probed again)",
-        r.items_matched, r.items_unmatched, r.images, r.media_info, r.media_info_stale
+        "items: {} matched, {} not found on disk; images: {} (+{} cast photos); stream info carried over for {} ({} changed since, probed again)",
+        r.items_matched,
+        r.items_unmatched,
+        r.images,
+        r.name_images,
+        r.media_info,
+        r.media_info_stale
     );
     println!(
         "watch state: {} rows read, merged into {} ({} played, {} favourites); {} for items not found yet (kept); {} detached rows recovered, {} unmatched and dropped",

@@ -141,6 +141,11 @@ async fn imports_users_libraries_metadata_and_history() {
     touch(&cfg, "root/default/Collections/boxsets.collection", b"");
     // A poster in Jellyfin's own metadata folder.
     touch(&cfg, "metadata/library/ab/alien/poster.jpg", b"jpeg");
+    touch(
+        &cfg,
+        "metadata/People/S/Sigourney Weaver/folder.jpg",
+        b"jpeg",
+    );
 
     let movie = JfId::for_item(
         ItemKind::Movie.type_full_name(),
@@ -244,6 +249,17 @@ async fn imports_users_libraries_metadata_and_history() {
                 0, 1000, 1500, X'4c4b4e', '2024-01-01 00:00:00')",
             g(JfId::new_random()),
             g(movie)
+        )),
+        // A cast photo, on the old Person item under metadata/People.
+        q(format!(
+            "INSERT INTO BaseItems (Id, Type, Path, Name) VALUES ('{p}',
+               'MediaBrowser.Controller.Entities.Person',
+               '%MetadataPath%/People/S/Sigourney Weaver', 'Sigourney Weaver');
+             INSERT INTO BaseItemImageInfos VALUES ('{}', '{p}',
+               '%MetadataPath%/People/S/Sigourney Weaver/folder.jpg', 0, 400, 600, NULL,
+               '2024-01-01 00:00:00')",
+            g(JfId::new_random()),
+            p = g(person)
         )),
         q(format!(
             "INSERT INTO UserData (ItemId, UserId, CustomDataKey, IsFavorite, LastPlayedDate,
@@ -704,6 +720,16 @@ async fn imports_users_libraries_metadata_and_history() {
         hooks.discord_options.len(),
         2,
         "both servers' Discord hooks carried over"
+    );
+    assert_eq!(video.name_images, 1);
+    let photo = db
+        .name_images(jf_db::name_id(ItemKind::Person, "Sigourney Weaver"))
+        .await
+        .unwrap();
+    assert_eq!(photo.len(), 1, "cast photo kept by the person's id");
+    assert!(
+        photo[0].path.starts_with(image_dir.to_str().unwrap()),
+        "copied out of the old config folder"
     );
     let settings = db.server_settings("x").await.unwrap();
     assert_eq!(settings.server_id, server_id, "clients see the same server");

@@ -10,6 +10,7 @@ mod items;
 mod libraries;
 mod lyrics;
 mod music;
+mod name_images;
 mod names;
 mod play_events;
 mod playlists;
