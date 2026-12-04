@@ -246,6 +246,8 @@ fn default_config() -> Value {
         "ParallelImageEncodingLimit": 0,
         "CastReceiverApplications": [],
         "TrickplayOptions": {},
+        // jellyfin-rs: rank Continue Watching and Next Up (home_rows).
+        "EnableSmartHomeRows": true,
     })
 }
 

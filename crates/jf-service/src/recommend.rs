@@ -50,6 +50,12 @@ impl Recommender {
         Ok(self.current().unwrap_or_else(|| Arc::new(Model::empty())))
     }
 
+    /// The current model, without waiting for a build.
+    #[must_use]
+    pub fn built(&self) -> Option<Arc<Model>> {
+        self.current()
+    }
+
     fn current(&self) -> Option<Arc<Model>> {
         self.model.read().ok().and_then(|g| g.clone())
     }
