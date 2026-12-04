@@ -34,3 +34,14 @@ longer than 5 minutes ("Long Movie", "Long Show"; see the script).
 Firefox's profile (`web-firefox.json`) is Chromium with a Firefox user agent,
 since Firefox can't be downloaded here; Jellyfin Web's Firefox branches
 (no MKV direct play) are what matter.
+
+## Versions
+
+`versioncheck.js <base> <item id>...` opens an item with several files in
+the real Jellyfin Web, picks each entry of the "Version" menu in turn,
+presses play and prints the menu, the `MediaSourceId` sent with
+PlaybackInfo and the stream, and the size of the video that played. Run
+it against both servers on a library with `Movie - 2160p.mkv`-style
+versions and episode versions (`Show S01E01 - 1080p.mkv`,
+`Show S01E01 - 720p.mkv`). Jellyfin Web sends the pick in the URL for
+movies and in the PlaybackInfo body for episodes.

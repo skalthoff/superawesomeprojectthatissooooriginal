@@ -1377,6 +1377,7 @@ dependencies = [
  "jf-db",
  "jf-media",
  "jf-music",
+ "jf-naming",
  "jf-providers",
  "jf-recommend",
  "jf-segments",

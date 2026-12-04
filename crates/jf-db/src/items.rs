@@ -1451,6 +1451,20 @@ impl Db {
         Ok(())
     }
 
+    /// The versions merged into `primary` by hand (`MergeVersions`), as
+    /// opposed to ones grouped by their file names.
+    pub async fn linked_versions(&self, primary: JfId) -> Result<std::collections::HashSet<JfId>> {
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT alt_id FROM version_links WHERE primary_id = ?")
+                .bind(primary.to_n())
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id,)| id.parse().ok())
+            .collect())
+    }
+
     /// Alternate versions of an item.
     pub async fn alternate_versions(&self, primary: JfId) -> Result<Vec<Item>> {
         let rows: Vec<ItemRow> = sqlx::query_as(&format!(

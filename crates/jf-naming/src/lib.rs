@@ -13,6 +13,7 @@ pub mod extensions;
 pub mod season;
 pub mod series;
 pub mod stack;
+pub mod versions;
 pub mod video;
 pub mod video_list;
 
