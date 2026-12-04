@@ -30,7 +30,6 @@ pub fn router() -> Router<AppState> {
             get(default_metadata_options),
         )
         .route("/library/physicalpaths", get(physical_paths))
-        .route("/backup", get(|_: Admin| async { Json(json!([])) }))
         .route("/getutctime", get(utc_time))
         .route("/userviews/groupingoptions", get(grouping_options))
         .route("/users/{uid}/groupingoptions", get(user_grouping_options))

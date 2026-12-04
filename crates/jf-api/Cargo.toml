@@ -35,6 +35,8 @@ tower-http.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 futures-util = { version = "0.3", default-features = false }
+jf-trickplay.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 http-body-util.workspace = true

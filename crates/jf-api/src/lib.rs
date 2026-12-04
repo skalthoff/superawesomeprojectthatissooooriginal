@@ -8,6 +8,7 @@
 //! lowercase.
 
 mod auth;
+pub mod backup;
 mod dto;
 mod error;
 mod events;

@@ -82,6 +82,9 @@ CREATE TABLE CustomItemDisplayPreferences (Id INTEGER PRIMARY KEY, Client TEXT, 
   Key TEXT, UserId TEXT, Value TEXT);
 CREATE TABLE MediaSegments (Id TEXT PRIMARY KEY, EndTicks INTEGER, ItemId TEXT,
   SegmentProviderId TEXT, StartTicks INTEGER, Type INTEGER);
+CREATE TABLE TrickplayInfos (ItemId TEXT NOT NULL, Width INTEGER NOT NULL, Bandwidth INTEGER,
+  Height INTEGER, Interval INTEGER, ThumbnailCount INTEGER, TileHeight INTEGER, TileWidth INTEGER,
+  PRIMARY KEY (ItemId, Width));
 "#;
 
 // A real Jellyfin hash of "pass" is PBKDF2-SHA512 with 210000 iterations;
@@ -144,6 +147,11 @@ async fn imports_users_libraries_metadata_and_history() {
         movie_path.to_str().unwrap(),
         false,
     );
+    // Its trickplay tiles where upstream keeps them.
+    let old_tiles = jf_trickplay::set_dir(&cfg.join("data/trickplay"), movie, 320, 10, 10);
+    std::fs::create_dir_all(&old_tiles).unwrap();
+    std::fs::write(old_tiles.join("0.jpg"), b"tile0").unwrap();
+    std::fs::write(old_tiles.join("1.jpg"), b"tile1").unwrap();
     let gone = JfId::new_random();
     let song = JfId::new_random();
     let movies_lib = JfId::new_random();
@@ -263,6 +271,12 @@ async fn imports_users_libraries_metadata_and_history() {
             "INSERT INTO MediaSegments VALUES ('{}', 900000000, '{}', 'intro-skipper', 300000000, 5)",
             g(JfId::new_random()),
             g(movie)
+        )),
+        // Tiles for the movie at two widths; only the 320 folder is there.
+        q(format!(
+            "INSERT INTO TrickplayInfos VALUES ('{m}', 320, 4100, 134, 10000, 150, 10, 10),
+                                               ('{m}', 640, 9100, 268, 10000, 150, 10, 10)",
+            m = g(movie)
         )),
     ] {
         conn.execute(sql.as_str()).await.unwrap();
@@ -539,6 +553,7 @@ async fn imports_users_libraries_metadata_and_history() {
         &Options {
             scan: true,
             image_dir: image_dir.clone(),
+            trickplay_dir: Some(tmp.path().join("trickplay")),
             timezone: None,
             session_max_age_days: Some(90),
         },
@@ -604,6 +619,7 @@ async fn imports_users_libraries_metadata_and_history() {
         &Options {
             scan: true,
             image_dir: image_dir.clone(),
+            trickplay_dir: Some(tmp.path().join("trickplay")),
             timezone: Some(chrono_tz::America::Los_Angeles),
             session_max_age_days: Some(90),
         },
@@ -654,6 +670,15 @@ async fn imports_users_libraries_metadata_and_history() {
     let shows_needing_probe = db.items_needing_probe(shows_lib).await.unwrap();
     assert!(shows_needing_probe.iter().any(|t| t.id == episode.to_n()));
     assert_eq!(video.segments, 1);
+    assert_eq!((video.trickplay, video.trickplay_missing), (1, 1));
+    assert!(db.trickplay_info(movie, 640).await.unwrap().is_none());
+    let tiles = jf_trickplay::set_dir(&tmp.path().join("trickplay"), movie, 320, 10, 10);
+    assert_eq!(std::fs::read(tiles.join("1.jpg")).unwrap(), b"tile1");
+    let tp = db.trickplay_info(movie, 320).await.unwrap().unwrap();
+    assert_eq!(
+        (tp.height, tp.thumbnail_count, tp.bandwidth),
+        (134, 150, 4100)
+    );
     assert_eq!(video.play_events, 1);
     assert_eq!(
         video.user_data_unattached, 1,

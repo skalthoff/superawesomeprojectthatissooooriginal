@@ -58,6 +58,13 @@ pub(crate) struct OldSegment {
     pub provider: Option<String>,
 }
 
+/// A row of `TrickplayInfos`.
+#[derive(Debug, Clone)]
+pub(crate) struct OldTrickplay {
+    pub item: JfId,
+    pub info: jf_db::TrickplayInfo,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct OldPlayback {
     pub at: DateTime<Utc>,
@@ -1619,6 +1626,44 @@ impl OldServer {
                     provider: r.try_get("SegmentProviderId").ok()?,
                 })
             })
+            .collect())
+    }
+
+    pub(crate) async fn trickplay(&self) -> Result<Vec<OldTrickplay>, sqlx::Error> {
+        let rows = self
+            .select(
+                "TrickplayInfos",
+                &[
+                    "ItemId",
+                    "Width",
+                    "Height",
+                    "TileWidth",
+                    "TileHeight",
+                    "ThumbnailCount",
+                    "Interval",
+                    "Bandwidth",
+                ],
+                "",
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| {
+                let n = |c: &str| r.try_get::<Option<i64>, _>(c).ok().flatten();
+                Some(OldTrickplay {
+                    item: id(r.try_get("ItemId").ok()?)?,
+                    info: jf_db::TrickplayInfo {
+                        width: n("Width")?,
+                        height: n("Height")?,
+                        tile_width: n("TileWidth")?,
+                        tile_height: n("TileHeight")?,
+                        thumbnail_count: n("ThumbnailCount")?,
+                        interval_ms: n("Interval")?,
+                        bandwidth: n("Bandwidth").unwrap_or(0),
+                    },
+                })
+            })
+            .filter(|t| t.info.width > 0 && t.info.thumbnail_count > 0)
             .collect())
     }
 
