@@ -228,6 +228,43 @@ impl Tmdb {
         Ok(self.named_hits(page))
     }
 
+    /// A collection (box set): name, overview and artwork.
+    ///
+    /// # Errors
+    /// On network or API errors.
+    pub async fn collection(
+        &self,
+        id: u64,
+        locale: &Locale,
+    ) -> Result<Option<RemoteMetadata>, ProviderError> {
+        let q = [
+            ("language", locale.language.clone()),
+            ("append_to_response", "images".to_owned()),
+            self.image_query(locale),
+        ];
+        let c: Option<CollectionDetails> = self.get(&format!("/collection/{id}"), &q).await?;
+        Ok(c.map(|c| {
+            let mut images = self.images(c.images, locale);
+            if images.iter().all(|i| i.image_type != "Primary")
+                && let Some(p) = c.poster_path
+            {
+                images.push(self.simple_image("Primary", &p));
+            }
+            if images.iter().all(|i| i.image_type != "Backdrop")
+                && let Some(p) = c.backdrop_path
+            {
+                images.push(self.simple_image("Backdrop", &p));
+            }
+            RemoteMetadata {
+                name: non_empty(c.name),
+                overview: non_empty(c.overview),
+                provider_ids: BTreeMap::from([("Tmdb".to_owned(), c.id.to_string())]),
+                images,
+                ..RemoteMetadata::default()
+            }
+        }))
+    }
+
     /// Search people by name.
     ///
     /// # Errors
@@ -879,6 +916,16 @@ struct Country {
 struct Collection {
     id: u64,
     name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CollectionDetails {
+    id: u64,
+    name: Option<String>,
+    overview: Option<String>,
+    poster_path: Option<String>,
+    backdrop_path: Option<String>,
+    images: Option<ImageSet>,
 }
 
 #[derive(Deserialize, Default)]

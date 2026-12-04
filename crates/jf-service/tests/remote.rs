@@ -123,6 +123,20 @@ async fn movie_images(State(f): State<Fake>, UrlPath(id): UrlPath<u64>, q: Q) ->
     .into_response()
 }
 
+async fn collection(State(f): State<Fake>, UrlPath(id): UrlPath<u64>, q: Q) -> Response {
+    if let Some(r) = check(&f, &q) {
+        return r;
+    }
+    if id != 2344 {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(json!({
+        "id": 2344, "name": "The Matrix Collection", "overview": "Three films.",
+        "poster_path": "/coll.png"
+    }))
+    .into_response()
+}
+
 async fn search_tv(State(f): State<Fake>, q: Q) -> Response {
     if let Some(r) = check(&f, &q) {
         return r;
@@ -189,6 +203,7 @@ async fn serve(fake: Fake) -> SocketAddr {
         .route("/3/search/movie", get(search_movie))
         .route("/3/movie/{id}", get(movie))
         .route("/3/movie/{id}/images", get(movie_images))
+        .route("/3/collection/{id}", get(collection))
         .route("/3/search/tv", get(search_tv))
         .route("/3/tv/{id}", get(tv))
         .route("/3/tv/{id}/season/{n}", get(season))
@@ -630,7 +645,7 @@ async fn image_policy_skip_leaves_artwork_alone() {
     s.refresher()
         .refresh_items_remote_with(
             &[m.id],
-            RemoteMode::ReplaceAll,
+            Some(RemoteMode::ReplaceAll),
             jf_service::ImagePolicy::Skip,
         )
         .await
@@ -638,4 +653,45 @@ async fn image_policy_skip_leaves_artwork_alone() {
     let m = items(&s.db, ItemKind::Movie).await.remove(0);
     assert_eq!(m.name, "The Matrix");
     assert!(s.db.item_images(m.id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn artwork_only_refresh_writes_no_metadata() {
+    let s = setup().await;
+    write(&s.root, "The Matrix (1999)/The Matrix (1999).mkv", b"x");
+    let lib = s.library("movies").await;
+    Refresher::new(s.db.clone(), Prober::new("/nonexistent/ffprobe", 1))
+        .refresh_library(lib)
+        .await
+        .unwrap();
+    let m = items(&s.db, ItemKind::Movie).await.remove(0);
+    s.refresher()
+        .refresh_items_remote_with(&[m.id], None, jf_service::ImagePolicy::FillMissing)
+        .await
+        .unwrap();
+    let m = items(&s.db, ItemKind::Movie).await.remove(0);
+    assert_eq!(m.overview, None);
+    let ext = s.db.external_ids_for(&[m.id]).await.unwrap();
+    assert!(!ext.contains_key(&m.id));
+    let imgs = s.db.item_images(m.id).await.unwrap();
+    assert!(imgs.iter().any(|i| i.image_type == "Primary"));
+}
+
+#[tokio::test]
+async fn identify_applies_to_a_collection() {
+    let s = setup().await;
+    write(&s.root, "The Matrix (1999)/The Matrix (1999).mkv", b"x");
+    let lib = s.library("movies").await;
+    let refresher = s.refresher();
+    refresher.refresh_library(lib).await.unwrap();
+    let movie = items(&s.db, ItemKind::Movie).await.remove(0);
+    let coll = s.db.create_collection(None, "Matrix films").await.unwrap();
+    s.db.add_to_collection(coll, &[movie.id]).await.unwrap();
+    let ids = [("Tmdb".to_owned(), "2344".to_owned())].into();
+    assert!(refresher.apply_identity(coll, &ids, true).await.unwrap());
+    let c = s.db.item(coll).await.unwrap().unwrap();
+    assert_eq!(c.name, "The Matrix Collection");
+    assert_eq!(c.overview.as_deref(), Some("Three films."));
+    let imgs = s.db.item_images(coll).await.unwrap();
+    assert_eq!(imgs[0].image_type, "Primary");
 }

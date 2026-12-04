@@ -78,6 +78,9 @@ pub(crate) struct Remote<'a> {
     pub providers: &'a Providers,
     pub locale: Locale,
     pub mode: RemoteMode,
+    /// False for an artwork-only refresh: metadata is looked up but not
+    /// written.
+    pub metadata: bool,
     pub images: ImagePolicy,
     /// Stop starting new lookups after this, so a huge first pass (20,000
     /// albums at MusicBrainz's one a second) doesn't hold up refreshes of
@@ -189,7 +192,8 @@ impl Remote<'_> {
 
     async fn lookup(&self, t: &RemoteTarget) -> Result<Outcome, ProviderError> {
         match t.kind {
-            ItemKind::Movie => self.movie(t).await,
+            ItemKind::Movie | ItemKind::Trailer => self.movie(t).await,
+            ItemKind::BoxSet => self.boxset(t).await,
             ItemKind::Series => self.series(t).await,
             ItemKind::MusicAlbum => self.album(t).await,
             ItemKind::MusicArtist => self.artist(t).await,
@@ -219,6 +223,33 @@ impl Remote<'_> {
             return Ok(Outcome::NotFound);
         };
         match tmdb.movie(id, &self.locale).await? {
+            Some(m) => self.apply(t, m).await,
+            None => Ok(Outcome::NotFound),
+        }
+    }
+
+    /// A collection, by its TMDB id or else the best-named search hit.
+    async fn boxset(&self, t: &RemoteTarget) -> Result<Outcome, ProviderError> {
+        let Some(tmdb) = &self.providers.tmdb else {
+            return Ok(Outcome::Unavailable);
+        };
+        let mut id = t
+            .provider_ids
+            .get("Tmdb")
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        if id.is_none() {
+            let want = jf_providers::normalise_title(&t.name);
+            let hits = tmdb.search_collection(&t.name, &self.locale).await?;
+            id = hits
+                .iter()
+                .find(|h| jf_providers::normalise_title(&h.title) == want)
+                .or(hits.first())
+                .map(|h| h.id);
+        }
+        let Some(id) = id else {
+            return Ok(Outcome::NotFound);
+        };
+        match tmdb.collection(id, &self.locale).await? {
             Some(m) => self.apply(t, m).await,
             None => Ok(Outcome::NotFound),
         }
@@ -367,7 +398,14 @@ impl Remote<'_> {
         let release_id = t.provider_ids.get("MusicBrainzAlbum").cloned();
         // Tagged with an id and has its own cover: tags already say what
         // MusicBrainz would, so spare the one-a-second budget.
-        if release_id.is_some() && has_cover {
+        // (Only for routine lookups: an Identify or a "replace all" asks
+        // for the lookup to run.)
+        if release_id.is_some()
+            && has_cover
+            && self.mode == RemoteMode::FillMissing
+            && self.images == ImagePolicy::FillMissing
+            && self.metadata
+        {
             return Ok(Outcome::Skipped);
         }
         let release_id = match release_id {
@@ -459,11 +497,13 @@ impl Remote<'_> {
         mut m: RemoteMetadata,
     ) -> Result<Outcome, ProviderError> {
         let all_images = std::mem::take(&mut m.images);
-        let update = to_update(m);
-        self.db
-            .apply_remote_metadata(t.id, &update, self.mode)
-            .await
-            .map_err(db_err)?;
+        if self.metadata {
+            let update = to_update(m);
+            self.db
+                .apply_remote_metadata(t.id, &update, self.mode)
+                .await
+                .map_err(db_err)?;
+        }
         let replace_images = self.images == ImagePolicy::ReplaceAll;
         let mut own = t.own_image_types.clone();
         if replace_images {

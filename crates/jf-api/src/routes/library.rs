@@ -295,8 +295,9 @@ async fn media_updated(State(s): State<AppState>, _: Admin) -> StatusCode {
 /// Jellyfin Web's dialog sends `MetadataRefreshMode` and
 /// `ImageRefreshMode` (`None`, `ValidationOnly`, `Default`,
 /// `FullRefresh`) with `ReplaceAllMetadata` and `ReplaceAllImages`:
-/// - metadata: `ReplaceAllMetadata` overwrites every unlocked field;
-///   otherwise only missing fields are filled.
+/// - metadata: `None`/`ValidationOnly` leave it alone; `ReplaceAllMetadata`
+///   overwrites every unlocked field; otherwise only missing fields are
+///   filled.
 /// - images: `None`/`ValidationOnly` leave artwork alone; `FullRefresh`
 ///   with `ReplaceAllImages` drops downloaded, imported and uploaded art
 ///   and fetches a fresh set; otherwise missing types are filled.
@@ -323,10 +324,12 @@ async fn refresh_item(
     if passive(&metadata_mode) && passive(&image_mode) && !regenerate_trickplay {
         return Ok(StatusCode::NO_CONTENT);
     }
-    let mode = if !passive(&metadata_mode) && q.bool("ReplaceAllMetadata").unwrap_or(false) {
-        jf_db::RemoteMode::ReplaceAll
+    let mode = if passive(&metadata_mode) {
+        None
+    } else if q.bool("ReplaceAllMetadata").unwrap_or(false) {
+        Some(jf_db::RemoteMode::ReplaceAll)
     } else {
-        jf_db::RemoteMode::FillMissing
+        Some(jf_db::RemoteMode::FillMissing)
     };
     let images = if passive(&image_mode) {
         jf_service::ImagePolicy::Skip

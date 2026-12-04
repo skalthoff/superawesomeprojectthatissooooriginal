@@ -184,18 +184,19 @@ impl Refresher {
         ids: &[JfId],
         mode: RemoteMode,
     ) -> Result<Option<RemoteCounts>, RefreshError> {
-        self.refresh_items_remote_with(ids, mode, ImagePolicy::FillMissing)
+        self.refresh_items_remote_with(ids, Some(mode), ImagePolicy::FillMissing)
             .await
     }
 
-    /// [`Self::refresh_items_remote`], choosing what happens to artwork.
+    /// [`Self::refresh_items_remote`], choosing what happens to metadata
+    /// (`None` leaves it as it is) and to artwork.
     ///
     /// # Errors
     /// If the database fails or a provider refuses its credentials.
     pub async fn refresh_items_remote_with(
         &self,
         ids: &[JfId],
-        mode: RemoteMode,
+        mode: Option<RemoteMode>,
         images: ImagePolicy,
     ) -> Result<Option<RemoteCounts>, RefreshError> {
         let Some(providers) = &self.providers else {
@@ -207,7 +208,10 @@ impl Refresher {
                 targets.push(t);
             }
         }
-        let mut remote = self.remote(providers, mode).await?;
+        let mut remote = self
+            .remote(providers, mode.unwrap_or(RemoteMode::FillMissing))
+            .await?;
+        remote.metadata = mode.is_some();
         remote.images = images;
         let mut counts = RemoteCounts::default();
         remote.run(targets, &mut counts).await.map_err(pass_error)?;
@@ -228,6 +232,7 @@ impl Refresher {
                 &settings.metadata_country_code,
             ),
             mode,
+            metadata: true,
             images: remote::ImagePolicy::FillMissing,
             deadline: None,
         })
