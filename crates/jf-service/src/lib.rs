@@ -136,6 +136,12 @@ impl Refresher {
         }
     }
 
+    /// The configured metadata services, if internet metadata is on.
+    #[must_use]
+    pub fn providers(&self) -> Option<&Providers> {
+        self.providers.as_ref()
+    }
+
     /// Look up internet metadata after each refresh.
     #[must_use]
     pub fn with_providers(mut self, providers: Option<Providers>) -> Self {

@@ -162,7 +162,8 @@ async fn store_user(s: &AppState, auth: &Authed, id: JfId, b: &Value) -> ApiResu
         s.db.rename_user(id, name).await?;
     }
     if let Some(c) = b.get("Configuration").filter(|c| c.is_object()) {
-        s.db.set_user_configuration(id, c).await?;
+        s.db.set_user_configuration(id, &keep_server_keys(c, &u.configuration))
+            .await?;
     }
     user_event(s, jf_webhook::NotificationType::UserUpdated, &u).await;
     Ok(StatusCode::NO_CONTENT)
@@ -208,6 +209,20 @@ async fn set_policy(
 /// `UserConfiguration` keys only this server uses.
 const SERVER_KEYS: &[&str] = &["MaxStreamingHeight"];
 
+/// Apps post back only the settings they know about; keep the server's
+/// own (set on the Streaming resolution page).
+fn keep_server_keys(config: &Value, existing: &Value) -> Value {
+    let mut config = config.clone();
+    for key in SERVER_KEYS {
+        if config.get(key).is_none()
+            && let Some(v) = existing.get(key)
+        {
+            config[key] = v.clone();
+        }
+    }
+    config
+}
+
 async fn store_configuration(
     s: &AppState,
     auth: &Authed,
@@ -219,17 +234,8 @@ async fn store_configuration(
         return Err(ApiError::BadRequest("expected a UserConfiguration".into()));
     }
     let existing = user(s, id).await?;
-    // Apps post back only the settings they know about; keep the
-    // server's own (set on the Streaming resolution page).
-    let mut config = config.clone();
-    for key in SERVER_KEYS {
-        if config.get(key).is_none()
-            && let Some(v) = existing.configuration.get(key)
-        {
-            config[key] = v.clone();
-        }
-    }
-    s.db.set_user_configuration(id, &config).await?;
+    s.db.set_user_configuration(id, &keep_server_keys(config, &existing.configuration))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

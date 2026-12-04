@@ -14,7 +14,7 @@ pub(crate) mod logs;
 pub(crate) mod lyrics;
 mod media_segments;
 pub(crate) mod music;
-mod names;
+pub(crate) mod names;
 mod playback;
 pub(crate) mod playlists;
 pub(crate) mod playstate;

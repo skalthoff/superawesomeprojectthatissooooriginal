@@ -15,6 +15,7 @@ mod error;
 mod events;
 mod housekeeping;
 mod hub;
+mod image_effects;
 mod item_dto;
 mod library_jobs;
 pub mod lifecycle;
