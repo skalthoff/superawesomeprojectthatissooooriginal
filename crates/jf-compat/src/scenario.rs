@@ -15,7 +15,8 @@
 //! expect = { min_items = { Items = 1 } }
 //! ```
 //!
-//! `${name}` is replaced from saved variables. Every JSON response is
+//! `${name}` is replaced from saved variables (in a JSON body, a value of
+//! exactly `"${name:int}"` is sent as a number). Every JSON response is
 //! checked against the OpenAPI schema for its route (see [`crate::openapi`]).
 
 use std::collections::BTreeMap;

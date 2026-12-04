@@ -64,10 +64,20 @@ impl H {
         uri: &str,
         body: Option<Value>,
     ) -> (StatusCode, Vec<u8>, String) {
-        let req = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header(header::AUTHORIZATION, format!(r#"{CLIENT}, Token="tok""#));
+        self.raw_as("tok", method, uri, body).await
+    }
+
+    async fn raw_as(
+        &self,
+        token: &str,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Vec<u8>, String) {
+        let req = Request::builder().method(method).uri(uri).header(
+            header::AUTHORIZATION,
+            format!(r#"{CLIENT}, Token="{token}""#),
+        );
         let req = match body {
             Some(b) => req
                 .header(header::CONTENT_TYPE, "application/json")
@@ -263,10 +273,42 @@ async fn mkv_on_ios_gets_hls_with_levels_and_seekable_segments() {
         )
         .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
-    // An app saving its own settings keeps it.
+    // An app saving its own settings keeps it, through either route.
     config.as_object_mut().unwrap().remove("MaxStreamingHeight");
-    h.raw("POST", &format!("/Users/{uid}/Configuration"), Some(config))
+    h.raw(
+        "POST",
+        &format!("/Users/{uid}/Configuration"),
+        Some(config.clone()),
+    )
+    .await;
+    let (st, _, _) = h
+        .raw(
+            "POST",
+            &format!("/Users/{uid}"),
+            Some(json!({"Name": "admin", "Configuration": config})),
+        )
         .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    // An API key playing for a named user gets that user's cap.
+    let (st, _, _) = h.raw("POST", "/Auth/Keys?App=Kodi", None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (_, b, _) = h.raw("GET", "/Auth/Keys", None).await;
+    let key = serde_json::from_slice::<Value>(&b).unwrap()["Items"][0]["AccessToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (st, b, _) = h
+        .raw_as(
+            &key,
+            "POST",
+            &format!("/Items/{id}/PlaybackInfo?UserId={uid}"),
+            Some(json!({"DeviceProfile": ios_profile()})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let keyed: Value = serde_json::from_slice(&b).unwrap();
+    let keyed_url = keyed["MediaSources"][0]["TranscodingUrl"].as_str().unwrap();
+    assert!(keyed_url.contains("MaxHeight=480"), "{keyed_url}");
     let (_, b, _) = h
         .raw(
             "POST",
@@ -293,7 +335,8 @@ async fn mkv_on_ios_gets_hls_with_levels_and_seekable_segments() {
 
     // H.264 the client can play: the video is remuxed, cut at the MKV's
     // keyframes (every 250 frames here), one level.
-    assert_eq!(src["SupportsDirectStream"], true, "{src}");
+    // Not "direct stream": clients would fetch the file as it is.
+    assert_eq!(src["SupportsDirectStream"], false, "{src}");
     let master = h.text(&url).await;
     let variants: Vec<&str> = master.lines().filter(|l| l.starts_with("hls1/")).collect();
     assert_eq!(variants.len(), 1, "{master}");

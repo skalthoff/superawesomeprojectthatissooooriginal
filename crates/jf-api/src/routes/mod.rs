@@ -5,7 +5,7 @@ mod branding;
 mod collections;
 mod dashboard;
 mod hls;
-mod images;
+pub(crate) mod images;
 pub(crate) mod items;
 mod library;
 mod livetv;

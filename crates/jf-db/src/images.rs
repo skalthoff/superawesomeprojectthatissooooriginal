@@ -151,6 +151,75 @@ impl Db {
         Ok(true)
     }
 
+    /// Remove an item's images from these sources (files stay on disk).
+    pub async fn drop_images(&self, id: JfId, sources: &[&str]) -> Result<()> {
+        let mut tx = self.write_tx().await?;
+        let mut q = sqlx::QueryBuilder::new("DELETE FROM item_images WHERE item_id = ");
+        q.push_bind(id.to_n()).push(" AND source IN (");
+        let mut sep = q.separated(", ");
+        for s in sources {
+            sep.push_bind(*s);
+        }
+        q.push(")");
+        q.build().execute(&mut *tx).await?;
+        let types: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT image_type FROM item_images WHERE item_id = ?")
+                .bind(id.to_n())
+                .fetch_all(&mut *tx)
+                .await?;
+        for t in types {
+            renumber(&mut tx, id, &t).await?;
+        }
+        touch(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Replace an item's provider ids (Jellyfin's Identify does this before
+    /// looking the item up again).
+    pub async fn set_provider_ids(
+        &self,
+        id: JfId,
+        ids: &std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        let mut tx = self.write_tx().await?;
+        sqlx::query("DELETE FROM item_external_ids WHERE item_id = ?")
+            .bind(id.to_n())
+            .execute(&mut *tx)
+            .await?;
+        for (k, v) in ids {
+            if v.trim().is_empty() {
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO item_external_ids (item_id, provider, value) VALUES (?, ?, ?)",
+            )
+            .bind(id.to_n())
+            .bind(k)
+            .bind(v.trim())
+            .execute(&mut *tx)
+            .await?;
+        }
+        let obj: serde_json::Map<String, serde_json::Value> = ids
+            .iter()
+            .filter(|(_, v)| !v.trim().is_empty())
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.trim().to_owned())))
+            .collect();
+        sqlx::query(
+            "UPDATE items SET metadata = json_set(
+                 CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END,
+                 '$.ProviderIds', json(?)), updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(serde_json::Value::Object(obj).to_string())
+        .bind(now())
+        .bind(id.to_n())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// The photo URL a metadata service gave for a person, from any item
     /// that credits them. Names compare with SQLite's `lower()`, as
     /// `item_names.lname` was made with it (ASCII only).

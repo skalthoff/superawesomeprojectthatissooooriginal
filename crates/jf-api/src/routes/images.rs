@@ -92,7 +92,7 @@ pub fn router() -> Router<AppState> {
 
 /// `primary` → `Primary`, `backdrop` → `Backdrop` (paths arrive
 /// lowercased).
-fn image_type(kind: &str) -> Option<&'static str> {
+pub(crate) fn image_type(kind: &str) -> Option<&'static str> {
     const TYPES: [&str; 12] = [
         "Primary",
         "Art",
