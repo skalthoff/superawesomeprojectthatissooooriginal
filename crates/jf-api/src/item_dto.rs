@@ -400,6 +400,21 @@ pub async fn item_dtos(
             state.db.have_stored_lyrics(&music_ids).await?,
         )
     };
+    // Trickplay tile sets, by media source (each version is its own item).
+    let mut trickplay = if opts.has("Trickplay") {
+        let video: Vec<JfId> = items
+            .iter()
+            .filter(|i| i.kind.media_type() == Some("Video"))
+            .map(|i| i.id)
+            .collect();
+        if video.is_empty() {
+            HashMap::new()
+        } else {
+            state.db.trickplay_infos(&video).await?
+        }
+    } else {
+        HashMap::new()
+    };
     let libraries: HashMap<JfId, Option<String>> =
         if items.iter().any(|i| i.kind == ItemKind::CollectionFolder) {
             state
@@ -568,9 +583,26 @@ pub async fn item_dtos(
                     .is_some_and(|a| a.iter().any(|s| s["Type"] == "Subtitle"))
                     .into();
             }
+            if opts.has("Trickplay") {
+                // Other versions' sets too, keyed by their source id.
+                let others: Vec<JfId> = sources
+                    .iter()
+                    .filter_map(|src| src["Id"].as_str()?.parse::<JfId>().ok())
+                    .filter(|id| *id != item.id && !trickplay.contains_key(id))
+                    .collect();
+                if !others.is_empty() {
+                    trickplay.extend(state.db.trickplay_infos(&others).await?);
+                }
+                let ids = sources
+                    .iter()
+                    .filter_map(|src| src["Id"].as_str()?.parse::<JfId>().ok());
+                v["Trickplay"] = trickplay_dto(&trickplay, ids);
+            }
             if opts.has("MediaSources") {
                 v["MediaSources"] = sources.into();
             }
+        } else if item.kind.media_type() == Some("Video") && opts.has("Trickplay") {
+            v["Trickplay"] = trickplay_dto(&trickplay, std::iter::once(item.id));
         }
         if opts.all {
             let extras = state.db.extras(item.id).await?;
@@ -584,6 +616,39 @@ pub async fn item_dtos(
         out.push(v);
     }
     Ok(out)
+}
+
+/// `{ "<source id>": { "<width>": TrickplayInfoDto } }`, for sources
+/// that have tiles.
+fn trickplay_dto(
+    sets: &HashMap<JfId, Vec<jf_db::TrickplayInfo>>,
+    sources: impl Iterator<Item = JfId>,
+) -> Value {
+    let mut out = Map::new();
+    for id in sources {
+        let Some(list) = sets.get(&id).filter(|l| !l.is_empty()) else {
+            continue;
+        };
+        let by_width: Map<String, Value> = list
+            .iter()
+            .map(|t| {
+                (
+                    t.width.to_string(),
+                    json!({
+                        "Width": t.width,
+                        "Height": t.height,
+                        "TileWidth": t.tile_width,
+                        "TileHeight": t.tile_height,
+                        "ThumbnailCount": t.thumbnail_count,
+                        "Interval": t.interval_ms,
+                        "Bandwidth": t.bandwidth,
+                    }),
+                )
+            })
+            .collect();
+        out.insert(id.to_n(), Value::Object(by_width));
+    }
+    Value::Object(out)
 }
 
 fn is_music(kind: ItemKind) -> bool {

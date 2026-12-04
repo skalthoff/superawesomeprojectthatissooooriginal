@@ -85,13 +85,110 @@ async fn transcode_selftest(config: &Config) -> anyhow::Result<()> {
     for line in &report.lines {
         println!("{line}");
     }
+    let trickplay_failures = trickplay_selftest(config, &hw, &work).await;
     let _ = std::fs::remove_dir_all(&work);
-    if report.failures > 0 {
-        eprintln!("{} check(s) failed", report.failures);
+    let failures = report.failures + trickplay_failures;
+    if failures > 0 {
+        eprintln!("{failures} check(s) failed");
         std::process::exit(1);
     }
     println!("all checks passed");
     Ok(())
+}
+
+/// Trickplay thumbnails from an SDR H.264 clip and a 10-bit HDR HEVC one,
+/// the way the background job makes them. Returns the number of failures.
+async fn trickplay_selftest(
+    config: &Config,
+    hw: &jf_transcode::Hardware,
+    work: &std::path::Path,
+) -> usize {
+    let clips: [(&str, &[&str], Option<&str>); 2] = [
+        (
+            "sdr-h264",
+            &[
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+            None,
+        ),
+        (
+            "hdr-hevc",
+            &[
+                "-c:v",
+                "libx265",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-color_primaries",
+                "bt2020",
+                "-color_trc",
+                "smpte2084",
+                "-colorspace",
+                "bt2020nc",
+            ],
+            Some("smpte2084"),
+        ),
+    ];
+    let root = work.join("trickplay");
+    let generator =
+        jf_trickplay::Generator::new(config.ffmpeg.clone(), root, config.trickplay.clone(), hw);
+    let mut failures = 0;
+    for (name, codec, transfer) in clips {
+        let clip = work.join(format!("trickplay-{name}.mkv"));
+        let made = tokio::process::Command::new(&config.ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+            .args(["-i", "testsrc2=size=1920x1080:rate=24", "-t", "40"])
+            .args(codec)
+            .args(["-g", "48"])
+            .arg(&clip)
+            .output()
+            .await
+            .is_ok_and(|o| o.status.success());
+        if !made {
+            println!("trickplay {name}: skipped (this ffmpeg can't make the test clip)");
+            continue;
+        }
+        let info = serde_json::json!({
+            "Streams": [{
+                "Type": "Video", "Index": 0, "Width": 1920, "Height": 1080,
+                "AspectRatio": "16:9", "ColorTransfer": transfer,
+            }],
+        });
+        let c = jf_db::TrickplayCandidate {
+            id: jf_core::id::JfId::new_random(),
+            path: clip.to_string_lossy().into_owned(),
+            run_time_ticks: 40 * 10_000_000,
+            media_info: Some(info),
+        };
+        let started = std::time::Instant::now();
+        match generator.run(&c).await {
+            Ok((sets, how)) => {
+                let s = sets.first();
+                let on = match how {
+                    jf_trickplay::Thumbs::Made { gpu: true } => "GPU (VA-API decode)",
+                    _ => "CPU",
+                };
+                println!(
+                    "trickplay {name}: ok on the {on}, {} thumbnails at {}x{} in {} ms",
+                    s.map_or(0, |s| s.thumbnail_count),
+                    s.map_or(0, |s| s.width),
+                    s.map_or(0, |s| s.height),
+                    started.elapsed().as_millis()
+                );
+            }
+            Err(e) => {
+                println!("trickplay {name}: FAILED: {e}");
+                failures += 1;
+            }
+        }
+    }
+    failures
 }
 
 fn init_tracing() {
@@ -108,6 +205,10 @@ async fn serve(config: Config) -> anyhow::Result<()> {
 
     std::fs::create_dir_all(&config.cache_dir)
         .with_context(|| format!("creating cache dir {}", config.cache_dir.display()))?;
+
+    // A restore asked for before the last stop replaces the database now,
+    // before it is opened.
+    jf_api::backup::apply_pending_restore(&config);
 
     let db_path = config.database_path();
     let db = Db::open(&db_path)
@@ -156,6 +257,17 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         .spawn(state.refresher.subscribe())
     });
 
+    // Seek-bar thumbnails, after each library refresh (or when asked).
+    let trickplay = state.trickplay.clone().spawn(state.refresher.subscribe());
+    let nightly = state.config.backup.nightly.then(|| {
+        state.backups.clone().spawn_nightly(
+            state.db.clone(),
+            state.config.backup.hour,
+            state.config.backup.keep,
+        )
+    });
+    let stop = state.shutdown.clone();
+
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding {bind}"))?;
@@ -163,8 +275,18 @@ async fn serve(config: Config) -> anyhow::Result<()> {
 
     let svc = jf_api::service(jf_api::app(state));
     axum::serve(listener, tower_make(svc))
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                () = shutdown_signal() => {}
+                () = stop.notified() => tracing::warn!("stopping for a restore"),
+            }
+        })
         .await?;
+
+    trickplay.abort();
+    if let Some(n) = nightly {
+        n.abort();
+    }
 
     if let Some(p) = periodic {
         p.abort();
