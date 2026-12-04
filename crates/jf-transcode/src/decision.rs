@@ -326,6 +326,23 @@ fn subtitle_delivery(
     }
 }
 
+/// Total bitrates at or under this are a thin connection (a phone on
+/// mobile data, a hotel): stereo audio at a low rate, Opus where the
+/// client takes it, so the picture keeps most of the bits.
+pub const LOW_BANDWIDTH: i64 = 3_000_000;
+
+/// Stereo audio for a thin connection of `total` bits/s.
+#[must_use]
+pub fn low_audio_bitrate(codec: AudioCodec, total: i64) -> i64 {
+    let opus = codec == AudioCodec::Opus;
+    match (total <= 1_000_000, opus) {
+        (true, true) => 48_000,
+        (true, false) => 96_000,
+        (false, true) => 96_000,
+        (false, false) => 128_000,
+    }
+}
+
 /// Decide how `info` should reach a client with profile `p`.
 #[must_use]
 pub fn decide(
@@ -553,22 +570,51 @@ pub fn decide(
             false,
             &mut audio_reasons,
         );
-        if req.allow_audio_stream_copy && codec_ok && channels_ok && audio_reasons.is_empty() {
+        let low = max_bitrate <= LOW_BANDWIDTH;
+        // On a thin connection a 640 kbps surround track would starve the
+        // picture: re-encode anything that takes over a fifth.
+        let copy_fits = !low || a.bit_rate.is_some_and(|b| b <= max_bitrate / 5);
+        if req.allow_audio_stream_copy
+            && codec_ok
+            && channels_ok
+            && audio_reasons.is_empty()
+            && copy_fits
+        {
             AudioTarget::Copy
         } else {
-            let codec = tp_audio
+            let usable = tp_audio
                 .split(',')
                 .filter_map(AudioCodec::parse)
-                .find(|c| c.fits(container_out))
-                .unwrap_or(AudioCodec::Aac);
-            let ch = channels
+                .filter(|c| c.fits(container_out));
+            let first = usable.clone().next();
+            // Opus holds up far better than AAC at low rates; lossless
+            // can't be squeezed, so it's passed over.
+            let codec = if low {
+                let lossy: Vec<AudioCodec> = usable.filter(|c| *c != AudioCodec::Flac).collect();
+                lossy
+                    .iter()
+                    .copied()
+                    .find(|c| *c == AudioCodec::Opus)
+                    .or_else(|| lossy.first().copied())
+                    .or(Some(AudioCodec::Aac))
+            } else {
+                first
+            }
+            .unwrap_or(AudioCodec::Aac);
+            let mut ch = channels
                 .min(max_ch.unwrap_or(i32::MAX))
                 .min(codec.max_channels())
                 .max(1);
+            let bitrate = if low {
+                ch = ch.min(2);
+                Some(low_audio_bitrate(codec, max_bitrate))
+            } else {
+                codec.bitrate(ch)
+            };
             AudioTarget::Encode {
                 codec,
                 channels: ch,
-                bitrate: codec.bitrate(ch),
+                bitrate,
             }
         }
     });
@@ -744,6 +790,88 @@ mod tests {
             streams: vec![v, a],
             ..MediaInfo::default()
         }
+    }
+
+    #[test]
+    fn thin_connections_get_av1_and_low_rate_opus() {
+        let mut p = web_profile();
+        p.transcoding_profiles[0].container = "mp4".into();
+        p.transcoding_profiles[0].video_codec = "av1,hevc,h264".into();
+        p.transcoding_profiles[0].audio_codec = "aac,opus".into();
+        p.transcoding_profiles[0].max_audio_channels = Some(6);
+        let arc = EncoderSupport {
+            hevc: true,
+            av1: true,
+            ten_bit: true,
+            av1_ten_bit: true,
+            prefer_av1: true,
+        };
+        let mut info = movie("mkv", "h264", "eac3");
+        info.streams[1].bit_rate = Some(640_000);
+        let at_with = |p: &DeviceProfile, bitrate: i64| {
+            let req = PlaybackRequest {
+                max_streaming_bitrate: Some(bitrate),
+                ..PlaybackRequest::default()
+            };
+            decide(&info, p, &req, arc).target.unwrap()
+        };
+        let at = |bitrate: i64| at_with(&p, bitrate);
+        let t = at(720_000);
+        assert!(matches!(
+            t.video,
+            VideoTarget::Encode {
+                codec: VideoCodec::Av1,
+                ..
+            }
+        ));
+        assert_eq!(
+            t.audio,
+            Some(AudioTarget::Encode {
+                codec: AudioCodec::Opus,
+                channels: 2,
+                bitrate: Some(48_000)
+            })
+        );
+        let t = at(1_500_000);
+        assert_eq!(
+            t.audio,
+            Some(AudioTarget::Encode {
+                codec: AudioCodec::Opus,
+                channels: 2,
+                bitrate: Some(96_000)
+            })
+        );
+        // A normal connection keeps the surround track as it was.
+        let t = at(20_000_000);
+        assert!(matches!(
+            t.audio,
+            Some(AudioTarget::Encode {
+                codec: AudioCodec::Aac,
+                channels: 6,
+                ..
+            }) | Some(AudioTarget::Copy)
+        ));
+        // FLAC is never picked for a thin connection.
+        let mut flac = p.clone();
+        flac.transcoding_profiles[0].audio_codec = "flac,aac".into();
+        assert!(matches!(
+            at_with(&flac, 720_000).audio,
+            Some(AudioTarget::Encode {
+                codec: AudioCodec::Aac,
+                ..
+            })
+        ));
+        // A client without Opus gets stereo AAC at a low rate.
+        let mut p = p.clone();
+        p.transcoding_profiles[0].audio_codec = "aac".into();
+        assert_eq!(
+            at_with(&p, 720_000).audio,
+            Some(AudioTarget::Encode {
+                codec: AudioCodec::Aac,
+                channels: 2,
+                bitrate: Some(96_000)
+            })
+        );
     }
 
     #[test]
