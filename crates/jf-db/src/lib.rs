@@ -5,6 +5,7 @@
 
 mod collections;
 mod edit;
+mod images;
 mod import;
 mod items;
 mod libraries;
@@ -32,6 +33,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 
 pub use collections::collections_folder_id;
 pub use edit::{EditField, EditValue, ItemEdit};
+pub use images::{NewImage, allows_multiple};
 pub use import::{ImportedSession, ImportedUser};
 pub use items::{Item, ItemQuery, ItemSort, LinkedFilter};
 pub use libraries::{LibraryRecord, ScanStats, library_id_for_name};
