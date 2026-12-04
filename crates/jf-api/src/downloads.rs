@@ -34,6 +34,8 @@ use crate::auth::ClientInfo;
 
 /// A failed copy is not tried again for this long; the original is served.
 const FAILED_FOR: Duration = Duration::from_secs(6 * 3600);
+/// Copies made or served this recently are never trimmed.
+const KEEP_RECENT: Duration = Duration::from_secs(3600);
 /// Encode speed assumed before one has been measured, x real time.
 const ASSUMED_SPEED: f64 = 8.0;
 
@@ -161,16 +163,14 @@ impl Downloads {
             .device_id
             .as_ref()
             .and_then(|id| self.inner.state.lock().unwrap().devices.get(id).copied());
-        // Android 10 and later decode AV1 (in software where the chip
-        // can't), and every phone decodes HEVC.
-        Some(known.map_or(
-            Device {
-                av1: true,
-                hevc: true,
-                apple: false,
-            },
-            |d| Device { hevc: true, ..d },
-        ))
+        // Unknown phones: Android 10 and later decode AV1 (in software
+        // where the chip can't), and every phone decodes HEVC. A phone that
+        // told us otherwise gets what it said.
+        Some(known.unwrap_or(Device {
+            av1: true,
+            hevc: true,
+            apple: false,
+        }))
     }
 
     fn settings(&self) -> Settings {
@@ -199,6 +199,11 @@ impl Downloads {
         ) else {
             return Answer::Original;
         };
+        let duration = info.run_time_ticks.map_or(0.0, |t| t as f64 / 10_000_000.0);
+        // A copy the cache can't hold would be trimmed before it's fetched.
+        if target.estimated_size(duration) > self.budget() {
+            return Answer::Original;
+        }
         let Some(out) = self.path_for(input, &target).await else {
             return Answer::Original;
         };
@@ -218,7 +223,6 @@ impl Downloads {
             st.jobs.remove(&out);
         }
         if !st.jobs.contains_key(&out) {
-            let duration = info.run_time_ticks.map_or(0.0, |t| t as f64 / 10_000_000.0);
             tracing::info!(input = %input.display(), copy = %target.name(), "queued download copy");
             st.jobs.insert(
                 out.clone(),
@@ -325,10 +329,14 @@ impl Downloads {
         }
     }
 
+    fn budget(&self) -> u64 {
+        self.inner.cfg.cache_max_gb.saturating_mul(1_000_000_000)
+    }
+
     /// Delete the least recently downloaded copies over the budget.
     async fn trim(&self) {
         let dir = self.inner.dir.clone();
-        let budget = self.inner.cfg.cache_max_gb.saturating_mul(1_000_000_000);
+        let budget = self.budget();
         let busy: HashSet<PathBuf> = self
             .inner
             .state
@@ -388,6 +396,10 @@ fn estimate(st: &State, out: &Path) -> u64 {
     (secs / speed) as u64 + 15
 }
 
+fn mtime_age(p: &Path) -> Option<Duration> {
+    std::fs::metadata(p).ok()?.modified().ok()?.elapsed().ok()
+}
+
 fn trim_dir(dir: &Path, budget: u64, busy: &HashSet<PathBuf>) -> u64 {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
@@ -418,7 +430,9 @@ fn trim_dir(dir: &Path, budget: u64, busy: &HashSet<PathBuf>) -> u64 {
         let part_of_busy = busy
             .iter()
             .any(|b| path.to_string_lossy().starts_with(&*b.to_string_lossy()));
-        if part_of_busy {
+        // Just made or just served: a phone may be fetching it.
+        let recent = mtime_age(&path).is_some_and(|a| a < KEEP_RECENT);
+        if part_of_busy || recent {
             continue;
         }
         if std::fs::remove_file(&path).is_ok() {
@@ -607,6 +621,21 @@ mod tests {
                 .unwrap()
                 .av1
         );
+    }
+
+    #[test]
+    fn trimming_spares_fresh_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.mkv");
+        let new = dir.path().join("new.mkv");
+        std::fs::write(&old, vec![0u8; 1000]).unwrap();
+        std::fs::write(&new, vec![0u8; 1000]).unwrap();
+        let f = std::fs::File::options().append(true).open(&old).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+        // Over budget even with nothing: only the old one goes.
+        assert_eq!(trim_dir(dir.path(), 0, &HashSet::new()), 1000);
+        assert!(!old.exists() && new.exists());
     }
 
     #[test]
