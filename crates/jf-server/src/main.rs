@@ -166,6 +166,7 @@ async fn trickplay_selftest(
             run_time_ticks: 40 * 10_000_000,
             media_info: Some(info),
             changed: false,
+            save_with_media: false,
         };
         let started = std::time::Instant::now();
         match generator.run(&c).await {

@@ -147,7 +147,7 @@ async fn trickplay_tiles_and_playlist() {
     assert_eq!(st, StatusCode::NOT_FOUND);
 
     // A set of 150 thumbnails: two tiles.
-    let info = TrickplayInfo {
+    let info_set = TrickplayInfo {
         width: 320,
         height: 180,
         tile_width: 10,
@@ -156,10 +156,10 @@ async fn trickplay_tiles_and_playlist() {
         interval_ms: 10_000,
         bandwidth: 4000,
     };
-    h.state.db.save_trickplay(movie, &[info]).await.unwrap();
+    h.state.db.save_trickplay(movie, &[info_set]).await.unwrap();
     let root = h.state.config.trickplay_dir();
     for n in 0..2 {
-        let p = jf_trickplay::tile_path(&root, movie, &info, n);
+        let p = jf_trickplay::tile_path(&root, movie, &info_set, n);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, format!("tile{n}")).unwrap();
     }
@@ -234,6 +234,99 @@ async fn trickplay_tiles_and_playlist() {
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
+    // Library settings, as the library dialog shows them: the server's
+    // switch where the library has none.
+    let (_, folders) = h.call("GET", "/Library/VirtualFolders", None).await;
+    let o = &folders[0]["LibraryOptions"];
+    assert_eq!(o["EnableTrickplayImageExtraction"], true);
+    assert_eq!(o["ExtractTrickplayImagesDuringLibraryScan"], true);
+    assert_eq!(o["SaveTrickplayWithMedia"], false);
+
+    // The movie, probed, is in the generator's queue until it has tiles...
+    let db = &h.state.db;
+    let facts = db.media_file_facts().await.unwrap();
+    let info = jf_core::media::MediaInfo {
+        run_time_ticks: Some(100 * 10_000_000),
+        ..Default::default()
+    };
+    db.set_media_info_batch(&[(movie, info, facts[&movie].1.clone())])
+        .await
+        .unwrap();
+    let all = jf_db::TrickplayScope {
+        enabled: true,
+        after_scan: false,
+    };
+    let queued = |scope| async move {
+        db.trickplay_candidates(scope, 10 * 10_000_000, 10)
+            .await
+            .unwrap()
+    };
+    db.reset_trickplay_status().await.unwrap();
+    assert_eq!(queued(all).await.len(), 1);
+    assert!(!queued(all).await[0].changed);
+    db.save_trickplay(movie, &[info_set]).await.unwrap();
+    assert!(queued(all).await.is_empty());
+    // ...and back in it, to be made again, after a refresh that asks.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Items/{movie}/Refresh?MetadataRefreshMode=None&RegenerateTrickplay=true"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let q = queued(all).await;
+    assert_eq!(q.len(), 1);
+    assert!(q[0].changed);
+    // Not extracted during scans: only the daily and manual passes.
+    let h = &h;
+    let set_opts = move |v: Value| async move {
+        let (st, _) = h
+            .call(
+                "POST",
+                "/Library/VirtualFolders/LibraryOptions",
+                Some(json!({"Id": lib, "LibraryOptions": v})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+    };
+    set_opts(json!({"ExtractTrickplayImagesDuringLibraryScan": false})).await;
+    let after_scan = jf_db::TrickplayScope {
+        enabled: true,
+        after_scan: true,
+    };
+    assert!(queued(after_scan).await.is_empty());
+    assert_eq!(queued(all).await.len(), 1);
+    // Off for the library: nothing, even with the server's switch on.
+    set_opts(json!({"EnableTrickplayImageExtraction": false})).await;
+    assert!(queued(all).await.is_empty());
+    // On for the library with the server's switch off.
+    set_opts(json!({"EnableTrickplayImageExtraction": true})).await;
+    let server_off = jf_db::TrickplayScope {
+        enabled: false,
+        after_scan: false,
+    };
+    assert_eq!(queued(server_off).await.len(), 1);
+
+    // Kept beside the media: the migrate task moves the tiles there, and
+    // they are still served.
+    db.update_library_options(lib, &json!({"SaveTrickplayWithMedia": true}))
+        .await
+        .unwrap();
+    assert_eq!(h.state.trickplay.move_pass().await.unwrap(), 1);
+    let beside = jf_trickplay::media_dir(file.to_str().unwrap()).join("320 - 10x10/1.jpg");
+    assert_eq!(std::fs::read(&beside).unwrap(), b"tile1");
+    assert!(!jf_trickplay::tile_path(&root, movie, &info_set, 1).exists());
+    let (st, body, _) = h
+        .raw("GET", &format!("/Videos/{movie}/Trickplay/320/1.jpg"), None)
+        .await;
+    assert_eq!((st, body.as_slice()), (StatusCode::OK, b"tile1".as_slice()));
+    // And back.
+    db.update_library_options(lib, &json!({})).await.unwrap();
+    assert_eq!(h.state.trickplay.move_pass().await.unwrap(), 1);
+    assert!(jf_trickplay::tile_path(&root, movie, &info_set, 1).exists());
+    assert!(!beside.exists());
+
     // The dashboard lists the task.
     let (_, tasks) = h.call("GET", "/ScheduledTasks", None).await;
     let task = tasks
@@ -242,6 +335,13 @@ async fn trickplay_tiles_and_playlist() {
         .iter()
         .find(|t| t["Key"] == "RefreshTrickplayImages")
         .expect("trickplay task");
+    assert!(
+        tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["Key"] == "MoveTrickplayImages")
+    );
     assert_eq!(task["State"], "Idle");
     let (st, _) = h
         .call(
