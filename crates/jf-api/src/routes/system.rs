@@ -1,10 +1,10 @@
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
-use crate::auth::Authed;
+use crate::auth::{Admin, Authed};
 use crate::dto::PublicSystemInfo;
 use crate::state::AppState;
 
@@ -16,6 +16,21 @@ pub fn router() -> Router<AppState> {
         .route("/system/endpoint", get(endpoint))
         .route("/playback/bitratetest", get(bitrate_test))
         .route("/health", get(health))
+        .route("/system/restart", post(restart))
+        .route("/system/shutdown", post(shutdown))
+}
+
+/// `POST /System/Restart`: stop, then start again in place.
+async fn restart(State(state): State<AppState>, _: Admin) -> StatusCode {
+    crate::lifecycle::stop_server(&state, true).await;
+    StatusCode::NO_CONTENT
+}
+
+/// `POST /System/Shutdown`. Under Docker, the container's restart policy
+/// decides whether it comes back (as with Jellyfin's own image).
+async fn shutdown(State(state): State<AppState>, _: Admin) -> StatusCode {
+    crate::lifecycle::stop_server(&state, false).await;
+    StatusCode::NO_CONTENT
 }
 
 /// Liveness check, as upstream Jellyfin's `/health`: plain-text `Healthy`
@@ -128,19 +143,19 @@ async fn info(State(state): State<AppState>, headers: HeaderMap, _auth: Authed) 
             "OperatingSystemDisplayName": std::env::consts::OS,
             "PackageName": "jellyfin-rs",
             "HasPendingRestart": false,
-            "IsShuttingDown": false,
+            "IsShuttingDown": state.lifecycle.is_stopping(),
             "SupportsLibraryMonitor": true,
             "WebSocketPortNumber": state.config.bind.port(),
             "CompletedInstallations": [],
-            "CanSelfRestart": false,
+            "CanSelfRestart": true,
             "CanLaunchWebBrowser": false,
             "ProgramDataPath": state.config.data_dir,
             "WebPath": state.config.web_dir,
             "ItemsByNamePath": state.config.data_dir.join("metadata"),
             "CachePath": state.config.cache_dir,
-            "LogPath": state.config.data_dir.join("log"),
+            "LogPath": state.config.log_dir(),
             "InternalMetadataPath": state.config.data_dir.join("metadata"),
-            "TranscodingTempPath": state.config.cache_dir.join("transcodes"),
+            "TranscodingTempPath": state.config.cache_dir.join("transcode"),
             "CastReceiverApplications": [],
             "HasUpdateAvailable": false,
             "EncoderLocation": "System",

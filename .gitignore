@@ -3,4 +3,5 @@
 *.db
 *.db-*
 deploy/kenmore/secrets.env
+deploy/kenmore/.env
 dist/

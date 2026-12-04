@@ -241,7 +241,8 @@ async fn hls_file(
     let stream = tokio::task::spawn_blocking(move || jf_transcode::Stream::new(spec))
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let who = crate::routes::hls::owner(&q, &auth);
+    // Skipping to the next track stops the last one's encode.
+    let who = crate::routes::hls::claim(&s, &q, &auth);
     let n: i64 = file
         .rsplit_once('.')
         .and_then(|(n, _)| n.parse().ok())

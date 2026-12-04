@@ -27,6 +27,8 @@ pub struct Conn {
     pub user_id: Option<JfId>,
     /// Libraries the user may see; `None` for all.
     pub libraries: Option<HashSet<JfId>>,
+    /// An administrator (or API key): hears task and server messages.
+    pub admin: bool,
     tx: mpsc::UnboundedSender<String>,
 }
 
@@ -64,10 +66,33 @@ impl Hub {
                 session_id,
                 user_id,
                 libraries: libraries.map(|l| l.into_iter().collect()),
+                admin: false,
                 tx,
             },
         );
         (id, rx)
+    }
+
+    /// Mark a socket as an administrator's.
+    pub async fn mark_admin(&self, id: u64) {
+        if let Some(c) = self.conns.write().await.get_mut(&id) {
+            c.admin = true;
+        }
+    }
+
+    /// Send to every administrator's socket.
+    pub async fn send_to_admins(&self, msg: &str) {
+        self.send_each(|c| c.admin.then(|| msg.to_owned())).await;
+    }
+
+    /// Send to every socket.
+    pub async fn send_all(&self, msg: &str) {
+        self.send_each(|_| Some(msg.to_owned())).await;
+    }
+
+    /// Close every socket (the server is stopping).
+    pub async fn close_all(&self) {
+        self.conns.write().await.clear();
     }
 
     pub async fn disconnect(&self, id: u64) {

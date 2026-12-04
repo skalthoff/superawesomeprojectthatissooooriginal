@@ -2,6 +2,7 @@
 
 mod healthcheck;
 mod import;
+mod logfile;
 
 use std::path::PathBuf;
 
@@ -51,9 +52,16 @@ async fn main() -> anyhow::Result<()> {
     let mut config = Config::load(args.config.as_deref())?;
     config.apply_env(|k| std::env::var(k).ok());
     match args.command.unwrap_or(Command::Serve) {
-        Command::Serve => serve(config).await,
+        Command::Serve => {
+            init_tracing(Some(config.log_dir()));
+            let restart = serve(config).await?;
+            if restart {
+                restart_in_place();
+            }
+            Ok(())
+        }
         Command::Import(a) => {
-            init_tracing();
+            init_tracing(None);
             import::run(config, a).await
         }
         Command::Healthcheck { timeout } => {
@@ -193,18 +201,45 @@ async fn trickplay_selftest(
     failures
 }
 
-fn init_tracing() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn,tower_http=info")),
-        )
+/// Log to stdout and, for the server, to daily files in `log_dir` (the
+/// dashboard's Logs page).
+fn init_tracing(log_dir: Option<PathBuf>) {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,sqlx=warn,tower_http=info"));
+    let files = log_dir.map(|d| {
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(logfile::DailyFile::new(d))
+    });
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(files)
         .init();
 }
 
-async fn serve(config: Config) -> anyhow::Result<()> {
-    init_tracing();
+/// Start this program again in place of this process (same pid, so
+/// Docker's init and health checks don't notice), for the dashboard's
+/// Restart and for a restore. Exits if that fails, so a supervisor can.
+fn restart_in_place() {
+    tracing::warn!("restarting");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        if let Ok(exe) = std::env::current_exe() {
+            let err = std::process::Command::new(exe)
+                .args(std::env::args_os().skip(1))
+                .exec();
+            eprintln!("restart failed: {err}");
+        }
+    }
+    std::process::exit(75);
+}
 
+/// Serve until stopped. True when the dashboard asked for a restart.
+async fn serve(config: Config) -> anyhow::Result<bool> {
     std::fs::create_dir_all(&config.cache_dir)
         .with_context(|| format!("creating cache dir {}", config.cache_dir.display()))?;
 
@@ -233,13 +268,9 @@ async fn serve(config: Config) -> anyhow::Result<()> {
 
     state.transcoder.spawn_eviction();
 
-    let periodic = (state.config.scan_interval_minutes > 0).then(|| {
-        state
-            .refresher
-            .spawn_periodic(std::time::Duration::from_secs(
-                state.config.scan_interval_minutes * 60,
-            ))
-    });
+    // Scheduled tasks, library scans among them (at startup and every
+    // `scan_interval_minutes` unless changed on the dashboard).
+    let tasks = state.tasks.spawn_scheduler(state.clone());
 
     // Rebuilds only when plays or the library changed since the last
     // build, and not while a library refresh is still changing items.
@@ -268,7 +299,8 @@ async fn serve(config: Config) -> anyhow::Result<()> {
             state.config.backup.keep,
         )
     });
-    let stop = state.shutdown.clone();
+    let lifecycle = state.lifecycle.clone();
+    let stop = lifecycle.notify.clone();
 
     let listener = tokio::net::TcpListener::bind(bind)
         .await
@@ -280,7 +312,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         .with_graceful_shutdown(async move {
             tokio::select! {
                 () = shutdown_signal() => {}
-                () = stop.notified() => tracing::warn!("stopping for a restore"),
+                () = stop.notified() => tracing::warn!("stopping"),
             }
         })
         .await?;
@@ -290,16 +322,14 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         n.abort();
     }
 
-    if let Some(p) = periodic {
-        p.abort();
-    }
+    tasks.abort();
     recommend.abort();
     if let Some(d) = detector {
         d.abort();
     }
     db.close().await;
     tracing::info!("stopped");
-    Ok(())
+    Ok(lifecycle.restart_requested())
 }
 
 fn tower_make(

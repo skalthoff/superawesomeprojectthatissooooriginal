@@ -43,8 +43,12 @@ pub struct AppState {
     pub trickplay: jf_trickplay::Worker,
     /// Database backups.
     pub backups: crate::backup::Backups,
-    /// Notified to stop the server (a restore waiting for the restart).
-    pub shutdown: Arc<tokio::sync::Notify>,
+    /// Restart and shutdown (from the dashboard, or for a restore).
+    pub lifecycle: crate::lifecycle::Lifecycle,
+    /// Scheduled tasks: triggers, runs, last results.
+    pub tasks: crate::tasks::Tasks,
+    /// Pinged when an activity log entry is added.
+    pub activity_feed: tokio::sync::broadcast::Sender<()>,
 }
 
 impl AppState {
@@ -61,7 +65,8 @@ impl AppState {
             && p.tmdb.is_none()
         {
             tracing::warn!(
-                "no TMDB API key set ([metadata] tmdb_api_key or JELLYFIN_RS_TMDB_API_KEY); \
+                "no TMDB credentials set ([metadata] tmdb_read_token / tmdb_api_key, or \
+                 JELLYFIN_RS_TMDB_READ_TOKEN / JELLYFIN_RS_TMDB_API_KEY); \
                      new movies and series get no internet metadata"
             );
         }
@@ -125,7 +130,9 @@ impl AppState {
         let state = Self {
             trickplay,
             backups: crate::backup::Backups::new(&config),
-            shutdown: Arc::default(),
+            lifecycle: crate::lifecycle::Lifecycle::default(),
+            tasks: crate::tasks::Tasks::load_tasks(&db).await,
+            activity_feed: tokio::sync::broadcast::channel(16).0,
             webhooks,
             lrclib,
             quick_connect: crate::routes::quickconnect::Requests::default(),

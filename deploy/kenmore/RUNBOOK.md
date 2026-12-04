@@ -115,19 +115,28 @@ docker compose run --rm jellyfin-rs transcode-selftest
 `vainfo` should list `iHD` and HEVC/AV1 encode entrypoints. The selftest
 tries QSV, VAAPI and CPU pipelines and checks keyframe alignment.
 
-**P6. Metadata keys.** New items get metadata from TMDB with your own key
-(not Jellyfin's built-in one). Keep it on kenmore only, never in the repo:
+**P6. Metadata keys.** New items get metadata from TMDB with your own
+credentials (not Jellyfin's built-in ones). Keep them on kenmore only, never
+in the repo. They go in `$STACK/.env`:
+
+```sh
+TMDB_KEY=<your TMDB v3 API key>
+TMDB_RAT=<your TMDB v4 API read access token>
+```
+
+One of the two is enough; the read token is used when both are set.
+Compose passes them to the server as `JELLYFIN_RS_TMDB_API_KEY` and
+`JELLYFIN_RS_TMDB_READ_TOKEN`. Keep `.env` private (`chmod 600 .env`).
+Other optional secrets go in `secrets.env`, which compose loads if it exists:
 
 ```sh
 cd $STACK
 install -m 600 /dev/null secrets.env
-cat >> secrets.env <<'KEYS'
-JELLYFIN_RS_TMDB_API_KEY=<your TMDB v3 API key>
-# JELLYFIN_RS_DISCOGS_TOKEN=<optional Discogs personal token>
-KEYS
+echo '# JELLYFIN_RS_DISCOGS_TOKEN=<optional Discogs personal token>' >> secrets.env
 ```
 
-Compose loads `secrets.env` into the container if it exists. Imported items
+Don't also set `JELLYFIN_RS_TMDB_API_KEY` in `secrets.env`: the compose
+mapping from `.env` overrides it. Imported items
 are never looked up again, so the key only matters for media added after
 the changeover (and a full library refresh).
 
@@ -180,7 +189,9 @@ docker compose ps                       # STATUS should become "(healthy)"
 
 The import uses the prescan and then deletes it (its libraries are now in
 the real database). The server's first scan skips probing for imported items.
-Watch it with `docker compose logs -f jellyfin-rs`.
+Watch it with `docker compose logs -f jellyfin-rs`. The same log also goes
+to daily files in `/data/log` (Dashboard > Logs), and the old servers'
+activity log is carried over (Dashboard > Activity).
 
 **T3. Try it.** Open `http://kenmore:8098` and sign in with an existing
 account and password. Then check:
