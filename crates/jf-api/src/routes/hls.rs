@@ -67,10 +67,11 @@ pub async fn keyframes(
     // Found earlier by the Keyframe Extractor task, for this very file.
     let (size, mtime) = crate::library_jobs::file_stamp(path).await?;
     let p = path.to_str()?;
-    match s.db.stored_keyframes(p, size, mtime).await {
-        Ok(Some(t)) if !t.is_empty() => Some(t.into()),
-        _ => None,
-    }
+    let stored = s.db.stored_keyframes(p, size, mtime).await.ok()??;
+    // Only a grid that fits the file (stored relative to its start).
+    #[allow(clippy::cast_precision_loss)]
+    let duration = info.run_time_ticks.map(|t| t as f64 / 10_000_000.0);
+    crate::library_jobs::keyframe_grid(&stored, 0.0, duration).map(Into::into)
 }
 
 async fn source(s: &AppState, auth: &Authed, id: JfId, q: &Q) -> ApiResult<Source> {

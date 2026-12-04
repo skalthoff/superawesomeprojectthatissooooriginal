@@ -785,8 +785,43 @@ fn keyframes_from_packets(out: &str) -> Vec<f64> {
     times
 }
 
-/// Every keyframe of a file's video stream, read by ffprobe.
-async fn probe_keyframes(s: &AppState, path: &str, stream: i32) -> Option<Vec<f64>> {
+/// The file's start time (`format=start_time`): ffmpeg's `-ss` counts
+/// from it, so keyframes are kept relative to it. MPEG-TS recordings often
+/// start far from zero.
+async fn probe_start_time(s: &AppState, path: &str) -> Option<f64> {
+    let out = tokio::process::Command::new(&s.config.ffprobe)
+        .args(["-v", "error", "-show_entries", "format=start_time"])
+        .args(["-of", "csv=p=0", path])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|t| t.is_finite())
+}
+
+/// Keyframe times relative to the file's start, if they make a usable
+/// grid: the first near the start and none past the end.
+pub fn keyframe_grid(times: &[f64], start: f64, duration: Option<f64>) -> Option<Vec<f64>> {
+    let rel: Vec<f64> = times.iter().map(|t| (t - start).max(0.0)).collect();
+    let first = *rel.first()?;
+    let end = duration.unwrap_or(f64::MAX);
+    (first < 1.0 && rel.iter().all(|t| *t <= end + 1.0)).then_some(rel)
+}
+
+/// Every keyframe of a file's video stream, read by ffprobe, relative to
+/// the file's start.
+async fn probe_keyframes(
+    s: &AppState,
+    path: &str,
+    stream: i32,
+    duration: Option<f64>,
+) -> Option<Vec<f64>> {
     let out = tokio::process::Command::new(&s.config.ffprobe)
         .args(["-v", "error", "-select_streams", &stream.to_string()])
         .args([
@@ -802,8 +837,12 @@ async fn probe_keyframes(s: &AppState, path: &str, stream: i32) -> Option<Vec<f6
         .output()
         .await
         .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let times = keyframes_from_packets(&String::from_utf8_lossy(&out.stdout));
-    (out.status.success() && !times.is_empty()).then_some(times)
+    let start = probe_start_time(s, path).await.unwrap_or(0.0);
+    keyframe_grid(&times, start, duration)
 }
 
 /// A file's size and mtime (seconds), what stored keyframes are valid for.
@@ -867,7 +906,9 @@ pub async fn run_keyframe_extraction(ctx: &Ctx) -> Result<(), String> {
                 skipped += 1;
                 continue;
             }
-            if let Some(times) = probe_keyframes(s, &path, video.index).await {
+            #[allow(clippy::cast_precision_loss)]
+            let duration = info.run_time_ticks.map(|t| t as f64 / 10_000_000.0);
+            if let Some(times) = probe_keyframes(s, &path, video.index, duration).await {
                 s.db.store_keyframes(&path, size, mtime, &times)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -888,6 +929,16 @@ mod batch3_tests {
     fn packet_keyframes() {
         let out = "0.000000,K__\n0.041708,___\n2.002000,K__\nN/A,K__\n2.002000,K_\n";
         assert_eq!(keyframes_from_packets(out), vec![0.0, 2.002]);
+    }
+
+    #[test]
+    fn keyframes_are_relative_to_the_start() {
+        // An MPEG-TS recording starting at 1000 s.
+        let grid = keyframe_grid(&[1000.0, 1002.0, 1004.0], 1000.0, Some(6.0)).unwrap();
+        assert_eq!(grid, vec![0.0, 2.0, 4.0]);
+        // Not anchored at the start, or past the end: no grid, so encode.
+        assert!(keyframe_grid(&[1000.0, 1002.0], 0.0, Some(6.0)).is_none());
+        assert!(keyframe_grid(&[5.0, 7.0], 0.0, Some(60.0)).is_none());
     }
 
     #[test]
