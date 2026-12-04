@@ -33,6 +33,7 @@ client work. No libraries or playback yet.
 | `jf-providers` | Internet metadata: TMDB, MusicBrainz, Cover Art Archive, Discogs; rate-limited HTTP; artwork downloads |
 | `jf-transcode` | Playback decisions from the client's device profile, the quality ladder, the fixed segment grid, ffmpeg on the Arc A380 (QSV/VA-API, with CPU fallback), seek-started encodes and the segment cache |
 | `jf-subtitles` | Subtitle parsing and conversion (SRT, WebVTT, ASS/SSA, TTML, JSON), one-pass extraction of embedded tracks and fonts, the delivery choice per client |
+| `jf-trickplay` | Seek-bar thumbnails: tile sets made with ffmpeg on the GPU in the background, or reused from an old Jellyfin; the HLS image playlist |
 | `jf-segments` | Intro, credits, recap and preview detection (chapter names, audio fingerprints shared across a season) for the media segments API |
 | `jf-music` | Audio tags (lofty), artist and genre ids, album roll-ups, lyrics files, embedded cover art |
 | `jf-db` | SQLite schema and queries (sqlx): users, libraries, the item tree, the play-event log |
@@ -98,6 +99,46 @@ password = "..."
 
 Or `JELLYFIN_RS_OPENSUBTITLES_API_KEY`, `..._USERNAME` and `..._PASSWORD`.
 Downloads are saved beside the video as `Video.eng.srt`.
+
+### Trickplay (seek-bar previews)
+
+Thumbnails above the seek bar, in Jellyfin's tile layout and API, so Jellyfin
+Web and the apps show them. A background job makes them for new videos after
+each scan, newest first, one at a time at idle CPU and disk priority, with
+VA-API decoding on the GPU (the CPU if that fails). Tiles left by an old
+Jellyfin are reused instead of made again: the importer copies them from its
+`data/trickplay`, and a `movie.trickplay/` folder beside a video is picked up.
+The dashboard's "Generate Trickplay Images" task runs or stops the job, and
+`transcode-selftest` makes thumbnails from an SDR and an HDR clip.
+
+```toml
+[trickplay]
+enabled = true          # false: only on request (the dashboard task)
+widths = [320]
+interval_ms = 10000
+tile_width = 10         # thumbnails per tile, across and down
+tile_height = 10
+hw_decode = true
+keyframes_only = true   # much faster; a thumbnail can be a few seconds off
+# import_dirs = ["/old/jellyfin/data/trickplay"]   # reuse tiles found here
+```
+
+### Backups
+
+The dashboard's Backups page makes, lists and restores backups: a zip with a
+snapshot of the database (taken while the server runs) and, if ticked, the
+metadata images and trickplay tiles. A restore stops the server; the
+container restarts it and the backup's database replaces the current one
+before it opens (the old file is kept as `jellyfin-rs.db.before-restore`).
+A database-only backup is also made every night.
+
+```toml
+[backup]
+# dir = "/backups"   # default: <data_dir>/backups
+nightly = true
+hour = 4             # local time
+keep = 7             # nightly backups kept; ones made by hand are never deleted
+```
 
 `jellyfin-rs healthcheck` asks a running server's `/health` endpoint whether
 it is up (exit 0 or 1); the Docker image uses it as its HEALTHCHECK.
