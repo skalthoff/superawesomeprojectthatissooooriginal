@@ -232,6 +232,7 @@ pub fn encode_spec(input: PathBuf, info: &MediaInfo, t: &Target) -> EncodeSpec {
             bitrate: Some(t.audio_bitrate),
         }),
         burn_in: None,
+        audio_sample_rate: None,
     }
 }
 

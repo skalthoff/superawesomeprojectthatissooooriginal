@@ -186,6 +186,8 @@ impl BurnIn {
 #[derive(Debug, Clone)]
 pub enum VideoOut {
     Copy,
+    /// Music: audio only, cut on the fixed grid like an encode.
+    None,
     Encode {
         codec: VideoCodec,
         hdr: HdrHandling,
@@ -204,6 +206,8 @@ pub struct EncodeSpec {
     pub video_out: VideoOut,
     pub audio_out: Option<AudioTarget>,
     pub burn_in: Option<BurnIn>,
+    /// Output sample rate; `None` is 48 kHz.
+    pub audio_sample_rate: Option<i32>,
 }
 
 /// Can the Arc GPU decode this stream? Intel hardware has no H.264 High 10
@@ -453,7 +457,7 @@ fn head(
 
     let render = tb.render_node.to_string_lossy().into_owned();
     let encode = match &spec.video_out {
-        VideoOut::Copy => None,
+        VideoOut::Copy | VideoOut::None => None,
         VideoOut::Encode { codec, hdr, level } => Some((*codec, *hdr, *level)),
     };
     let ocl = encode.is_some_and(|(_, h, _)| h == HdrHandling::Tonemap)
@@ -513,7 +517,7 @@ fn head(
     // `Layout::copy_entry`), so the audio is there from the segment's
     // first frame; the video before it is thrown away.
     let seek = match spec.layout.copy_entry(start) {
-        Some((_, seek)) if encode.is_none() => seek,
+        Some((_, seek)) if matches!(spec.video_out, VideoOut::Copy) => seek,
         _ => t0,
     };
     if seek > 0.0 {
@@ -525,7 +529,9 @@ fn head(
     // Video.
     let vin = &spec.video_in;
     let mut map_video = format!("0:{}", vin.index);
+    let audio_only = matches!(spec.video_out, VideoOut::None);
     match encode {
+        None if audio_only => a.push("-vn".into()),
         None => {
             push(&mut a, &["-c:v:0", "copy"]);
             // Apple players take HEVC in fMP4 only as `hvc1`.
@@ -551,7 +557,9 @@ fn head(
     }
 
     // Maps.
-    push(&mut a, &["-map", &map_video]);
+    if !audio_only {
+        push(&mut a, &["-map", &map_video]);
+    }
     if let Some(ai) = spec.audio_index {
         push(&mut a, &["-map", &format!("0:{ai}")]);
     }
@@ -592,7 +600,7 @@ fn head(
                     "-ac:a:0",
                     &channels.to_string(),
                     "-ar:a:0",
-                    "48000",
+                    &spec.audio_sample_rate.unwrap_or(48_000).to_string(),
                 ],
             );
             if let Some(b) = bitrate {
@@ -965,6 +973,7 @@ mod tests {
                 bitrate: Some(192_000),
             }),
             burn_in: None,
+            audio_sample_rate: None,
         }
     }
 
@@ -983,6 +992,33 @@ mod tests {
             .map(|s| s.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    #[test]
+    fn audio_only_music_segments() {
+        let mut s = spec();
+        s.video_out = VideoOut::None;
+        s.audio_index = Some(0);
+        s.container = SegmentContainer::Mp4;
+        // AAC at 48 kHz: 141 frames of 1024 samples per segment.
+        s.layout = Layout::new(240.0, Some(46.875), 3.0);
+        let a = joined(&build(
+            &s,
+            Tier::Gpu(Accel::Qsv),
+            &tb(None),
+            10,
+            Path::new("/cache/x"),
+        ));
+        assert!(!a.contains("hw"), "{a}");
+        assert!(a.contains("-ss 30.080000 -i"), "{a}");
+        assert!(a.contains("-vn"), "{a}");
+        assert!(
+            !a.contains("-c:v") && !a.contains("-map 0:0 -map 0:0"),
+            "{a}"
+        );
+        assert!(a.contains("-map 0:0 -map_metadata"), "{a}");
+        assert!(a.contains("-hls_time 3.008000"), "{a}");
+        assert!(a.contains("-start_number 10"), "{a}");
     }
 
     #[test]

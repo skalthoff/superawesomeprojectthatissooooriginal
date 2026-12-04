@@ -27,6 +27,9 @@ const MAX_CAST: usize = 50;
 pub struct Tmdb {
     http: Http,
     key: String,
+    /// Send `key` as a bearer token (v4 read access token) rather than
+    /// the `api_key` query parameter (v3 key).
+    pub(crate) bearer: bool,
     api_base: String,
     image_base: String,
 }
@@ -103,11 +106,26 @@ pub struct SeasonMetadata {
 }
 
 impl Tmdb {
+    /// A client using a v3 API key. A v4 read access token (a JWT, `eyJ…`)
+    /// given here is recognised and sent as a bearer token.
     #[must_use]
     pub fn new(http: Http, key: impl Into<String>) -> Self {
+        let key = key.into().trim().to_owned();
+        let bearer = key.starts_with("eyJ");
+        Self::build(http, key, bearer)
+    }
+
+    /// A client using a v4 API read access token, sent as a bearer token.
+    #[must_use]
+    pub fn with_read_token(http: Http, token: impl Into<String>) -> Self {
+        Self::build(http, token.into().trim().to_owned(), true)
+    }
+
+    fn build(http: Http, key: String, bearer: bool) -> Self {
         Self {
             http,
-            key: key.into().trim().to_owned(),
+            key,
+            bearer,
             api_base: DEFAULT_API_BASE.to_owned(),
             image_base: DEFAULT_IMAGE_BASE.to_owned(),
         }
@@ -127,7 +145,7 @@ impl Tmdb {
         query: &[(&str, String)],
     ) -> Result<Option<T>, ProviderError> {
         let url = format!("{}{path}", self.api_base);
-        let bearer = self.key.starts_with("eyJ");
+        let bearer = self.bearer;
         self.http
             .get_json(Limit::TMDB, |c| {
                 let mut r = c.get(&url).query(query);
@@ -1147,6 +1165,16 @@ mod tests {
         let hits = [hit(4, "Something Else", None)];
         assert_eq!(best_match("Unknown", None, &hits), Some(4));
         assert_eq!(best_match("Unknown", Some(2000), &hits), None);
+    }
+
+    #[test]
+    fn v3_key_or_v4_token() {
+        let http = Http::new().unwrap();
+        assert!(!Tmdb::new(http.clone(), "0123abcd").bearer);
+        assert!(Tmdb::new(http.clone(), " eyJhbGciOi ").bearer);
+        let t = Tmdb::with_read_token(http, " token\n");
+        assert!(t.bearer);
+        assert_eq!(t.key, "token");
     }
 
     #[test]

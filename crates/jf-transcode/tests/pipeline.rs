@@ -111,6 +111,7 @@ fn spec(input: PathBuf, container: SegmentContainer) -> EncodeSpec {
             bitrate: Some(128_000),
         }),
         burn_in: None,
+        audio_sample_rate: None,
     }
 }
 

@@ -438,6 +438,13 @@ async fn mkv_on_ios_gets_hls_with_levels_and_seekable_segments() {
     assert_eq!(st, StatusCode::NO_CONTENT);
 }
 
+/// Bytes in a temporary file, for ffprobe.
+fn media_dir_file(bytes: &[u8]) -> tempfile::NamedTempFile {
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    std::io::Write::write_all(&mut f, bytes).unwrap();
+    f
+}
+
 fn ffmpeg_audio(file: &std::path::Path, codec: &str) {
     let ok = Command::new("ffmpeg")
         .args([
@@ -539,14 +546,56 @@ async fn universal_audio_direct_and_transcoded() {
         std::fs::metadata(dir.join("01 Flac.flac")).unwrap().len()
     );
 
-    // ALAC on Web: AAC in ADTS.
+    // ALAC on Web: AAC over HLS, as upstream (master playlist from the
+    // universal URL, `main.m3u8` and fMP4 segments under `/Audio/{id}`).
     let (st, b, ct) = h
         .raw("GET", &format!("/Audio/{alac}/universal?{web}"), None)
         .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(ct, "audio/aac");
-    assert!(b.len() > 10_000, "{} bytes", b.len());
-    assert_eq!((b[0], b[1] & 0xF0), (0xFF, 0xF0), "ADTS sync");
+    assert_eq!(ct, "application/vnd.apple.mpegurl");
+    let master = String::from_utf8(b.to_vec()).unwrap();
+    assert!(master.contains("CODECS=\"mp4a.40.2\""), "{master}");
+    let variant = master
+        .lines()
+        .find(|l| l.starts_with("main.m3u8?"))
+        .unwrap();
+    let (st, b, _) = h
+        .raw("GET", &format!("/Audio/{alac}/{variant}"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let media = String::from_utf8(b.to_vec()).unwrap();
+    let init = media
+        .lines()
+        .find_map(|l| l.strip_prefix("#EXT-X-MAP:URI=\""))
+        .map(|l| l.trim_end_matches('"'))
+        .unwrap();
+    assert!(init.starts_with("hls1/main/-1.mp4?"), "{media}");
+    let segs: Vec<&str> = media
+        .lines()
+        .filter(|l| l.starts_with("hls1/main/"))
+        .collect();
+    assert!(segs.len() >= 2, "{media}");
+    let mut whole = Vec::new();
+    for uri in std::iter::once(init).chain(segs.iter().copied()) {
+        let (st, b, ct) = h.raw("GET", &format!("/Audio/{alac}/{uri}"), None).await;
+        assert_eq!(st, StatusCode::OK, "{uri}");
+        assert_eq!(ct, "audio/mp4");
+        whole.extend_from_slice(&b);
+    }
+    let out = media_dir_file(&whole);
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(out.path())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "aac");
 
     // ALAC on Jellify today: the file.
     let (st, _, ct) = h

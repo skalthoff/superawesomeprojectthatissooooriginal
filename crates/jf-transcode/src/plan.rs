@@ -609,6 +609,7 @@ pub fn encode_spec(
         video_out,
         audio_out: t.audio,
         burn_in,
+        audio_sample_rate: None,
     }
 }
 

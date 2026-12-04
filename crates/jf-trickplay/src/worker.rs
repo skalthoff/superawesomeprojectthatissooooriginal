@@ -160,7 +160,11 @@ impl Worker {
                         }
                     }
                     Err(e) => {
-                        tracing::warn!(path = %c.path, error = %e, "no trickplay thumbnails");
+                        if crate::generate::quiet_failure(&e) {
+                            tracing::debug!(path = %c.path, error = %e, "no trickplay thumbnails");
+                        } else {
+                            tracing::warn!(path = %c.path, error = %e, "no trickplay thumbnails");
+                        }
                         self.db.trickplay_failed(c.id, &e).await?;
                     }
                 }

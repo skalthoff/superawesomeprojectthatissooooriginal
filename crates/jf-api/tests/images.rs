@@ -461,3 +461,77 @@ async fn image_effects_and_by_name_urls() {
         assert_eq!(st, StatusCode::NOT_FOUND, "{uri}");
     }
 }
+
+#[tokio::test]
+async fn kept_person_photos_are_served_and_tagged() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    let nfo = m.join("movies/Alien (1979)/movie.nfo");
+    std::fs::write(
+        &nfo,
+        "<movie><title>Alien</title><actor><name>Sigourney Weaver</name><role>Ripley</role></actor></movie>",
+    )
+    .unwrap();
+    // A photo kept for her (as the importer keeps Jellyfin's).
+    poster(m, "photos/sigourney.jpg");
+    let h = Harness::new().await;
+    let pid = jf_db::name_id(jf_core::item::ItemKind::Person, "Sigourney Weaver");
+    h.state
+        .db
+        .put_name_images(
+            pid,
+            "imported",
+            &["Primary", "Thumb"].map(|t| jf_db::ImageRecord {
+                image_type: t.into(),
+                path: m
+                    .join("photos/sigourney.jpg")
+                    .to_string_lossy()
+                    .into_owned(),
+                width: Some(400),
+                height: Some(600),
+                blurhash: None,
+                modified_at: "2024-01-01T00:00:00Z".into(),
+            }),
+        )
+        .await
+        .unwrap();
+    let movies_path = m.join("movies").to_string_lossy().into_owned();
+    h.call(
+        "POST",
+        "/Library/VirtualFolders?collectionType=movies&refreshLibrary=false&name=Movies",
+        Some(json!({"LibraryOptions": {"PathInfos": [{"Path": movies_path}]}})),
+    )
+    .await;
+    let lib = h.get("/Library/VirtualFolders").await[0]["ItemId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+    let movies = h
+        .get("/Items?IncludeItemTypes=Movie&Recursive=true&Fields=People")
+        .await;
+    let person = &movies["Items"][0]["People"][0];
+    assert_eq!(person["Name"], "Sigourney Weaver");
+    assert!(person["PrimaryImageTag"].is_string(), "{person}");
+
+    let (st, _, ct) = h
+        .raw(
+            "GET",
+            &format!("/Items/{}/Images/Primary", pid.to_n()),
+            None,
+        )
+        .await;
+    assert_eq!((st, ct.as_str()), (StatusCode::OK, "image/jpeg"));
+    let p = h.get("/Persons/Sigourney%20Weaver").await;
+    assert!(p["ImageTags"]["Primary"].is_string(), "{p}");
+    assert!(p["ImageTags"]["Thumb"].is_string(), "{p}");
+    let (st, _, _) = h
+        .raw("GET", "/Persons/Sigourney%20Weaver/Images/Thumb/0", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "every kept type is served");
+}

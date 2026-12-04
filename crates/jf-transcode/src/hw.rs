@@ -244,6 +244,7 @@ async fn try_transcode(
         },
         audio_out: None,
         burn_in: None,
+        audio_sample_rate: None,
     };
     let dir = std::env::temp_dir().join(format!(
         "jf-hw-trial-{}-{accel:?}-{:?}-{}",

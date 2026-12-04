@@ -651,6 +651,13 @@ pub(crate) async fn delete_owned(s: &AppState, auth: &Authed, id: JfId) -> ApiRe
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Fails unless the caller may delete this playlist.
+pub(crate) async fn check_owned(s: &AppState, auth: &Authed, id: JfId) -> ApiResult<()> {
+    let v = viewer(auth, None)?;
+    owned(s, &v, id).await?;
+    Ok(())
+}
+
 /// Whether an item is a playlist (for `DELETE /Items/{id}`).
 pub(crate) async fn is_playlist(s: &AppState, id: JfId) -> ApiResult<bool> {
     Ok(s.db

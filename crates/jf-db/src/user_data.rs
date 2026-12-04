@@ -464,6 +464,45 @@ impl Db {
         Ok(next.and_then(|(id,)| id.parse().ok()))
     }
 
+    /// For rewatching: the played episode after the one the user watched
+    /// most recently, skipping specials.
+    pub async fn rewatch_next_in_series(&self, user: JfId, series: JfId) -> Result<Option<JfId>> {
+        let last: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT COALESCE(i.parent_index_number, 1), COALESCE(i.index_number_end, i.index_number, 0)
+             FROM items i JOIN user_item_data u ON u.item_id = i.id AND u.user_id = ?
+             WHERE i.series_id = ? AND i.kind = 'Episode' AND u.played = 1
+               AND COALESCE(i.parent_index_number, 1) != 0
+             ORDER BY u.last_played_at DESC, 1 DESC, 2 DESC LIMIT 1",
+        )
+        .bind(user.to_n())
+        .bind(series.to_n())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((season, episode)) = last else {
+            return Ok(None);
+        };
+        let next: Option<(String,)> = sqlx::query_as(
+            "SELECT i.id FROM items i
+             JOIN user_item_data u ON u.item_id = i.id AND u.user_id = ?
+             WHERE i.series_id = ? AND i.kind = 'Episode' AND i.is_virtual = 0
+               AND i.primary_version_id IS NULL AND i.owner_id IS NULL
+               AND u.played = 1
+               AND COALESCE(i.parent_index_number, 1) != 0
+               AND (COALESCE(i.parent_index_number, 1) > ?
+                    OR (COALESCE(i.parent_index_number, 1) = ? AND COALESCE(i.index_number, 0) > ?))
+             ORDER BY COALESCE(i.parent_index_number, 1), COALESCE(i.index_number, 0), i.sort_name
+             LIMIT 1",
+        )
+        .bind(user.to_n())
+        .bind(series.to_n())
+        .bind(season)
+        .bind(season)
+        .bind(episode)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(next.and_then(|(id,)| id.parse().ok()))
+    }
+
     /// The first episode of a series (for "next up" on an unwatched show).
     pub async fn first_episode(&self, series: JfId) -> Result<Option<JfId>> {
         let row: Option<(String,)> = sqlx::query_as(
@@ -526,7 +565,7 @@ impl Db {
         library_ids: Option<&[JfId]>,
         parent: Option<JfId>,
         kinds: &[jf_core::item::ItemKind],
-    ) -> Result<(Vec<String>, Vec<i32>, Vec<String>)> {
+    ) -> Result<(Vec<String>, Vec<i32>, Vec<String>, Vec<String>)> {
         let ids: Vec<(Option<String>, Option<i64>, Option<String>)> = {
             let mut q = sqlx::QueryBuilder::new(
                 "SELECT i.metadata, i.production_year, i.official_rating FROM items i
@@ -561,14 +600,19 @@ impl Db {
         let mut genres = std::collections::BTreeMap::new();
         let mut years = std::collections::BTreeSet::new();
         let mut ratings = std::collections::BTreeSet::new();
+        let mut tags = std::collections::BTreeMap::new();
         for (meta, year, rating) in ids {
-            if let Some(m) = meta.and_then(|m| serde_json::from_str::<serde_json::Value>(&m).ok())
-                && let Some(gs) = m.get("Genres").and_then(|g| g.as_array())
-            {
-                for g in gs.iter().filter_map(|g| g.as_str()) {
-                    genres
-                        .entry(g.to_lowercase())
-                        .or_insert_with(|| g.to_owned());
+            if let Some(m) = meta.and_then(|m| serde_json::from_str::<serde_json::Value>(&m).ok()) {
+                for (key, into) in [("Genres", &mut genres), ("Tags", &mut tags)] {
+                    for g in m
+                        .get(key)
+                        .and_then(|g| g.as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|g| g.as_str())
+                    {
+                        into.entry(g.to_lowercase()).or_insert_with(|| g.to_owned());
+                    }
                 }
             }
             if let Some(y) = year.and_then(|y| i32::try_from(y).ok()) {
@@ -582,6 +626,7 @@ impl Db {
             genres.into_values().collect(),
             years.into_iter().rev().collect(),
             ratings.into_iter().collect(),
+            tags.into_values().collect(),
         ))
     }
 }

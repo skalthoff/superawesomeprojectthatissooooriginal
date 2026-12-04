@@ -42,6 +42,7 @@ pub fn router() -> Router<AppState> {
             post(run_task).delete(stop_task),
         )
         .route("/items/{id}", post(edit_item).delete(delete_item))
+        .route("/items", delete(delete_items))
         .route("/plugins", get(empty_list))
         .route("/packages", get(empty_list))
         .route("/repositories", get(empty_list))
@@ -628,20 +629,50 @@ async fn delete_item(
     auth: Authed,
     Path(id): Path<JfId>,
 ) -> ApiResult<StatusCode> {
-    // Users delete their own playlists.
-    if crate::routes::playlists::is_playlist(&s, id).await? {
-        return crate::routes::playlists::delete_owned(&s, &auth, id).await;
+    check_deletable(&s, &auth, id).await?;
+    delete_checked(&s, &auth, id).await
+}
+
+/// `DELETE /Items?Ids=`: several at once. Nothing is deleted unless every
+/// one may be.
+async fn delete_items(State(s): State<AppState>, auth: Authed, q: Q) -> ApiResult<StatusCode> {
+    let ids = q.ids("Ids");
+    if ids.is_empty() {
+        return Err(ApiError::BadRequest("Ids is required".into()));
+    }
+    for id in &ids {
+        check_deletable(&s, &auth, *id).await?;
+    }
+    for id in ids {
+        delete_checked(&s, &auth, id).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Users may delete their own playlists; admins also collections.
+async fn check_deletable(s: &AppState, auth: &Authed, id: JfId) -> ApiResult<()> {
+    if crate::routes::playlists::is_playlist(s, id).await? {
+        return crate::routes::playlists::check_owned(s, auth, id).await;
     }
     if !auth.is_admin() {
         return Err(ApiError::Forbidden);
     }
-    let v = viewer(&auth, None)?;
-    let item = visible_item(&s, &v, id).await?;
+    let v = viewer(auth, None)?;
+    let item = visible_item(s, &v, id).await?;
     if item.kind != ItemKind::BoxSet {
         return Err(ApiError::BadRequest(
             "only collections can be deleted; remove media files on disk instead".into(),
         ));
     }
+    Ok(())
+}
+
+async fn delete_checked(s: &AppState, auth: &Authed, id: JfId) -> ApiResult<StatusCode> {
+    if crate::routes::playlists::is_playlist(s, id).await? {
+        return crate::routes::playlists::delete_owned(s, auth, id).await;
+    }
+    let v = viewer(auth, None)?;
+    let item = visible_item(s, &v, id).await?;
     s.db.delete_collection(id).await?;
     if let Some(lib) = item.library_id {
         s.hub.library_changed(lib, &[], &[], &[id]).await;

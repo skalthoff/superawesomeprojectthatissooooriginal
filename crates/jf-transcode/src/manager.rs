@@ -88,7 +88,7 @@ impl Stream {
             &size.to_string(),
             &mtime.to_string(),
         ]) + "/"
-            + &cache::key(&[&format!(
+            + &cache::key(&[&(format!(
                 "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}",
                 spec.video_out,
                 spec.audio_out,
@@ -97,7 +97,10 @@ impl Stream {
                 spec.container,
                 spec.layout.segment,
                 spec.video_in.index,
-            )]);
+            ) + &spec
+                .audio_sample_rate
+                .map(|r| format!("|{r}"))
+                .unwrap_or_default())]);
         Self {
             spec: Arc::new(spec),
             key,
@@ -752,6 +755,7 @@ impl Transcoder {
         let args = command::build(&stream.spec, tier, &self.inner.hw.toolbox, n, &dir);
         let (out, hdr) = match &stream.spec.video_out {
             VideoOut::Copy => ("copy".to_owned(), String::new()),
+            VideoOut::None => ("audio only".to_owned(), String::new()),
             VideoOut::Encode { codec, hdr, .. } => (format!("{codec:?}"), format!("{hdr:?}")),
         };
         let vin = &stream.spec.video_in;
@@ -1051,7 +1055,7 @@ enum WaitEnd {
 /// HEVC and AV1 at video sizes don't on a home server's CPU.
 fn cpu_keeps_up(spec: &EncodeSpec) -> bool {
     match &spec.video_out {
-        VideoOut::Copy => true,
+        VideoOut::Copy | VideoOut::None => true,
         VideoOut::Encode { codec, .. } => *codec == crate::types::VideoCodec::H264,
     }
 }

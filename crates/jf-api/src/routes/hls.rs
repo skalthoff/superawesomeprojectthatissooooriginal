@@ -117,7 +117,7 @@ async fn source(s: &AppState, auth: &Authed, id: JfId, q: &Q) -> ApiResult<Sourc
     })
 }
 
-fn playlist(body: String) -> Response {
+pub(crate) fn playlist(body: String) -> Response {
     (
         [
             (
@@ -134,7 +134,7 @@ fn playlist(body: String) -> Response {
 /// Who a request belongs to, for stopping its encodes on a seek.
 /// Tell the transcoder which device the play session is on, so the
 /// device's previous play session (the episode it skipped past) stops.
-fn claim(s: &AppState, q: &Q, auth: &Authed) -> String {
+pub(crate) fn claim(s: &AppState, q: &Q, auth: &Authed) -> String {
     let who = owner(q, auth);
     if let Some(device) = q.str("DeviceId").or(auth.client.device_id.as_deref())
         && device != who
@@ -144,7 +144,7 @@ fn claim(s: &AppState, q: &Q, auth: &Authed) -> String {
     who
 }
 
-fn owner(q: &Q, auth: &Authed) -> String {
+pub(crate) fn owner(q: &Q, auth: &Authed) -> String {
     q.str("PlaySessionId")
         .or_else(|| q.str("DeviceId"))
         .map(str::to_owned)
