@@ -225,6 +225,34 @@ pub static TASKS: &[TaskDef] = &[
         defaults: |_| Vec::new(),
     },
     TaskDef {
+        key: "RefreshPeople",
+        id_seed: "PeopleValidationTask",
+        name: "Refresh People",
+        description: "Updates metadata for actors and directors in your media library.",
+        category: LIBRARY,
+        defaults: |_| vec![Trigger::every(Duration::from_secs(7 * 24 * 3600))],
+    },
+    TaskDef {
+        key: "RefreshChapterImages",
+        id_seed: "ChapterImagesTask",
+        name: "Extract Chapter Images",
+        description: "Creates thumbnails for videos that have chapters.",
+        category: LIBRARY,
+        defaults: |_| {
+            let mut t = Trigger::daily(2);
+            t.max_runtime_ticks = Some(4 * 3600 * 10_000_000);
+            vec![t]
+        },
+    },
+    TaskDef {
+        key: "KeyframeExtraction",
+        id_seed: "KeyframeExtractionScheduledTask",
+        name: "Keyframe Extractor",
+        description: "Extracts keyframes from video files to create more precise HLS playlists. This task may run for a long time.",
+        category: LIBRARY,
+        defaults: |_| Vec::new(),
+    },
+    TaskDef {
         key: "TaskExtractMediaSegments",
         id_seed: "MediaSegmentExtractionTask",
         name: "Media Segment Scan",
@@ -793,6 +821,9 @@ async fn run_task(key: &str, ctx: &Ctx) -> Result<(), String> {
             tracing::info!(moved, "trickplay tile sets moved");
             Ok(())
         }
+        "RefreshPeople" => crate::library_jobs::run_people_refresh(ctx).await,
+        "RefreshChapterImages" => crate::library_jobs::run_chapter_images(ctx).await,
+        "KeyframeExtraction" => crate::library_jobs::run_keyframe_extraction(ctx).await,
         "TaskExtractMediaSegments" => crate::library_jobs::run_segment_scan(ctx).await,
         "DownloadLyrics" => crate::library_jobs::run_missing_lyrics(ctx).await,
         "DownloadSubtitles" => crate::library_jobs::run_missing_subtitles(ctx).await,

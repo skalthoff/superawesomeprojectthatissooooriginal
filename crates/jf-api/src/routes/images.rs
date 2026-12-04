@@ -111,7 +111,17 @@ pub(crate) fn image_type(kind: &str) -> Option<&'static str> {
 }
 
 async fn list_images(State(s): State<AppState>, Path(id): Path<JfId>) -> ApiResult<Json<Value>> {
-    let images = s.db.item_images(id).await?;
+    let mut images = s.db.item_images(id).await?;
+    // Chapter pictures too, as upstream lists them.
+    let chapters = match s.db.item(id).await? {
+        Some(item) => crate::item_dto::media_info(&item).map_or(0, |m| m.chapters.len()),
+        None => 0,
+    };
+    for n in 0..i64::try_from(chapters).unwrap_or(0) {
+        if let Some(img) = chapter_image(&s, id, n).await {
+            images.push(img);
+        }
+    }
     Ok(Json(
         images
             .iter()
@@ -380,6 +390,9 @@ async fn serve(
         None if kind == "Primary" && index == 0 => {
             person_photo(state, id).await?.ok_or(ApiError::NotFound)?
         }
+        None if kind == "Chapter" => chapter_image(state, id, index)
+            .await
+            .ok_or(ApiError::NotFound)?,
         None => return Err(ApiError::NotFound),
     };
     send_image(state, img, want, q).await
@@ -438,6 +451,23 @@ async fn send_image(state: &AppState, img: StoredImage, want: Want, q: &Q) -> Ap
     };
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     Ok(resp)
+}
+
+/// A chapter's picture, made by the Extract Chapter Images task.
+pub(crate) async fn chapter_image(state: &AppState, id: JfId, index: i64) -> Option<StoredImage> {
+    let path = crate::library_jobs::chapter_image_path(state, id, usize::try_from(index).ok()?);
+    let m = tokio::fs::metadata(&path).await.ok()?;
+    let modified: chrono::DateTime<chrono::Utc> = m.modified().ok()?.into();
+    Some(StoredImage {
+        image_type: "Chapter".to_owned(),
+        idx: index,
+        path: path.to_string_lossy().into_owned(),
+        width: None,
+        height: None,
+        blurhash: None,
+        modified_at: modified.to_rfc3339(),
+        source: "chapter".to_owned(),
+    })
 }
 
 /// A person's photo: one stored for them, else the one a metadata service
