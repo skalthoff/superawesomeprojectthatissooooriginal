@@ -22,6 +22,8 @@ Claude cloud sessions, where `gh pr` isn't available, use the REST equivalent:
 gh api -X PUT repos/skalthoff/superawesomeprojectthatissooooriginal/pulls/<number>/ccr/auto_merge -f merge_method=squash
 ```
 
+Run it straight after opening the PR, while checks are still pending. GitHub only accepts auto-merge then: on a PR whose checks have already passed it answers `422 Pull request is in clean status`. That means the PR is ready, so merge it directly (`gh pr merge <number> --squash`, or `gh api -X PUT repos/skalthoff/superawesomeprojectthatissooooriginal/pulls/<number>/merge -f merge_method=squash`).
+
 What happens next:
 
 - **Checks pass:** the PR merges and its branch is deleted. Nothing else to do.
