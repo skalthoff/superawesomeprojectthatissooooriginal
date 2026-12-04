@@ -231,7 +231,17 @@ impl ItemSort {
 
     fn sql(self) -> &'static str {
         match self {
-            Self::SortName => "COALESCE(i.forced_sort_name, i.sort_name)",
+            // Jellyfin's sort name for a track starts with its disc and
+            // track numbers (`Audio.CreateSortName`), so "play artist"
+            // queues each album in track order.
+            Self::SortName => {
+                "COALESCE(i.forced_sort_name, CASE WHEN i.kind = 'Audio' THEN
+                    CASE WHEN i.parent_index_number IS NULL THEN ''
+                         ELSE printf('%04d - ', i.parent_index_number) END ||
+                    CASE WHEN i.index_number IS NULL THEN ''
+                         ELSE printf('%04d - ', i.index_number) END || i.sort_name
+                 ELSE i.sort_name END)"
+            }
             Self::Name => "i.name",
             Self::PremiereDate => "i.premiere_date",
             Self::ProductionYear => "i.production_year",
