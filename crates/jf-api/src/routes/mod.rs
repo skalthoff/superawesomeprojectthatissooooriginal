@@ -72,5 +72,7 @@ pub fn router() -> Router<AppState> {
         .merge(quickconnect::router())
         .merge(usage_stats::router())
         .merge(usage_stats::web_router())
-        .fallback(|| async { StatusCode::NOT_FOUND })
+        // Marked so the behavior inventory (jf-compat) can tell "no such
+        // route" from a handler's own 404.
+        .fallback(|| async { (StatusCode::NOT_FOUND, [("x-jf-unrouted", "1")]) })
 }

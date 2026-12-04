@@ -1,0 +1,27 @@
+# Hand-written corrections to the automatic classification (see README.md).
+#
+# [item."<id>"] sets an item's status, with a note saying why. An id ending
+# in `*` covers every item starting with the rest. Statuses: missing, stub,
+# partial, implemented, dropped (deliberately not built; not counted).
+
+[dropped_areas]
+syncplay = "SyncPlay dropped: nobody on kenmore uses it (S, 2026-12-04)"
+livetv = "Live TV / DVR not used on kenmore"
+
+# Output hints: answering with more than asked is what clients already get
+# from servers that ignore them, and they decode it fine.
+[item."* ?EnableImages"]
+status = "dropped"
+note = "output hint; safe to ignore"
+[item."* ?EnableImageTypes"]
+status = "dropped"
+note = "output hint; safe to ignore"
+[item."* ?ImageTypeLimit"]
+status = "dropped"
+note = "output hint; safe to ignore"
+[item."* ?EnableTotalRecordCount"]
+status = "dropped"
+note = "output hint; safe to ignore"
+[item."* ?EnableUserData"]
+status = "dropped"
+note = "output hint; safe to ignore"

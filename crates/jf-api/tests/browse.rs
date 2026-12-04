@@ -1115,6 +1115,41 @@ async fn admin_manages_users() {
     assert_eq!(st, StatusCode::NO_CONTENT);
     let u = h.get(&format!("/Users/{kid}")).await;
     assert_eq!(u["Name"], "Kiddo");
+    // Sonarr/Radarr notify after an import; the scan is queued.
+    for path in [
+        "/Library/Media/Updated",
+        "/Library/Series/Updated",
+        "/Library/Movies/Added",
+    ] {
+        let (st, _) = h
+            .call(
+                "POST",
+                path,
+                Some(json!({"Updates": [{"Path": "/media/x.mkv", "UpdateType": "Created"}]})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::NO_CONTENT, "{path}");
+    }
+    // 12.x clients (web's user editor) send the id as `?userId=`.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users?userId={kid}"),
+            Some(json!({"Name": "Kiddo2"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(h.get(&format!("/Users/{kid}")).await["Name"], "Kiddo2");
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users?userId={kid}"),
+            Some(json!({"Name": "Kiddo"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let u = h.get(&format!("/Users/{kid}")).await;
+    assert_eq!(u["Name"], "Kiddo");
     assert_eq!(u["Configuration"]["SubtitleLanguagePreference"], "eng");
     assert_eq!(u["Configuration"]["HidePlayedInLatest"], false);
 

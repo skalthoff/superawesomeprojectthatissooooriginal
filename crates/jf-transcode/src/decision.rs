@@ -36,6 +36,9 @@ pub struct PlaybackRequest {
     /// Upstream's `AlwaysBurnInSubtitleWhenTranscoding`: when the file is
     /// transcoded anyway, burn the subtitle in. It never forces a transcode.
     pub always_burn_in_when_transcoding: bool,
+    /// The user's own resolution cap (picture height), whatever the
+    /// client could play.
+    pub max_height: Option<i32>,
 }
 
 impl Default for PlaybackRequest {
@@ -51,6 +54,7 @@ impl Default for PlaybackRequest {
             allow_video_stream_copy: true,
             allow_audio_stream_copy: true,
             always_burn_in_when_transcoding: false,
+            max_height: None,
         }
     }
 }
@@ -387,6 +391,12 @@ pub fn decide(
     if video.is_none() {
         reasons.push(TranscodeReason::UnknownVideoStreamInfo);
     }
+    let user_height = req.max_height.filter(|h| *h > 0);
+    if let (Some(cap), Some(h)) = (user_height, video.and_then(|v| v.height))
+        && h > cap
+    {
+        reasons.push(TranscodeReason::VideoResolutionNotSupported);
+    }
     let dp_profiles: Vec<_> = p
         .direct_play_profiles
         .iter()
@@ -510,6 +520,10 @@ pub fn decide(
             HdrHandling::Tonemap
         };
         let (max_width, max_height) = size_limits(p, codec);
+        let max_height = match (max_height, user_height) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         VideoTarget::Encode {
             codec,
             hdr,
@@ -766,6 +780,42 @@ mod tests {
         );
         assert_eq!(d.method, PlayMethod::DirectStream, "{:?}", d.reasons);
         assert_eq!(d.target.unwrap().video, VideoTarget::Copy);
+    }
+
+    #[test]
+    fn the_users_resolution_cap_applies() {
+        let req = PlaybackRequest {
+            max_height: Some(720),
+            ..PlaybackRequest::default()
+        };
+        // Would direct play, but is taller than the user allows.
+        let d = decide(
+            &movie("mp4", "h264", "aac"),
+            &web_profile(),
+            &req,
+            EncoderSupport::CPU,
+        );
+        assert_eq!(d.method, PlayMethod::Transcode);
+        assert_eq!(
+            d.reasons,
+            vec![TranscodeReason::VideoResolutionNotSupported]
+        );
+        let VideoTarget::Encode { max_height, .. } = d.target.unwrap().video else {
+            panic!("expected an encode");
+        };
+        assert_eq!(max_height, Some(720));
+        // At or under the cap: untouched.
+        let req = PlaybackRequest {
+            max_height: Some(1080),
+            ..req
+        };
+        let d = decide(
+            &movie("mp4", "h264", "aac"),
+            &web_profile(),
+            &req,
+            EncoderSupport::CPU,
+        );
+        assert_eq!(d.method, PlayMethod::DirectPlay);
     }
 
     #[test]

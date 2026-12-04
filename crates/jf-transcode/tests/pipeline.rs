@@ -508,3 +508,231 @@ async fn av1_remuxes_into_fmp4() {
     assert!(key && (pts - want).abs() < 0.01, "{pts} vs {want}");
     tc.stop_owner("av1");
 }
+
+/// Remuxed segments keep sound and picture together, from the start and
+/// after a seek, and their audio runs on without holes.
+#[tokio::test(flavor = "multi_thread")]
+async fn remux_keeps_audio_in_sync() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("marked.mkv");
+    let (v, a) = jf_transcode::avsync::marked_sources("testsrc2=size=320x180:rate=24000/1001");
+    let ok = Command::new("ffmpeg")
+        .args([
+            "-v", "error", "-f", "lavfi", "-i", &v, "-f", "lavfi", "-i", &a,
+        ])
+        .args([
+            "-t",
+            "30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-bf",
+            "2",
+        ])
+        .args(["-x264-params", "keyint=500:scenecut=0"])
+        .args([
+            "-force_key_frames",
+            "0,1.2,2.0,3.7,4.1,6.0,6.05,8.3,10.0,11.1,13.9,16.0,17.5,20.2,22.0,24.4,27.0,28.8",
+        ])
+        .args(["-pix_fmt", "yuv420p", "-c:a", "flac"])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let kf = jf_transcode::keyframes::matroska(&input, 0)
+        .unwrap()
+        .unwrap();
+    let layout = Layout::keyframes(30.0, &kf, 3.0);
+    let hw = jf_transcode::detect(Path::new("ffmpeg"), &cpu_config()).await;
+    for container in [SegmentContainer::Ts, SegmentContainer::Mp4] {
+        let mut sp = spec(input.clone(), container);
+        sp.layout = layout.clone();
+        sp.video_out = VideoOut::Copy;
+        let stream = Stream::new(sp);
+        let ext = container.extension();
+        let count = layout.count();
+        let mut report = Vec::new();
+        let mut worst_offset: f64 = 0.0;
+        let mut worst_hole: f64 = 0.0;
+        // From the start, and from a seek to segment 4 (a fresh cache).
+        for (run, start) in [(0, 0), (1, 4)] {
+            let tc = Transcoder::new(
+                "ffmpeg".into(),
+                tmp.path().join(format!("cache-{ext}-{run}")),
+                hw.clone(),
+                cpu_config(),
+            );
+            let mut prev_end: Option<f64> = None;
+            let mut init = None;
+            for n in start..count {
+                let seg = tc.segment(&stream, "s", n).await.unwrap();
+                let file = if container == SegmentContainer::Mp4 {
+                    let i = match &init {
+                        Some(i) => i,
+                        None => init.insert(tc.init_segment(&stream, "s", start).await.unwrap()),
+                    };
+                    let mut bytes = std::fs::read(i).unwrap();
+                    bytes.extend(std::fs::read(&seg).unwrap());
+                    let j = tmp.path().join(format!("j-{run}-{n}.mp4"));
+                    std::fs::write(&j, bytes).unwrap();
+                    j
+                } else {
+                    seg
+                };
+                let m = jf_transcode::avsync::marks(Path::new("ffmpeg"), &file)
+                    .await
+                    .unwrap();
+                let s = jf_transcode::avsync::spans(Path::new("ffprobe"), &file)
+                    .await
+                    .unwrap();
+                for o in m.offsets() {
+                    worst_offset = worst_offset.max(o.abs());
+                }
+                let (a0, a1) = s.audio.unwrap();
+                let (v0, _) = s.video.unwrap();
+                if let Some(e) = prev_end {
+                    worst_hole = worst_hole.max((a0 - e).abs());
+                }
+                prev_end = Some(a1);
+                report.push(format!(
+                    "{ext} run {run} seg {n}: video {v0:.3} audio {a0:.3}..{a1:.3} offsets {:?}",
+                    m.offsets()
+                ));
+            }
+            tc.stop_owner("s");
+        }
+        eprintln!("{}", report.join("\n"));
+        assert!(worst_offset < 0.045, "{ext}: A/V offset {worst_offset}");
+        assert!(worst_hole < 0.05, "{ext}: audio hole {worst_hole}");
+    }
+}
+
+/// A hole in the source's audio comes out filled, with sound and picture
+/// still together after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn audio_holes_are_filled() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("holes.mkv");
+    let (v, a) = jf_transcode::avsync::marked_sources("testsrc2=size=320x180:rate=24000/1001");
+    let ok = Command::new("ffmpeg")
+        .args([
+            "-v", "error", "-f", "lavfi", "-i", &v, "-f", "lavfi", "-i", &a,
+        ])
+        // Half a second of audio missing, its timestamps kept.
+        .args(["-af", "aselect='not(between(t,7.3,7.8))'"])
+        .args([
+            "-t",
+            "30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "48",
+        ])
+        .args(["-pix_fmt", "yuv420p", "-c:a", "flac"])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let hw = jf_transcode::detect(Path::new("ffmpeg"), &cpu_config()).await;
+    let tc = Transcoder::new("ffmpeg".into(), tmp.path().join("cache"), hw, cpu_config());
+    let mut sp = spec(input, SegmentContainer::Ts);
+    sp.video_in.width = 320;
+    sp.video_in.height = 180;
+    let stream = Stream::new(sp);
+    let mut worst_gap: f64 = 0.0;
+    let mut worst_offset: f64 = 0.0;
+    for n in 0..stream.spec.layout.count() {
+        let seg = tc.segment(&stream, "h", n).await.unwrap();
+        let s = jf_transcode::avsync::spans(Path::new("ffprobe"), &seg)
+            .await
+            .unwrap();
+        worst_gap = worst_gap.max(s.audio_gap);
+        for o in jf_transcode::avsync::offsets(Path::new("ffmpeg"), &seg)
+            .await
+            .unwrap()
+        {
+            worst_offset = worst_offset.max(o.abs());
+        }
+    }
+    tc.stop_owner("h");
+    assert!(worst_gap < 0.03, "audio hole of {worst_gap} s left");
+    assert!(worst_offset < 0.045, "A/V offset {worst_offset} s");
+}
+
+/// fMP4 encodes keep sound and picture together even for players that
+/// ignore edit lists (Firefox's MSE through hls.js).
+#[tokio::test(flavor = "multi_thread")]
+async fn fmp4_encodes_need_no_edit_list() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("marked.mkv");
+    let (v, a) = jf_transcode::avsync::marked_sources("testsrc2=size=320x180:rate=24000/1001");
+    let ok = Command::new("ffmpeg")
+        .args([
+            "-v", "error", "-f", "lavfi", "-i", &v, "-f", "lavfi", "-i", &a,
+        ])
+        .args([
+            "-t",
+            "30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "48",
+        ])
+        .args(["-pix_fmt", "yuv420p", "-c:a", "flac"])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let hw = jf_transcode::detect(Path::new("ffmpeg"), &cpu_config()).await;
+    let tc = Transcoder::new("ffmpeg".into(), tmp.path().join("cache"), hw, cpu_config());
+    let mut sp = spec(input, SegmentContainer::Mp4);
+    sp.video_in.width = 320;
+    sp.video_in.height = 180;
+    sp.video_out = VideoOut::Encode {
+        codec: VideoCodec::Hevc,
+        hdr: HdrHandling::Sdr,
+        level: Level {
+            width: 320,
+            height: 180,
+            video_bitrate: 500_000,
+        },
+    };
+    let stream = Stream::new(sp);
+    let mut worst: f64 = 0.0;
+    let mut marks = 0;
+    // From the start and from a seek.
+    for start in [0, 5] {
+        let init = tc.init_segment(&stream, "f", start).await.unwrap();
+        for n in start..start + 2 {
+            let seg = tc.segment(&stream, "f", n).await.unwrap();
+            let mut bytes = std::fs::read(&init).unwrap();
+            bytes.extend(std::fs::read(&seg).unwrap());
+            let j = tmp.path().join(format!("j-{start}-{n}.mp4"));
+            std::fs::write(&j, bytes).unwrap();
+            for o in jf_transcode::avsync::offsets(Path::new("ffmpeg"), &j)
+                .await
+                .unwrap()
+            {
+                marks += 1;
+                worst = worst.max(o.abs());
+            }
+        }
+        tc.stop_owner("f");
+    }
+    assert!(marks > 4, "{marks} marks");
+    assert!(worst < 0.045, "A/V offset {worst} s");
+}

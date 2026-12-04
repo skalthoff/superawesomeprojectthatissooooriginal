@@ -1,0 +1,16 @@
+<div id="streamingResolutionPage" data-role="page" class="page type-interior pluginConfigurationPage streamingResolutionPage" data-controller="__plugin/streaming_resolution.js">
+    <style>
+        .streamingResolutionPage table { border-collapse: collapse; font-size: .95em; }
+        .streamingResolutionPage td { padding: .5em 1.2em .5em 0; }
+        .streamingResolutionPage select { background: rgba(127,127,127,.15); color: inherit; border: 1px solid rgba(127,127,127,.35); border-radius: 4px; padding: .4em .6em; font: inherit; }
+        .streamingResolutionPage .sr-hint { opacity: .7; max-width: 40em; margin-bottom: 1.5em; }
+        .streamingResolutionPage .sr-saved { opacity: .7; font-size: .85em; }
+    </style>
+    <div data-role="content">
+        <div class="content-primary">
+            <h2>Streaming resolution</h2>
+            <p class="sr-hint">The largest picture each person is sent, in every app. Auto lets the quality setting decide. Anything taller is converted down; smaller videos are untouched.</p>
+            <table><tbody id="srUsers"></tbody></table>
+        </div>
+    </div>
+</div>
