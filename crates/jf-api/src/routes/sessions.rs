@@ -73,7 +73,7 @@ async fn named_or_own(s: &AppState, auth: &Authed, sid: Option<&str>) -> ApiResu
 fn policy_flag(auth: &Authed, key: &str) -> bool {
     match &auth.user {
         None => true,
-        Some((u, _)) => u.policy.get(key).and_then(Value::as_bool).unwrap_or(false),
+        Some((u, _)) => crate::policy::flag(u, key),
     }
 }
 

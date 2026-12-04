@@ -442,6 +442,33 @@ async fn remote_control_viewing_extra_users_and_legacy_reports() {
     let play = next_of(&mut tv, "Play").await["Data"].clone();
     assert_eq!(ids(&play["ItemIds"]), episodes[..1]);
 
+    // A user who joins the TV may control it; before that they may not.
+    let (st, _) = h
+        .call(
+            "bobs",
+            "POST",
+            &format!("/Sessions/{tv_id}/Playing/Pause"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    h.ok("phone", "POST", &format!("/Sessions/{tv_id}/User/{b}"))
+        .await;
+    h.ok("bobs", "POST", &format!("/Sessions/{tv_id}/Playing/Pause"))
+        .await;
+    let m = next_of(&mut tv, "Playstate").await;
+    assert_eq!(m["Data"]["Command"], "Pause");
+    let list = h
+        .ok(
+            "bobs",
+            "GET",
+            &format!("/Sessions?ControllableByUserId={b}"),
+        )
+        .await;
+    assert_eq!(list[0]["DeviceId"], "tv");
+    h.ok("phone", "DELETE", &format!("/Sessions/{tv_id}/User/{b}"))
+        .await;
+
     // A collection plays its members' contents.
     let coll = h
         .ok(
