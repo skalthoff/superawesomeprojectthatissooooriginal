@@ -92,6 +92,14 @@ impl Q {
             .transpose()
     }
 
+    /// This query with `name` set to `value`, replacing what the client sent.
+    #[must_use]
+    pub fn with(mut self, name: &str, value: &str) -> Self {
+        self.0
+            .insert(name.to_ascii_lowercase(), vec![value.to_owned()]);
+        self
+    }
+
     /// Ids from a list parameter; malformed ones are skipped.
     #[must_use]
     pub fn ids(&self, name: &str) -> Vec<JfId> {

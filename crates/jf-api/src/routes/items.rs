@@ -5,7 +5,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use jf_core::id::JfId;
 use jf_core::item::ItemKind;
-use jf_db::{Item, ItemQuery, ItemSort};
+use jf_db::{ExtraFilter, Item, ItemQuery, ItemSort};
 use serde_json::{Value, json};
 
 use crate::auth::Authed;
@@ -51,6 +51,9 @@ pub fn router() -> Router<AppState> {
         .route("/items/filters2", get(filters2))
         .route("/genres", get(genres))
         .route("/items/counts", get(counts))
+        .route("/trailers", get(trailers))
+        .route("/years", get(years))
+        .route("/years/{year}", get(year))
 }
 
 /// Who a request is for and which libraries they may see.
@@ -169,6 +172,30 @@ fn item_query(q: &Q, v: &Viewer) -> ApiResult<ItemQuery> {
             }
         }
     }
+    let include_was_empty = include.is_empty();
+    // Live TV's kids, news and sports flags are tags on library items.
+    let flags = [
+        (q.bool("IsKids"), "Kids"),
+        (q.bool("IsNews"), "News"),
+        (q.bool("IsSports"), "Sports"),
+    ];
+    let program_tags = |want: Option<bool>| {
+        flags
+            .iter()
+            .filter(move |(f, _)| *f == want)
+            .map(|(_, t)| (*t).to_owned())
+    };
+    // Only virtual items when only the Virtual location type is asked
+    // for; every type but Virtual means none.
+    let locations = q.list("LocationTypes");
+    let only_virtual = !locations.is_empty()
+        && locations.len() < 4
+        && locations.iter().all(|l| l.eq_ignore_ascii_case("virtual"));
+    let exclude_virtual_location = q
+        .list("ExcludeLocationTypes")
+        .iter()
+        .any(|l| l.eq_ignore_ascii_case("virtual"))
+        || (!locations.is_empty() && !locations.iter().any(|l| l.eq_ignore_ascii_case("virtual")));
     let is_played = if has("isplayed") {
         Some(true)
     } else if has("isunplayed") {
@@ -216,7 +243,8 @@ fn item_query(q: &Q, v: &Viewer) -> ApiResult<ItemQuery> {
         },
         is_resumable: has("isresumable"),
         include_hidden: false,
-        exclude_virtual: q.bool("IsMissing") != Some(true),
+        exclude_virtual: exclude_virtual_location
+            || (q.bool("IsMissing") != Some(true) && !only_virtual),
         artist_ids: q.ids("ArtistIds"),
         album_artist_ids: q.ids("AlbumArtistIds"),
         contributing_artist_ids: q.ids("ContributingArtistIds"),
@@ -225,7 +253,187 @@ fn item_query(q: &Q, v: &Viewer) -> ApiResult<ItemQuery> {
         sort: sort(q),
         start_index: q.int("StartIndex").unwrap_or(0),
         limit: q.int("Limit"),
+        exclude_ids: q.ids("ExcludeItemIds"),
+        person_types: q.list("PersonTypes"),
+        exclude_artist_ids: q.ids("ExcludeArtistIds"),
+        album_names: q.list("Albums"),
+        min_community_rating: q.int("MinCommunityRating"),
+        min_critic_rating: q.int("MinCriticRating"),
+        min_premiere_date: q.str("MinPremiereDate").and_then(day),
+        max_premiere_date: q.str("MaxPremiereDate").and_then(day),
+        min_date_last_saved: q
+            .str("MinDateLastSaved")
+            .or_else(|| q.str("MinDateLastSavedForUser"))
+            .and_then(instant),
+        has_overview: q.bool("HasOverview"),
+        has_official_rating: q.bool("HasOfficialRating"),
+        has_provider_ids: [
+            ("Imdb", q.bool("HasImdbId")),
+            ("Tmdb", q.bool("HasTmdbId")),
+            ("Tvdb", q.bool("HasTvdbId")),
+        ]
+        .into_iter()
+        .filter_map(|(p, v)| Some((p.to_owned(), v?)))
+        .collect(),
+        has_extras: [
+            (ExtraFilter::Trailer, q.bool("HasTrailer")),
+            (ExtraFilter::ThemeSong, q.bool("HasThemeSong")),
+            (ExtraFilter::ThemeVideo, q.bool("HasThemeVideo")),
+            (ExtraFilter::SpecialFeature, q.bool("HasSpecialFeature")),
+        ]
+        .into_iter()
+        .filter_map(|(e, v)| Some((e, v?)))
+        .collect(),
+        has_subtitles: q.bool("HasSubtitles"),
+        audio_languages: q.list("AudioLanguages"),
+        subtitle_languages: q.list("SubtitleLanguages"),
+        image_types: q.list("ImageTypes"),
+        video_types: q.list("VideoTypes"),
+        is_hd: q.bool("IsHd"),
+        is_4k: q.bool("Is4K"),
+        min_width: q.int("MinWidth"),
+        min_height: q.int("MinHeight"),
+        max_width: q.int("MaxWidth"),
+        max_height: q.int("MaxHeight"),
+        is_3d: q.bool("Is3D"),
+        is_locked: q.bool("IsLocked"),
+        only_virtual,
+        is_unaired: q.bool("IsUnaired"),
+        series_statuses: q.list("SeriesStatus"),
+        tags: program_tags(Some(true)).chain(q.list("Tags")).collect(),
+        exclude_tags: program_tags(Some(false))
+            .chain(q.list("ExcludeTags"))
+            .collect(),
+        is_movie: q.bool("IsMovie").filter(|m| {
+            // Asking for movies among movie types is no filter at all.
+            !(*m && (include_was_empty
+                || q.list("IncludeItemTypes")
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case("movie") || k.eq_ignore_ascii_case("trailer"))))
+        }),
+        // Library items are never Live TV series recordings or
+        // placeholders, so asking only for those finds nothing.
+        none: q.bool("IsSeries") == Some(true) || q.bool("IsPlaceHolder") == Some(true),
+        is_liked: if has("likes") {
+            Some(true)
+        } else if has("dislikes") {
+            Some(false)
+        } else {
+            None
+        },
+        is_favorite_or_liked: has("isfavoriteorlikes"),
+        ..ItemQuery::default()
     })
+}
+
+fn day(s: &str) -> Option<chrono::NaiveDate> {
+    s.get(..10)?.parse().ok()
+}
+
+fn instant(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|t| t.with_timezone(&chrono::Utc))
+        .ok()
+        .or_else(|| Some(day(s)?.and_hms_opt(0, 0, 0)?.and_utc()))
+}
+
+/// `MinOfficialRating`, `MaxOfficialRating` and `HasParentalRating`:
+/// ratings are scored as upstream does, then turned into lists of the
+/// rating strings this library actually holds.
+async fn apply_rating_filters(state: &AppState, q: &Q, query: &mut ItemQuery) -> ApiResult<()> {
+    use jf_core::ratings::{rating_score, within};
+    let min = q.str("MinOfficialRating").and_then(rating_score);
+    let max = q.str("MaxOfficialRating").and_then(rating_score);
+    let has = q.bool("HasParentalRating");
+    if min.is_none() && max.is_none() && has.is_none() {
+        return Ok(());
+    }
+    let present = state.db.official_ratings().await?;
+    if min.is_some() || max.is_some() {
+        query.rating_not_in = present
+            .iter()
+            .filter(|r| !within(r, min, max))
+            .cloned()
+            .collect();
+    }
+    if has.is_some() || (min.is_none() && max.is_none()) {
+        let scored: Vec<String> = present
+            .iter()
+            .filter(|r| rating_score(r).is_some())
+            .cloned()
+            .collect();
+        match has {
+            Some(true) => query.rating_in = Some(scored),
+            Some(false) => query.rating_not_in.extend(scored),
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether movies and series in collections should show as their
+/// collections, as upstream's `CollapseBoxSetItems`: asked for, or the
+/// server groups them and the query has no filters that would hide the
+/// collection.
+async fn collapse_box_sets(
+    state: &AppState,
+    q: &Q,
+    query: &ItemQuery,
+    parent: Option<&Item>,
+) -> ApiResult<bool> {
+    if parent.is_some_and(|p| {
+        matches!(
+            p.kind,
+            ItemKind::BoxSet | ItemKind::Season | ItemKind::MusicAlbum | ItemKind::MusicArtist
+        )
+    }) || !query.ids.is_empty()
+        || query.search_term.is_some()
+    {
+        return Ok(false);
+    }
+    let filtered = query.is_favorite.is_some()
+        || query.is_favorite_or_liked
+        || query.is_liked.is_some()
+        || query.is_played.is_some()
+        || query.is_resumable
+        || query.is_folder.is_some()
+        || !query.genres.is_empty()
+        || !query.people.is_empty()
+        || !query.studios.is_empty()
+        || !query.has_provider_ids.is_empty()
+        || !query.has_extras.is_empty()
+        || query.has_overview.is_some()
+        || query.has_official_rating.is_some()
+        || query.has_subtitles.is_some()
+        || !query.image_types.is_empty()
+        || query.is_3d.is_some()
+        || query.is_hd.is_some()
+        || query.is_4k.is_some()
+        || query.is_locked.is_some()
+        || !query.years.is_empty()
+        || !query.official_ratings.is_empty()
+        || !query.tags.is_empty()
+        || query.min_community_rating.is_some()
+        || query.min_critic_rating.is_some()
+        || query.rating_in.is_some()
+        || !query.rating_not_in.is_empty();
+    if filtered {
+        return Ok(false);
+    }
+    if let Some(asked) = q.bool("CollapseBoxSetItems") {
+        return Ok(asked);
+    }
+    let has = |k: ItemKind| query.include_kinds.is_empty() || query.include_kinds.contains(&k);
+    let config = state
+        .db
+        .config_document("server")
+        .await?
+        .unwrap_or_default();
+    let flag = |k: &str| config.get(k).and_then(Value::as_bool).unwrap_or(false);
+    Ok(
+        (has(ItemKind::Movie) && flag("EnableGroupingMoviesIntoCollections"))
+            || (has(ItemKind::Series) && flag("EnableGroupingShowsIntoCollections")),
+    )
 }
 
 async fn list(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Value>> {
@@ -233,6 +441,7 @@ async fn list(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Value>> {
     if !crate::routes::names::apply_id_filters(state, q, &mut query).await? {
         return Ok(result(Vec::new(), 0, query.start_index));
     }
+    apply_rating_filters(state, q, &mut query).await?;
     // Searching from the top level means the whole library.
     if query.search_term.is_some() && query.parent_id.is_none() {
         query.recursive = true;
@@ -251,7 +460,15 @@ async fn list(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Value>> {
     {
         return crate::routes::playlists::playlist_items(state, v, p, q).await;
     }
-    let (items, total) = state.db.query_items(&query).await?;
+    let parent = match query.parent_id {
+        Some(p) => state.db.item(p).await?,
+        None => None,
+    };
+    query.collapse_box_sets = collapse_box_sets(state, q, &query, parent.as_ref()).await?;
+    let (items, total) = match q.id("AdjacentTo")? {
+        Some(target) => adjacent(state, query.clone(), target).await?,
+        None => state.db.query_items(&query).await?,
+    };
     let dtos = item_dtos(
         state,
         v.user,
@@ -260,6 +477,36 @@ async fn list(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Value>> {
     )
     .await?;
     Ok(result(dtos, total, query.start_index))
+}
+
+/// `AdjacentTo`: the item and its neighbours in the listing, as upstream's
+/// `FilterForAdjacency` (previous, the item, next).
+async fn adjacent(
+    state: &AppState,
+    mut query: ItemQuery,
+    target: JfId,
+) -> ApiResult<(Vec<Item>, u64)> {
+    // Without a parent, the target's siblings.
+    if query.parent_id.is_none()
+        && let Some(t) = state.db.item(target).await?
+    {
+        query.parent_id = t.parent_id;
+    }
+    query.start_index = 0;
+    query.limit = None;
+    let (all, _) = state.db.query_items(&query).await?;
+    let out = neighbours(all, target);
+    let n = out.len() as u64;
+    Ok((out, n))
+}
+
+/// The item with `target`'s id and the ones either side of it.
+pub(crate) fn neighbours(all: Vec<Item>, target: JfId) -> Vec<Item> {
+    let Some(pos) = all.iter().position(|i| i.id == target) else {
+        return Vec::new();
+    };
+    let from = pos.saturating_sub(1);
+    all.into_iter().skip(from).take(pos + 2 - from).collect()
 }
 
 async fn items(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult<Json<Value>> {
@@ -1047,4 +1294,83 @@ async fn counts(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult<
         "BookCount": 0,
         "ItemCount": 0,
     })))
+}
+
+/// `/Trailers`: `/Items` for trailer items.
+async fn trailers(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, q.id("UserId")?)?;
+    let q = q
+        .with("IncludeItemTypes", "Trailer")
+        .with("Recursive", "true");
+    list(&state, &v, &q).await
+}
+
+fn year_dto(server_id: JfId, year: i32) -> Value {
+    json!({
+        "Name": year.to_string(),
+        "ServerId": server_id,
+        "Id": jf_db::year_id(year),
+        "Type": "Year",
+        "IsFolder": true,
+        "ProductionYear": year,
+        "ImageTags": {},
+        "BackdropImageTags": [],
+        "ImageBlurHashes": {},
+        "LocationType": "FileSystem",
+        "MediaType": "Unknown",
+    })
+}
+
+/// `/Years`: the production years of the items in scope.
+async fn years(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult<Json<Value>> {
+    let v = viewer(&auth, q.id("UserId")?)?;
+    let mut include = kinds(&q, "IncludeItemTypes");
+    for m in q.list("MediaTypes") {
+        if m.eq_ignore_ascii_case("video") {
+            include.extend([ItemKind::Movie, ItemKind::Episode, ItemKind::Video]);
+        } else if m.eq_ignore_ascii_case("audio") {
+            include.push(ItemKind::Audio);
+        }
+    }
+    let query = ItemQuery {
+        parent_id: q.id("ParentId")?,
+        recursive: q.bool("Recursive").unwrap_or(true),
+        include_kinds: include,
+        exclude_kinds: kinds(&q, "ExcludeItemTypes"),
+        library_ids: v.libraries.clone(),
+        user_id: v.user,
+        ..ItemQuery::default()
+    };
+    let mut years = state.db.production_years(&query).await?;
+    let descending = q
+        .list("SortOrder")
+        .first()
+        .is_some_and(|o| o.eq_ignore_ascii_case("descending"));
+    if descending {
+        years.reverse();
+    }
+    let total = years.len() as u64;
+    let start: usize = q.int("StartIndex").unwrap_or(0);
+    let server_id = state.settings().await.server_id;
+    let dtos: Vec<Value> = years
+        .into_iter()
+        .skip(start)
+        .take(q.int("Limit").unwrap_or(usize::MAX))
+        .map(|y| year_dto(server_id, y))
+        .collect();
+    Ok(result(dtos, total, u32::try_from(start).unwrap_or(0)))
+}
+
+/// `/Years/{year}`.
+async fn year(
+    State(state): State<AppState>,
+    auth: Authed,
+    Path(year): Path<i32>,
+    q: Q,
+) -> ApiResult<Json<Value>> {
+    let _ = viewer(&auth, q.id("UserId")?)?;
+    if year <= 0 {
+        return Err(ApiError::NotFound);
+    }
+    Ok(Json(year_dto(state.settings().await.server_id, year)))
 }

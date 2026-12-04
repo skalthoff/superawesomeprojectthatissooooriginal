@@ -34,6 +34,16 @@ pub fn name_id(kind: ItemKind, name: &str) -> JfId {
     JfId::for_item(kind.type_full_name(), &by_name_key(kind, name), true)
 }
 
+/// The id Jellyfin gives a year (`/Years/{year}`).
+#[must_use]
+pub fn year_id(year: i32) -> JfId {
+    JfId::for_item(
+        "MediaBrowser.Controller.Entities.Year",
+        &format!("metadata\\Year\\{year}"),
+        true,
+    )
+}
+
 /// `metadata\<Folder>\<valid file name>`, as Jellyfin's `GetPath` builds it
 /// for each by-name type.
 fn by_name_key(kind: ItemKind, name: &str) -> String {

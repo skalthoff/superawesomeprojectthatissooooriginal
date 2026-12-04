@@ -1414,3 +1414,134 @@ async fn dashboard_keys_devices_settings_tasks_and_editing() {
         0
     );
 }
+
+#[tokio::test]
+async fn item_filters_sorts_and_years() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    touch(m, "movies/Alien (1979)/Alien (1979)-trailer.mkv");
+    std::fs::write(
+        m.join("movies/Alien (1979)/movie.nfo"),
+        "<movie><title>Alien</title><year>1979</year><mpaa>R</mpaa><rating>8.5</rating>\
+         <plot>In space no one can hear you scream.</plot><imdbid>tt0078748</imdbid>\
+         <premiered>1979-05-25</premiered><tag>Classic</tag></movie>",
+    )
+    .unwrap();
+    touch(m, "movies/Heat (1995)/Heat (1995).mkv");
+    std::fs::write(
+        m.join("movies/Heat (1995)/movie.nfo"),
+        "<movie><title>Heat</title><year>1995</year><mpaa>PG-13</mpaa><rating>7.0</rating></movie>",
+    )
+    .unwrap();
+    touch(m, "movies/Up (2009)/Up (2009).mkv");
+    let h = Harness::new().await;
+    let path = m.join("movies").to_string_lossy().replace('/', "%2F");
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Library/VirtualFolders?collectionType=movies&name=Movies&paths={path}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let lib = h.get("/Library/VirtualFolders").await[0]["ItemId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+    let base =
+        format!("/Items?ParentId={lib}&Recursive=true&IncludeItemTypes=Movie&SortBy=SortName");
+    let q = |extra: &str| format!("{base}&{extra}");
+    let all = h.get(&base).await;
+    assert_eq!(names(&all), ["Alien", "Heat", "Up"]);
+    let id = |i: usize| all["Items"][i]["Id"].as_str().unwrap().to_owned();
+    let (alien, heat, up) = (id(0), id(1), id(2));
+
+    for (extra, want) in [
+        ("MinCommunityRating=8", vec!["Alien"]),
+        ("HasOverview=true", vec!["Alien"]),
+        ("HasOverview=false", vec!["Heat", "Up"]),
+        ("HasImdbId=true", vec!["Alien"]),
+        ("HasTrailer=true", vec!["Alien"]),
+        ("HasTrailer=false", vec!["Heat", "Up"]),
+        ("HasOfficialRating=false", vec!["Up"]),
+        // Unrated items pass a parental range, as upstream.
+        ("MaxOfficialRating=PG-13", vec!["Heat", "Up"]),
+        ("MinOfficialRating=R", vec!["Alien", "Up"]),
+        ("HasParentalRating=true", vec!["Alien", "Heat"]),
+        (
+            "MinPremiereDate=1979-01-01T00:00:00Z&MaxPremiereDate=1980-01-01",
+            vec!["Alien"],
+        ),
+        ("Tags=classic", vec!["Alien"]),
+        ("IsSports=true", vec![]),
+        ("IsMovie=true", vec!["Alien", "Heat", "Up"]),
+        ("Is3D=true", vec![]),
+        ("LocationTypes=Virtual", vec![]),
+    ] {
+        assert_eq!(names(&h.get(&q(extra)).await), want, "{extra}");
+    }
+    let ex = h.get(&q(&format!("ExcludeItemIds={alien}"))).await;
+    assert_eq!(names(&ex), ["Heat", "Up"]);
+
+    // Previous, the item, next.
+    let adj = h.get(&q(&format!("AdjacentTo={heat}"))).await;
+    assert_eq!(names(&adj), ["Alien", "Heat", "Up"]);
+    let adj = h.get(&q(&format!("AdjacentTo={up}"))).await;
+    assert_eq!(names(&adj), ["Heat", "Up"]);
+
+    // Likes and dislikes come from the user's rating.
+    let (st, _) = h
+        .call("POST", &format!("/UserItems/{up}/Rating?Likes=true"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/UserItems/{heat}/Rating?Likes=false"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(names(&h.get(&q("Filters=Likes")).await), ["Up"]);
+    assert_eq!(names(&h.get(&q("Filters=Dislikes")).await), ["Heat"]);
+    let fav = h
+        .get(&format!(
+            "{base}&SortBy=IsFavoriteOrLiked,SortName&SortOrder=Descending,Ascending"
+        ))
+        .await;
+    assert_eq!(names(&fav)[0], "Up");
+
+    // Years in the library.
+    let years = h.get(&format!("/Years?ParentId={lib}")).await;
+    assert_eq!(names(&years), ["1979", "1995", "2009"]);
+    assert_eq!(years["Items"][0]["Type"], "Year");
+    let y = h.get("/Years/1995").await;
+    assert_eq!(y["Id"], years["Items"][1]["Id"]);
+
+    // Collections stand in for their movies when asked.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Collections?Name=Alien%20Collection&Ids={alien}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let collapsed = h.get(&q("CollapseBoxSetItems=true")).await;
+    assert_eq!(names(&collapsed), ["Alien Collection", "Heat", "Up"]);
+    assert_eq!(collapsed["TotalRecordCount"], 3);
+    // Not by default, and never while filtering.
+    assert_eq!(names(&h.get(&base).await), ["Alien", "Heat", "Up"]);
+    let filtered = h.get(&q("CollapseBoxSetItems=true&HasTrailer=true")).await;
+    assert_eq!(names(&filtered), ["Alien"]);
+
+    // No trailer items in a movie library.
+    let trailers = h.get("/Trailers").await;
+    assert_eq!(trailers["TotalRecordCount"], 0);
+}

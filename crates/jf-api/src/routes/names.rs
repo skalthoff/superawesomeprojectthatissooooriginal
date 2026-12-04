@@ -71,12 +71,11 @@ pub(crate) async fn apply_id_filters(
     q: &Q,
     query: &mut ItemQuery,
 ) -> ApiResult<bool> {
-    for (param, kind) in [
-        ("PersonIds", ItemKind::Person),
-        ("StudioIds", ItemKind::Studio),
-        ("GenreIds", ItemKind::Genre),
+    for (ids, kind) in [
+        (q.ids("PersonIds"), ItemKind::Person),
+        (q.ids("StudioIds"), ItemKind::Studio),
+        (q.ids("GenreIds"), ItemKind::Genre),
     ] {
-        let ids = q.ids(param);
         if ids.is_empty() {
             continue;
         }

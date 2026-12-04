@@ -33,14 +33,14 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 pub use collections::collections_folder_id;
 pub use edit::{EditField, EditValue, ItemEdit};
 pub use import::{ImportedSession, ImportedUser};
-pub use items::{Item, ItemQuery, ItemSort, LinkedFilter};
+pub use items::{ExtraFilter, Item, ItemQuery, ItemSort, LinkedFilter};
 pub use libraries::{LibraryRecord, ScanStats, library_id_for_name};
 pub use lyrics::StoredLyrics;
 pub use music::{
     AlbumTrackRow, AlbumUpdate, ArtTarget, Link, LinkType, LyricRow, TagTarget, TrackTagResult,
     TrackUpdate,
 };
-pub use names::{NameQuery, name_id};
+pub use names::{NameQuery, name_id, year_id};
 pub use play_events::{Play, PlayEvent, PlayEventKind, PlaybackSoFar};
 pub use playlists::{NewPlaylist, NewPlaylistEntry, PlaylistInfo, playlists_folder_id};
 pub use recommend::{RecEvent, RecItem, RecUserData};
