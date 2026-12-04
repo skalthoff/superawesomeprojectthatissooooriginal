@@ -33,14 +33,17 @@ gaps are found by a machine instead of by hand.
 - **Handlers**: finds each route's handler in the `jf-api` source (`syn`), and
   calls it a `stub` when it returns a constant empty answer (`json!([])`,
   `NO_CONTENT`, an `empty_*` handler) without awaiting anything.
-- **Parameters**: follows the handler's call graph through `jf-api` and
-  collects the string arguments it passes (`q.str("ParentId")`,
+- **Parameters**: follows the handler's call graph through `jf-api` (calls
+  resolve to the module their path names, else the caller's own module, so
+  `music::list` and `items::list` stay apart) and collects the string
+  arguments it passes (`q.str("ParentId")`,
   `kinds(q, "IncludeItemTypes")`). A parameter whose name never appears is
   `missing`.
 - **Values, messages, tasks, settings, policy keys**: `implemented` when a
   string literal names them in the code that would act on them (`ItemFields`
-  in `item_dto.rs`, `SortBy` in the sort code, settings outside the defaults
-  in `dto.rs`). A key that is only stored and echoed back is `missing`: the
+  in `item_dto.rs`, `SortBy` in the sort code). Bodies of `fn default_*`
+  and `#[cfg(test)]` items don't count: they name every key without acting
+  on it. A key that is only stored and echoed back is `missing`: the
   behavior it controls doesn't happen.
 
 These checks are static and simple on purpose. They over-count a little (a

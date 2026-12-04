@@ -249,6 +249,48 @@ async fn mkv_on_ios_gets_hls_with_levels_and_seekable_segments() {
     let plain: Value = serde_json::from_slice(&b).unwrap();
     assert!(plain["MediaSources"][0]["TranscodingUrl"].is_null());
 
+    // The user's "Max resolution" (Dashboard, Streaming resolution).
+    let (_, b, _) = h.raw("GET", "/Users/Me", None).await;
+    let me: Value = serde_json::from_slice(&b).unwrap();
+    let uid = me["Id"].as_str().unwrap().to_owned();
+    let mut config = me["Configuration"].clone();
+    config["MaxStreamingHeight"] = json!(480);
+    let (st, _, _) = h
+        .raw(
+            "POST",
+            &format!("/Users/{uid}/Configuration"),
+            Some(config.clone()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    // An app saving its own settings keeps it.
+    config.as_object_mut().unwrap().remove("MaxStreamingHeight");
+    h.raw("POST", &format!("/Users/{uid}/Configuration"), Some(config))
+        .await;
+    let (_, b, _) = h
+        .raw(
+            "POST",
+            &format!("/Items/{id}/PlaybackInfo"),
+            Some(json!({"DeviceProfile": ios_profile()})),
+        )
+        .await;
+    let capped: Value = serde_json::from_slice(&b).unwrap();
+    let capped_url = capped["MediaSources"][0]["TranscodingUrl"]
+        .as_str()
+        .unwrap();
+    assert!(capped_url.contains("MaxHeight=480"), "{capped_url}");
+    assert!(
+        capped_url.contains("VideoResolutionNotSupported"),
+        "{capped_url}"
+    );
+    let capped_master = h.text(capped_url).await;
+    assert!(capped_master.contains("x480"), "{capped_master}");
+    let (_, b, _) = h.raw("GET", "/Users/Me", None).await;
+    let mut config = serde_json::from_slice::<Value>(&b).unwrap()["Configuration"].clone();
+    config["MaxStreamingHeight"] = json!(0);
+    h.raw("POST", &format!("/Users/{uid}/Configuration"), Some(config))
+        .await;
+
     // H.264 the client can play: the video is remuxed, cut at the MKV's
     // keyframes (every 250 frames here), one level.
     assert_eq!(src["SupportsDirectStream"], true, "{src}");
