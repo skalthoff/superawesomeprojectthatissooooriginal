@@ -436,3 +436,75 @@ async fn remux_cuts_at_keyframes_from_any_start() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+/// An AV1 Matroska file remuxes into fMP4 segments that play.
+#[tokio::test(flavor = "multi_thread")]
+async fn av1_remuxes_into_fmp4() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("av1.mkv");
+    let made = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24",
+            "-t",
+            "12",
+            "-c:v",
+            "libsvtav1",
+            "-preset",
+            "12",
+            "-g",
+            "48",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&input)
+        .status()
+        .unwrap();
+    if !made.success() {
+        eprintln!("no libsvtav1; skipping");
+        return;
+    }
+    let kf = jf_transcode::keyframes::matroska(&input, 0)
+        .unwrap()
+        .expect("cues");
+    let layout = Layout::keyframes(12.0, &kf, 3.0);
+    let mut sp = spec(input, SegmentContainer::Mp4);
+    sp.video_in.codec = "av1".into();
+    sp.video_in.width = 320;
+    sp.video_in.height = 180;
+    sp.audio_index = None;
+    sp.audio_out = None;
+    sp.layout = layout.clone();
+    sp.video_out = VideoOut::Copy;
+    let hw = jf_transcode::detect(Path::new("ffmpeg"), &cpu_config()).await;
+    let tc = Transcoder::new("ffmpeg".into(), tmp.path().join("cache"), hw, cpu_config());
+    let stream = Stream::new(sp);
+    let n = layout.count() - 2;
+    let init = tc.init_segment(&stream, "av1", n).await.unwrap();
+    let seg = tc.segment(&stream, "av1", n).await.unwrap();
+    let mut bytes = std::fs::read(&init).unwrap();
+    bytes.extend(std::fs::read(&seg).unwrap());
+    let joined = tmp.path().join("joined.mp4");
+    std::fs::write(&joined, bytes).unwrap();
+    let codec = probe_lines(
+        &joined,
+        &[
+            "-show_entries",
+            "stream=codec_name,codec_tag_string",
+            "-of",
+            "csv=p=0",
+        ],
+    );
+    assert_eq!(codec, vec!["av1,av01".to_owned()]);
+    let (pts, key) = first_video_packet(&joined);
+    let want = layout.start(n) + jf_transcode::segments::TIMESTAMP_BASE;
+    assert!(key && (pts - want).abs() < 0.01, "{pts} vs {want}");
+    tc.stop_owner("av1");
+}

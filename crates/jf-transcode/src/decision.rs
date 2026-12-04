@@ -744,6 +744,31 @@ mod tests {
     }
 
     #[test]
+    fn av1_sources_play_without_a_video_encode() {
+        let d = decide(
+            &movie("mp4", "av1", "opus"),
+            &web_profile(),
+            &PlaybackRequest::default(),
+            EncoderSupport::CPU,
+        );
+        assert_eq!(d.method, PlayMethod::DirectPlay);
+        assert!(d.reasons.is_empty());
+        // In MKV, a client with fMP4 HLS for AV1 gets the video copied.
+        let mut p = web_profile();
+        p.transcoding_profiles[0].container = "mp4".into();
+        p.transcoding_profiles[0].video_codec = "av1,hevc,h264".into();
+        p.transcoding_profiles[0].audio_codec = "aac,opus".into();
+        let d = decide(
+            &movie("mkv", "av1", "opus"),
+            &p,
+            &PlaybackRequest::default(),
+            EncoderSupport::CPU,
+        );
+        assert_eq!(d.method, PlayMethod::DirectStream, "{:?}", d.reasons);
+        assert_eq!(d.target.unwrap().video, VideoTarget::Copy);
+    }
+
+    #[test]
     fn mkv_with_ac3_remuxes_and_transcodes_only_audio() {
         let d = decide(
             &movie("mkv", "h264", "ac3"),
