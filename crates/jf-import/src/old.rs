@@ -752,6 +752,60 @@ impl OldServer {
         Ok(out)
     }
 
+    /// The dashboard's activity log (`ActivityLogs`), oldest first. User
+    /// ids are as the old server had them.
+    pub(crate) async fn activity_log(&self) -> Result<Vec<jf_db::NewActivity>, sqlx::Error> {
+        let rows = self
+            .select(
+                "ActivityLogs",
+                &[
+                    "Name",
+                    "Overview",
+                    "ShortOverview",
+                    "Type",
+                    "UserId",
+                    "ItemId",
+                    "DateCreated",
+                    "LogSeverity",
+                ],
+                "ORDER BY DateCreated",
+            )
+            .await?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (Some(name), Some(kind), Some(when)) = (
+                row.try_get::<Option<String>, _>("Name")?,
+                row.try_get::<Option<String>, _>("Type")?,
+                date(row.try_get("DateCreated")?),
+            ) else {
+                continue;
+            };
+            // Microsoft.Extensions.Logging.LogLevel, stored as a number.
+            let severity = match row.try_get::<Option<i64>, _>("LogSeverity").ok().flatten() {
+                Some(0) => "Trace",
+                Some(1) => "Debug",
+                Some(3) => "Warning",
+                Some(4) => "Error",
+                Some(5) => "Critical",
+                _ => "Information",
+            };
+            out.push(jf_db::NewActivity {
+                name,
+                overview: row.try_get("Overview")?,
+                short_overview: row.try_get("ShortOverview")?,
+                kind,
+                item_id: row
+                    .try_get::<Option<String>, _>("ItemId")?
+                    .filter(|i| !i.is_empty())
+                    .map(|i| i.parse::<JfId>().map_or(i, |id| id.to_n())),
+                user_id: id(row.try_get("UserId")?).filter(|u| *u != JfId::nil()),
+                severity: Some(severity.into()),
+                date: Some(when),
+            });
+        }
+        Ok(out)
+    }
+
     pub(crate) async fn api_keys(
         &self,
     ) -> Result<Vec<(String, String, Option<DateTime<Utc>>)>, sqlx::Error> {

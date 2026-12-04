@@ -7,18 +7,22 @@
 //! paths are lowercased before matching, and every route is registered in
 //! lowercase.
 
+mod activity;
 mod auth;
 pub mod backup;
 mod dto;
 mod error;
 mod events;
+mod housekeeping;
 mod hub;
 mod item_dto;
+pub mod lifecycle;
 mod live;
 mod network;
 mod query;
 mod routes;
 mod state;
+pub mod tasks;
 
 use std::path::Path;
 

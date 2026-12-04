@@ -98,6 +98,8 @@ pub struct Report {
     pub users_merged: usize,
     pub sessions: usize,
     pub api_keys: usize,
+    /// Dashboard activity log entries carried over.
+    pub activity_log: usize,
     pub libraries: usize,
     pub items_matched: usize,
     pub items_unmatched: usize,
@@ -409,6 +411,14 @@ async fn import_one(
     for (token, name, created) in old.api_keys().await? {
         if db.import_api_key(&token, &name, created).await? {
             r.api_keys += 1;
+        }
+    }
+
+    for mut a in old.activity_log().await? {
+        // Entries about a user who was merged into another point at them.
+        a.user_id = a.user_id.map(|u| user_map.get(&u).copied().unwrap_or(u));
+        if db.import_activity(&a).await? {
+            r.activity_log += 1;
         }
     }
 

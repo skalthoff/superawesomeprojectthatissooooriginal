@@ -51,6 +51,8 @@ CREATE TABLE Devices (Id INTEGER PRIMARY KEY, AccessToken TEXT, AppName TEXT, Ap
   IsActive INTEGER, UserId TEXT);
 CREATE TABLE ApiKeys (Id INTEGER PRIMARY KEY, AccessToken TEXT, DateCreated TEXT,
   DateLastActivity TEXT, Name TEXT);
+CREATE TABLE ActivityLogs (Id INTEGER PRIMARY KEY, Name TEXT, Overview TEXT, ShortOverview TEXT,
+  Type TEXT, UserId TEXT, ItemId TEXT, DateCreated TEXT, LogSeverity INTEGER, RowVersion INTEGER);
 CREATE TABLE BaseItems (Id TEXT PRIMARY KEY, Type TEXT, Path TEXT, Name TEXT, OriginalTitle TEXT,
   ForcedSortName TEXT, Overview TEXT, Tagline TEXT, OfficialRating TEXT, CommunityRating REAL,
   CriticRating REAL, ProductionYear INTEGER, PremiereDate TEXT, EndDate TEXT, IndexNumber INTEGER,
@@ -202,6 +204,14 @@ async fn imports_users_libraries_metadata_and_history() {
              VALUES ('oldtoken', 'Jellyfin Android TV', '0.18', '2025-01-01 00:00:00',
                      '{}', 'tv-1', 'Living room', '{}')",
             (chrono::Utc::now() - chrono::Duration::days(2)).format("%Y-%m-%d %H:%M:%S"),
+            g(alice)
+        )),
+        q(format!(
+            "INSERT INTO ActivityLogs (Name, ShortOverview, Type, UserId, DateCreated, LogSeverity)
+             VALUES ('alice successfully authenticated', 'IP address: 10.0.0.2',
+                     'AuthenticationSucceeded', '{}', '2025-03-01 10:00:00', 2),
+                    ('Scan Media Library failed', NULL, 'TaskFailed',
+                     '00000000-0000-0000-0000-000000000000', '2025-03-02 10:00:00', 4)",
             g(alice)
         )),
         q("INSERT INTO ApiKeys (AccessToken, Name, DateCreated)
@@ -632,6 +642,15 @@ async fn imports_users_libraries_metadata_and_history() {
         (video.sessions, video.api_keys, video.libraries),
         (1, 1, 0),
         "libraries came from the prescan"
+    );
+    assert_eq!(video.activity_log, 2);
+    let (log, _) = db.activity(&jf_db::ActivityQuery::default()).await.unwrap();
+    assert_eq!(log[0].severity, "Error");
+    assert_eq!(log[0].user_id, None);
+    assert_eq!(log[1].user_id, Some(alice));
+    assert_eq!(
+        log[1].short_overview.as_deref(),
+        Some("IP address: 10.0.0.2")
     );
     assert_eq!(db.libraries().await.unwrap().len(), 2);
     assert!(

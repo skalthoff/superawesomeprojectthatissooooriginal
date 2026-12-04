@@ -617,6 +617,14 @@ async fn report_target(
     }
 }
 
+/// The activity log's "is playing" / "has finished playing" entry.
+async fn playback_activity(s: &AppState, auth: &Authed, user: JfId, item: JfId, stopped: bool) {
+    if let Ok(Some(i)) = s.db.item(item).await {
+        let device = auth.client.device.as_deref().unwrap_or("Unknown device");
+        crate::activity::playback_entry(s, user, &i, device, stopped).await;
+    }
+}
+
 async fn playing(
     State(s): State<AppState>,
     auth: Authed,
@@ -625,6 +633,7 @@ async fn playing(
     if let Some((user, item)) = report_target(&s, &auth, &r).await? {
         log_event(&s, &auth, user, item, PlayEventKind::Start, Some(&r)).await;
         s.sessions.started(&auth, item, &r).await;
+        playback_activity(&s, &auth, user, item, false).await;
         playback_webhook(
             &s,
             &auth,
@@ -708,6 +717,7 @@ async fn stopped(
             PlayEventKind::Stop
         };
         log_event(&s, &auth, user, item, kind, Some(&r)).await;
+        playback_activity(&s, &auth, user, item, true).await;
         playback_webhook(
             &s,
             &auth,

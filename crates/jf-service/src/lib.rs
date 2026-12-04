@@ -280,6 +280,17 @@ impl Refresher {
     /// not hold up shows). Failures are logged and the next library still
     /// runs.
     pub async fn refresh_all(&self) -> Vec<(JfId, Result<RefreshReport, RefreshError>)> {
+        self.refresh_all_with(|| false, |_| {}).await
+    }
+
+    /// [`Self::refresh_all`], asking `stop` before each library (the
+    /// dashboard's stop button) and reporting the share done (0 to 100)
+    /// after each.
+    pub async fn refresh_all_with(
+        &self,
+        stop: impl Fn() -> bool,
+        progress: impl Fn(f64),
+    ) -> Vec<(JfId, Result<RefreshReport, RefreshError>)> {
         let mut libs = match self.db.libraries().await {
             Ok(l) => l,
             Err(e) => {
@@ -289,9 +300,14 @@ impl Refresher {
         };
         libs.sort_by_key(|l| refresh_order(l.collection_type.as_deref()));
         let mut out = Vec::new();
-        for lib in libs {
+        let total = libs.len().max(1) as f64;
+        for (i, lib) in libs.into_iter().enumerate() {
+            if stop() {
+                break;
+            }
             let r = self.refresh_library(lib.id).await;
             out.push((lib.id, r));
+            progress((i + 1) as f64 * 100.0 / total);
         }
         out
     }

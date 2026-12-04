@@ -372,6 +372,13 @@ impl Config {
             .unwrap_or_else(|| self.data_dir.join("backups"))
     }
 
+    /// Where the server's log files are written (and clients' uploaded
+    /// logs), as Jellyfin's `log` directory.
+    #[must_use]
+    pub fn log_dir(&self) -> PathBuf {
+        self.data_dir.join("log")
+    }
+
     /// Where trickplay tiles are kept (Jellyfin's `data/trickplay`).
     #[must_use]
     pub fn trickplay_dir(&self) -> PathBuf {

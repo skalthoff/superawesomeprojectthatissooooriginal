@@ -157,6 +157,37 @@ async fn socket_keep_alive_sessions_and_remote_control() {
     let m = next_of(&mut tv, "Sessions").await;
     assert!(m["Data"].as_array().unwrap().len() >= 2);
 
+    // Admins hear when a task ends, and (once asked) when the activity
+    // log grows.
+    tv.send(Message::Text(
+        r#"{"MessageType":"ActivityLogEntryStart","Data":"0,1000"}"#.into(),
+    ))
+    .await
+    .unwrap();
+    let task = jf_core::id::JfId::for_item("", "CleanActivityLogTask", false).to_n();
+    let r = http(format!("/ScheduledTasks/Running/{task}"), "POST").await;
+    assert!(r.starts_with("HTTP/1.1 204"), "{r}");
+    let m = next_of(&mut tv, "ScheduledTaskEnded").await;
+    assert_eq!(m["Data"]["Key"], "CleanActivityLog");
+    assert_eq!(m["Data"]["Status"], "Completed");
+    let bad_login = {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = r#"{"Username":"nobody","Pw":"x"}"#;
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /Users/AuthenticateByName HTTP/1.1\r\nHost: x\r\n\
+             Authorization: MediaBrowser Client=\"Test\", Device=\"x\", DeviceId=\"x\", Version=\"1\"\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out
+    };
+    assert!(bad_login.starts_with("HTTP/1.1 401"), "{bad_login}");
+    next_of(&mut tv, "ActivityLogEntry").await;
+
     // Logging the TV out closes its socket.
     let r = http_as("tok-tv", "/Sessions/Logout".into(), "POST").await;
     assert!(r.starts_with("HTTP/1.1 204"), "{r}");

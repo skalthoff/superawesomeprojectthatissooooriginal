@@ -3,6 +3,7 @@
 //! All SQL lives in this crate. Callers get typed functions, never a raw
 //! connection, so the schema can change without touching the API layer.
 
+mod activity;
 mod collections;
 mod edit;
 mod import;
@@ -30,6 +31,7 @@ use std::time::Duration;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
+pub use activity::{Activity, ActivityQuery, ActivitySort, NewActivity};
 pub use collections::collections_folder_id;
 pub use edit::{EditField, EditValue, ItemEdit};
 pub use import::{ImportedSession, ImportedUser};
