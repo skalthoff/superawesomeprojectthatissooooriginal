@@ -251,7 +251,8 @@ async fn mkv_on_ios_gets_hls_with_levels_and_seekable_segments() {
 
     // H.264 the client can play: the video is remuxed, cut at the MKV's
     // keyframes (every 250 frames here), one level.
-    assert_eq!(src["SupportsDirectStream"], true, "{src}");
+    // Not "direct stream": clients would fetch the file as it is.
+    assert_eq!(src["SupportsDirectStream"], false, "{src}");
     let master = h.text(&url).await;
     let variants: Vec<&str> = master.lines().filter(|l| l.starts_with("hls1/")).collect();
     assert_eq!(variants.len(), 1, "{master}");

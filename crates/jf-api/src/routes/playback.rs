@@ -71,6 +71,18 @@ async fn playback_info(
     if let Some(ms) = q.str("MediaSourceId") {
         sources.retain(|src| src["Id"].as_str() == Some(ms));
     }
+    // The user's starting tracks; the decision below uses them when the
+    // client doesn't pick tracks itself.
+    if !is_audio {
+        let prefs = crate::stream_select::prefs_for(&s, v.user).await;
+        let data = match v.user {
+            Some(u) => s.db.user_data(u, &[item.id]).await?.remove(&item.id),
+            None => None,
+        };
+        for src in &mut sources {
+            crate::stream_select::apply(src, &prefs, data.as_ref());
+        }
+    }
     let token = auth.client.token.clone().unwrap_or_default();
     let play_session = format!(
         "{:x}",
@@ -108,6 +120,22 @@ async fn playback_info(
             }
             Err(_) => None,
         };
+        // Tracks: the client's picks, else the user's defaults.
+        let mut ask = ask.clone();
+        let default_of = |k: &str| src[k].as_i64().and_then(|i| i32::try_from(i).ok());
+        if ask.request.audio_stream_index.is_none() {
+            ask.request.audio_stream_index = default_of("DefaultAudioStreamIndex");
+        }
+        if ask.request.subtitle_stream_index.is_none() {
+            ask.request.subtitle_stream_index = default_of("DefaultSubtitleStreamIndex");
+        }
+        // What will play is what the client should show as selected.
+        if let Some(a) = ask.request.audio_stream_index {
+            src["DefaultAudioStreamIndex"] = a.into();
+        }
+        if let Some(i) = ask.request.subtitle_stream_index {
+            src["DefaultSubtitleStreamIndex"] = i.into();
+        }
         let mut plan = None;
         if let Some((source_id, m, path)) = info
             && m.streams.iter().any(|st| st.kind == "Video")
@@ -132,7 +160,10 @@ async fn playback_info(
         let (method, out_container, hls) = match &plan {
             Some(p) if p.transcoding_url.is_some() => {
                 src["SupportsDirectPlay"] = false.into();
-                src["SupportsDirectStream"] = p.direct_stream.into();
+                // Clients read "direct stream" as "fetch the file as it is
+                // (Static=true)" and skip the TranscodingUrl, so a remux
+                // or partial transcode must not say so.
+                src["SupportsDirectStream"] = false.into();
                 src["SupportsTranscoding"] = true.into();
                 src["TranscodingUrl"] = p.transcoding_url.clone().into();
                 src["TranscodingSubProtocol"] = "hls".into();

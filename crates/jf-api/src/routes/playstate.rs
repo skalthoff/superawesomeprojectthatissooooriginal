@@ -638,12 +638,45 @@ async fn playing(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Remember the tracks a video plays with, so the next start picks them
+/// again (upstream's `RememberAudioSelections` and
+/// `RememberSubtitleSelections`; turning one off forgets the pick).
+async fn remember_tracks(s: &AppState, user: JfId, item: JfId, r: &PlaybackReport) {
+    if r.audio_stream_index.is_none() && r.subtitle_stream_index.is_none() {
+        return;
+    }
+    let Ok(Some(i)) = s.db.item(item).await else {
+        return;
+    };
+    if i.kind.media_type() != Some("Video") {
+        return;
+    }
+    let prefs = crate::stream_select::prefs_for(s, Some(user)).await;
+    let pick = |remember: bool, v: Option<i32>| match (remember, v) {
+        (true, Some(v)) => Some(Some(v)),
+        (true, None) => None,
+        (false, _) => Some(None),
+    };
+    if let Err(e) =
+        s.db.set_track_picks(
+            user,
+            item,
+            pick(prefs.remember_audio, r.audio_stream_index),
+            pick(prefs.remember_subtitles, r.subtitle_stream_index),
+        )
+        .await
+    {
+        tracing::warn!(error = %e, "could not remember track picks");
+    }
+}
+
 async fn progress(
     State(s): State<AppState>,
     auth: Authed,
     Json(r): Json<PlaybackReport>,
 ) -> ApiResult<StatusCode> {
     if let Some((user, item)) = report_target(&s, &auth, &r).await? {
+        remember_tracks(&s, user, item, &r).await;
         if let Some(p) = r.position_ticks {
             s.db.set_progress(user, item, p).await?;
             // Other devices (and the web client's own cards) update their

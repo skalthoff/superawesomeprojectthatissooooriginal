@@ -300,6 +300,39 @@ impl Db {
         Ok(())
     }
 
+    /// Remember the audio and subtitle tracks a user is playing an item
+    /// with (`None` leaves a pick as it is, `Some(None)` forgets it), as
+    /// upstream does on every progress report.
+    pub async fn set_track_picks(
+        &self,
+        user: JfId,
+        item: JfId,
+        audio: Option<Option<i32>>,
+        subtitle: Option<Option<i32>>,
+    ) -> Result<()> {
+        if audio.is_none() && subtitle.is_none() {
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO user_item_data (user_id, item_id, audio_stream_index, subtitle_stream_index)
+             VALUES (?1, ?2, ?4, ?6)
+             ON CONFLICT(user_id, item_id) DO UPDATE SET
+                audio_stream_index = CASE WHEN ?3 THEN ?4 ELSE audio_stream_index END,
+                subtitle_stream_index = CASE WHEN ?5 THEN ?6 ELSE subtitle_stream_index END
+             WHERE (?3 AND audio_stream_index IS NOT ?4)
+                OR (?5 AND subtitle_stream_index IS NOT ?6)",
+        )
+        .bind(user.to_n())
+        .bind(item.to_n())
+        .bind(audio.is_some())
+        .bind(audio.flatten())
+        .bind(subtitle.is_some())
+        .bind(subtitle.flatten())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Apply a playback stop with upstream's resume rules. Returns whether
     /// the item now counts as played.
     pub async fn playback_stopped(&self, user: JfId, item: JfId, s: PlaybackStop) -> Result<bool> {

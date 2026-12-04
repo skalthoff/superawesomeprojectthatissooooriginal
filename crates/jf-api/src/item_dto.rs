@@ -413,6 +413,20 @@ pub async fn item_dtos(
             HashMap::new()
         };
 
+    // Starting tracks for videos' media sources follow the user's settings.
+    let wants_sources = opts.has("MediaSources") || opts.has("MediaStreams");
+    let (track_prefs, track_data) = match user {
+        Some(u) if wants_sources && items.iter().any(|i| i.kind.media_type() == Some("Video")) => {
+            let data = if opts.user_data {
+                HashMap::new()
+            } else {
+                state.db.user_data(u, &ids).await?
+            };
+            (crate::stream_select::prefs_for(state, Some(u)).await, data)
+        }
+        _ => (crate::stream_select::TrackPrefs::default(), HashMap::new()),
+    };
+
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let mut v = base(item, server_id, opts);
@@ -560,7 +574,11 @@ pub async fn item_dtos(
         if item.kind.media_type() == Some("Video")
             && (opts.has("MediaSources") || opts.has("MediaStreams"))
         {
-            let sources = media_sources(state, item).await?;
+            let mut sources = media_sources(state, item).await?;
+            let data = user_data.get(&item.id).or_else(|| track_data.get(&item.id));
+            for src in &mut sources {
+                crate::stream_select::apply(src, &track_prefs, data);
+            }
             if let Some(first) = sources.first() {
                 v["MediaStreams"] = first["MediaStreams"].clone();
                 v["HasSubtitles"] = first["MediaStreams"]

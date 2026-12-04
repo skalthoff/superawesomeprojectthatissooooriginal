@@ -296,6 +296,7 @@ async fn stop_encodings(State(s): State<AppState>, auth: Authed, q: Q) -> ApiRes
 /// The request part of `PlaybackInfo`: the client's `DeviceProfile` and
 /// its switches, read from the JSON body (as the apps send them) or the
 /// query string.
+#[derive(Clone)]
 pub struct PlaybackAsk {
     pub profile: Option<jf_transcode::DeviceProfile>,
     pub request: jf_transcode::PlaybackRequest,
@@ -353,7 +354,6 @@ impl PlaybackAsk {
 
 /// What `PlaybackInfo` says about one media source.
 pub struct SourcePlan {
-    pub direct_stream: bool,
     /// `None` when the source is played directly.
     pub transcoding_url: Option<String>,
     pub container: &'static str,
@@ -383,7 +383,6 @@ pub fn plan_source(
         .filter(|p| !p.direct_play_profiles.is_empty() || !p.transcoding_profiles.is_empty())
     else {
         return SourcePlan {
-            direct_stream: true,
             transcoding_url: None,
             container: "",
             reasons: Vec::new(),
@@ -394,7 +393,6 @@ pub fn plan_source(
     let reasons: Vec<&'static str> = d.reasons.iter().map(|r| r.as_str()).collect();
     let Some(target) = d.target.filter(|_| d.method != PlayMethod::DirectPlay) else {
         return SourcePlan {
-            direct_stream: true,
             transcoding_url: None,
             container: "",
             reasons,
@@ -403,7 +401,6 @@ pub fn plan_source(
     let params = StreamParams::from_target(&target, info);
     // What the segment requests will actually do with these parameters.
     let effective = params.target(info, encoders, remuxable);
-    let copied = matches!(effective.video, jf_transcode::decision::VideoTarget::Copy);
     let subtitle_hls = d.subtitle == Some(SubtitleDelivery::Hls);
     let mut url = format!(
         "/videos/{source_id}/master.m3u8?MediaSourceId={source_id}&PlaySessionId={play_session}&api_key={token}&{}",
@@ -424,7 +421,6 @@ pub fn plan_source(
         url.push_str(&reasons.join(","));
     }
     SourcePlan {
-        direct_stream: copied,
         transcoding_url: Some(url),
         container: effective.container.extension(),
         reasons,

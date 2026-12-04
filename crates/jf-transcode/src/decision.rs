@@ -8,7 +8,7 @@
 //!    audio (if anything) is re-encoded, which is light CPU work;
 //! 3. transcode: video is re-encoded on the GPU.
 
-use jf_core::media::{MediaInfo, MediaStream};
+use jf_core::media::{MediaInfo, MediaStream, is_text_subtitle};
 
 use crate::conditions::{Subject, failure_reason, holds};
 use crate::profile::{
@@ -285,7 +285,17 @@ fn subtitle_format(codec: &str) -> &str {
     }
 }
 
-/// How the client can get subtitle `sub`, if at all without burning in.
+/// Upstream's `MediaStream.SupportsSubtitleConversionTo`: text subtitles
+/// convert between each other, except to or from ASS/SSA, whose styling
+/// and positioning would be lost (those are burned in instead).
+fn converts(from: &str, to: &str, from_is_text: bool) -> bool {
+    from_is_text && !matches!(from, "ass" | "ssa") && !matches!(to, "ass" | "ssa")
+}
+
+/// How the client can get subtitle `sub`, if at all without burning in:
+/// upstream's `StreamBuilder.GetSubtitleProfile`. Embedded in the file
+/// first, then a profile taking the subtitle's own format (in profile
+/// order), then one it can be converted to.
 fn subtitle_delivery(
     p: &DeviceProfile,
     sub: &MediaStream,
@@ -298,48 +308,44 @@ fn subtitle_delivery(
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let format = subtitle_format(&codec);
-    // Text subtitles can be converted to whatever text format the client
-    // takes; bitmap ones only travel as they are.
-    let matches = |f: &str| {
-        let f = f.to_ascii_lowercase();
-        f == format
-            || (sub.is_text_subtitle_stream
-                && matches!(
-                    f.as_str(),
-                    "vtt" | "srt" | "ass" | "ssa" | "subrip" | "webvtt"
-                ))
-    };
-    let mut best = None;
-    for sp in &p.subtitle_profiles {
-        if !matches(&sp.format) {
-            continue;
-        }
-        let m = match sp.method.as_str() {
-            "External" if sub.is_text_subtitle_stream || sub.is_external => {
-                SubtitleDelivery::External
-            }
-            "Embed"
-                if !transcoding
-                    && !sub.is_external
-                    && container_allows(&sp.container, container) =>
-            {
-                SubtitleDelivery::Embed
-            }
-            "Hls" if transcoding && sub.is_text_subtitle_stream => SubtitleDelivery::Hls,
-            _ => continue,
-        };
-        // Prefer embedded, then HLS, then external, as upstream.
-        let rank = |d: SubtitleDelivery| match d {
-            SubtitleDelivery::Embed => 0,
-            SubtitleDelivery::Hls => 1,
-            SubtitleDelivery::External => 2,
-            SubtitleDelivery::Encode => 3,
-        };
-        if best.is_none_or(|b| rank(m) < rank(b)) {
-            best = Some(m);
+    let fmt = |f: &str| subtitle_format(&f.to_ascii_lowercase()).to_owned();
+    if !transcoding && !sub.is_external {
+        let embed = p.subtitle_profiles.iter().any(|sp| {
+            sp.method.eq_ignore_ascii_case("Embed")
+                && fmt(&sp.format) == format
+                && container_allows(&sp.container, container)
+        });
+        if embed {
+            return Some(SubtitleDelivery::Embed);
         }
     }
-    best
+    let text = sub.is_text_subtitle_stream || (sub.is_external && is_text_subtitle(&codec));
+    for allow_conversion in [false, true] {
+        for sp in &p.subtitle_profiles {
+            let method = if sp.method.eq_ignore_ascii_case("External") {
+                SubtitleDelivery::External
+            } else if sp.method.eq_ignore_ascii_case("Hls") && transcoding {
+                SubtitleDelivery::Hls
+            } else {
+                continue;
+            };
+            let to = fmt(&sp.format);
+            let usable = match method {
+                SubtitleDelivery::External => text == is_text_subtitle(&to),
+                _ => text,
+            };
+            if !usable {
+                continue;
+            }
+            if to == format {
+                return Some(method);
+            }
+            if allow_conversion && converts(format, &to, text) {
+                return Some(method);
+            }
+        }
+    }
+    None
 }
 
 /// Decide how `info` should reach a client with profile `p`.
