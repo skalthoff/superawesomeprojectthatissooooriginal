@@ -593,8 +593,8 @@ async fn resume_items(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Val
         include_kinds: include,
         library_ids: v.libraries.clone(),
         user_id: v.user,
+        // Played items being rewatched resume too, as upstream.
         is_resumable: true,
-        is_played: Some(false),
         search_term: q.str("SearchTerm").map(str::to_owned),
         sort: vec![(ItemSort::DatePlayed, true)],
         start_index: q.int("StartIndex").unwrap_or(0),
@@ -640,6 +640,7 @@ async fn next_up(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|t| t.with_timezone(&chrono::Utc));
     let asked = q.id("SeriesId")?;
+    let enable_resumable = q.bool("EnableResumable").unwrap_or(true);
     let mut series: Vec<JfId> = match asked {
         Some(s) => vec![s],
         None => state
@@ -685,6 +686,17 @@ async fn next_up(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult
                 }
             }
             None => None,
+        };
+        // The home screen asks without half-watched episodes: those are
+        // in Continue Watching already.
+        let ep = match ep {
+            Some(e) if !enable_resumable => {
+                let d = state.db.user_data(user, &[e]).await?;
+                d.get(&e)
+                    .is_none_or(|d| d.playback_position_ticks == 0)
+                    .then_some(e)
+            }
+            other => other,
         };
         if let Some(e) = ep {
             next.push(e);

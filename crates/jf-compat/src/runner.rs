@@ -386,8 +386,11 @@ impl Runner {
 
 /// Numbers compare by value, strings case-sensitively.
 fn loose_eq(a: &Value, b: &Value) -> bool {
+    // A saved variable is text: `"${index}"` matches the number 2.
+    let num = |v: &Value| v.as_f64().or_else(|| v.as_str()?.parse().ok());
     match (a.as_f64(), b.as_f64()) {
         (Some(x), Some(y)) => x == y,
+        (Some(x), None) => num(b) == Some(x),
         _ => a == b,
     }
 }
@@ -425,7 +428,20 @@ pub fn fill(s: &str, vars: &Vars, missing: &mut Vec<String>) -> String {
 
 fn fill_json(v: &mut Value, vars: &Vars, missing: &mut Vec<String>) {
     match v {
-        Value::String(s) => *s = fill(s, vars, missing),
+        // `"${name:int}"` sends the saved value as a JSON number.
+        Value::String(s) => {
+            let int = s
+                .strip_prefix("${")
+                .and_then(|r| r.strip_suffix(":int}"))
+                .filter(|n| !n.contains('}'));
+            match int {
+                Some(name) => match vars.get(name).and_then(|x| x.parse::<i64>().ok()) {
+                    Some(n) => *v = n.into(),
+                    None => missing.push(name.to_owned()),
+                },
+                None => *s = fill(s, vars, missing),
+            }
+        }
         Value::Array(a) => a.iter_mut().for_each(|x| fill_json(x, vars, missing)),
         Value::Object(o) => o.values_mut().for_each(|x| fill_json(x, vars, missing)),
         _ => {}

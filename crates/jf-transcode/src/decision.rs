@@ -281,73 +281,49 @@ fn transcoding_profile(p: &DeviceProfile) -> Option<&TranscodingProfile> {
         .or_else(|| video().next())
 }
 
-fn subtitle_format(codec: &str) -> &str {
-    match codec {
-        "subrip" => "srt",
-        "webvtt" => "vtt",
-        "hdmv_pgs_subtitle" | "pgs" => "pgssub",
-        "dvd_subtitle" => "dvdsub",
-        "dvb_subtitle" => "dvbsub",
-        "mov_text" => "ttxt",
-        other => other,
-    }
-}
-
 /// How the client can get subtitle `sub`, if at all without burning in.
+/// The same choice `PlaybackInfo` reports per stream
+/// (`jf_subtitles::delivery::choose`, upstream's `GetSubtitleProfile`), so
+/// the plan and the advertised delivery method never disagree.
 fn subtitle_delivery(
     p: &DeviceProfile,
     sub: &MediaStream,
     container: Option<&str>,
     transcoding: bool,
 ) -> Option<SubtitleDelivery> {
-    let codec = sub
-        .codec
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    let format = subtitle_format(&codec);
-    // Text subtitles can be converted to whatever text format the client
-    // takes; bitmap ones only travel as they are.
-    let matches = |f: &str| {
-        let f = f.to_ascii_lowercase();
-        f == format
-            || (sub.is_text_subtitle_stream
-                && matches!(
-                    f.as_str(),
-                    "vtt" | "srt" | "ass" | "ssa" | "subrip" | "webvtt"
-                ))
+    use jf_subtitles::delivery::{self, Method};
+    let profiles: Vec<delivery::SubtitleProfile> = p
+        .subtitle_profiles
+        .iter()
+        .filter_map(|sp| {
+            let method = match sp.method.to_ascii_lowercase().as_str() {
+                "embed" => Method::Embed,
+                "external" => Method::External,
+                "hls" => Method::Hls,
+                "encode" => Method::Encode,
+                "drop" => Method::Drop,
+                _ => return None,
+            };
+            Some(delivery::SubtitleProfile {
+                format: Some(sp.format.clone()),
+                method,
+                language: None,
+                container: Some(sp.container.clone()).filter(|c| !c.is_empty()),
+            })
+        })
+        .collect();
+    let play = if transcoding {
+        delivery::PlayMethod::Transcode
+    } else {
+        delivery::PlayMethod::DirectPlay
     };
-    let mut best = None;
-    for sp in &p.subtitle_profiles {
-        if !matches(&sp.format) {
-            continue;
-        }
-        let m = match sp.method.as_str() {
-            "External" if sub.is_text_subtitle_stream || sub.is_external => {
-                SubtitleDelivery::External
-            }
-            "Embed"
-                if !transcoding
-                    && !sub.is_external
-                    && container_allows(&sp.container, container) =>
-            {
-                SubtitleDelivery::Embed
-            }
-            "Hls" if transcoding && sub.is_text_subtitle_stream => SubtitleDelivery::Hls,
-            _ => continue,
-        };
-        // Prefer embedded, then HLS, then external, as upstream.
-        let rank = |d: SubtitleDelivery| match d {
-            SubtitleDelivery::Embed => 0,
-            SubtitleDelivery::Hls => 1,
-            SubtitleDelivery::External => 2,
-            SubtitleDelivery::Encode => 3,
-        };
-        if best.is_none_or(|b| rank(m) < rank(b)) {
-            best = Some(m);
-        }
+    // Transcodes are HLS here.
+    match delivery::choose(sub, &profiles, play, container, true).method {
+        Method::Embed => Some(SubtitleDelivery::Embed),
+        Method::External => Some(SubtitleDelivery::External),
+        Method::Hls => Some(SubtitleDelivery::Hls),
+        Method::Encode | Method::Drop => None,
     }
-    best
 }
 
 /// Decide how `info` should reach a client with profile `p`.
@@ -1033,6 +1009,7 @@ mod tests {
         info.streams.push(pgs);
         let mut srt = stream("Subtitle", 3, "subrip");
         srt.is_text_subtitle_stream = true;
+        srt.supports_external_stream = true;
         info.streams.push(srt);
 
         let req = PlaybackRequest {
@@ -1051,6 +1028,20 @@ mod tests {
         let d = decide(&info, &web_profile(), &req, EncoderSupport::CPU);
         assert_eq!(d.method, PlayMethod::DirectPlay);
         assert_eq!(d.subtitle, Some(SubtitleDelivery::External));
+
+        // ASS without an ASS profile: burned in, not flattened to text.
+        let mut ass = stream("Subtitle", 4, "ass");
+        ass.is_text_subtitle_stream = true;
+        ass.supports_external_stream = true;
+        info.streams.push(ass);
+        let mut p = web_profile();
+        p.subtitle_profiles.retain(|sp| sp.format != "ass");
+        let req = PlaybackRequest {
+            subtitle_stream_index: Some(4),
+            ..PlaybackRequest::default()
+        };
+        let d = decide(&info, &p, &req, EncoderSupport::CPU);
+        assert_eq!(d.subtitle, Some(SubtitleDelivery::Encode));
     }
 
     #[test]

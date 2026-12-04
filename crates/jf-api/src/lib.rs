@@ -21,6 +21,7 @@ mod network;
 mod query;
 mod routes;
 mod state;
+mod stream_select;
 
 use std::path::Path;
 
