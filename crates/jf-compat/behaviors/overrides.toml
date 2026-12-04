@@ -26,6 +26,47 @@ note = "output hint; safe to ignore"
 status = "dropped"
 note = "output hint; safe to ignore"
 
+# UserPolicy keys with nothing to act on here (package B, 2026-12-04).
+[item."UserPolicy.EnableAllChannels"]
+status = "dropped"
+note = "channels are Live TV / plugin channels, which aren't built"
+[item."UserPolicy.EnabledChannels"]
+status = "dropped"
+note = "channels are Live TV / plugin channels, which aren't built"
+[item."UserPolicy.BlockedChannels"]
+status = "dropped"
+note = "channels are Live TV / plugin channels, which aren't built"
+[item."UserPolicy.EnableLiveTvAccess"]
+status = "dropped"
+note = "Live TV isn't built"
+[item."UserPolicy.EnableLiveTvManagement"]
+status = "dropped"
+note = "Live TV isn't built"
+[item."UserPolicy.SyncPlayAccess"]
+status = "dropped"
+note = "SyncPlay isn't built"
+[item."UserPolicy.EnableMediaConversion"]
+status = "dropped"
+note = "12.4 stores it but no code reads it (the sync feature it gated is gone)"
+[item."UserPolicy.EnableSyncTranscoding"]
+status = "dropped"
+note = "12.4 stores it but no code reads it (the sync feature it gated is gone)"
+[item."UserPolicy.EnablePublicSharing"]
+status = "dropped"
+note = "12.4 stores it but no code reads it"
+[item."UserPolicy.ForceRemoteSourceTranscoding"]
+status = "dropped"
+note = "applies to remote (http/.strm) media sources, which jellyfin-rs doesn't serve"
+[item."UserPolicy.EnableSharedDeviceControl"]
+status = "dropped"
+note = "governs sessions with no user (DLNA renderers), which don't exist here"
+[item."UserPolicy.AuthenticationProviderId"]
+status = "dropped"
+note = "only the built-in password provider exists (no auth plugins)"
+[item."UserPolicy.PasswordResetProviderId"]
+status = "dropped"
+note = "only the built-in PIN-file reset provider exists (no plugins)"
+
 # Things 12.4 accepts but never acts on (checked against DtoService,
 # UserViewManager and the controllers), so there is nothing to build.
 [item."ItemFields.DateLastSaved"]

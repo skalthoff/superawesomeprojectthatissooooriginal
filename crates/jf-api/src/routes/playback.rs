@@ -47,6 +47,7 @@ async fn playback_info(
     body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
     let profiles = crate::routes::subtitles::profiles_from_body(&body);
+    crate::policy::require_playback(&auth)?;
     let v = viewer(&auth, q.id("UserId")?)?;
     let item = visible_item(&s, &v, id).await?;
     if item.kind.media_type().is_none() {
@@ -97,6 +98,7 @@ async fn playback_info(
         .device
         .as_deref()
         .is_some_and(|d| d.to_ascii_lowercase().contains("firefox"));
+    crate::policy::limit_video_playback(&auth, &mut ask.request);
     if !is_audio && let Some(p) = &ask.profile {
         // What this phone plays, for its downloads later.
         s.downloads.remember(&crate::downloads::client_of(&auth), p);
@@ -232,6 +234,7 @@ async fn playback_info(
             hls,
         );
     }
+    crate::policy::mark_sources(&auth, is_audio, &mut sources);
     Ok(Json(json!({
         "MediaSources": sources,
         "PlaySessionId": play_session,
@@ -428,6 +431,7 @@ async fn video_file(
     if !(file == "stream" || file.starts_with("stream.")) {
         return Err(ApiError::NotFound);
     }
+    crate::policy::require_playback(&auth)?;
     let v = viewer(&auth, None)?;
     // Android's download manager fetching the file (Findroid's
     // downloads): a phone copy. Players streaming it get the original.
@@ -456,6 +460,7 @@ async fn download(
     q: Q,
     req: Request,
 ) -> ApiResult<Response> {
+    crate::policy::require_download(&auth)?;
     let v = viewer(&auth, None)?;
     let req = match phone_copy(&s, &auth, &v, id, &q, req, false).await? {
         Ok(resp) => return Ok(resp),

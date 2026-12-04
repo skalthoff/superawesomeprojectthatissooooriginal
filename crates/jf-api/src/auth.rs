@@ -186,6 +186,7 @@ where
             {
                 return Err(ApiError::Forbidden);
             }
+            crate::policy::check_request(&user, crate::policy::is_remote(&state, parts))?;
             return Ok(Self {
                 client,
                 user: Some((user, session)),

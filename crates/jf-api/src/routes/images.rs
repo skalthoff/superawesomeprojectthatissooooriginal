@@ -395,6 +395,16 @@ async fn serve(
             .ok_or(ApiError::NotFound)?,
         None => return Err(ApiError::NotFound),
     };
+    send_image(state, img, want, q).await
+}
+
+/// Send a stored image as the query asks for it. User profile pictures
+/// come through here too.
+pub(crate) async fn serve_image(state: &AppState, img: StoredImage, q: &Q) -> ApiResult<Response> {
+    send_image(state, img, Want::from_query(q), q).await
+}
+
+async fn send_image(state: &AppState, img: StoredImage, want: Want, q: &Q) -> ApiResult<Response> {
     let cache_root = state.config.cache_dir.join("images");
     let source = OutFormat::parse(ext_of(&img.path).as_deref().unwrap_or("jpg"));
     let png = mime_of(&img.path) == "image/png";

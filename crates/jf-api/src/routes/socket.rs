@@ -214,11 +214,12 @@ async fn still_valid(s: &AppState, auth: &Authed) -> bool {
     }
 }
 
-/// The caller may control a session of their own, or any as an admin.
+/// The caller may control a session of their own, or any as an admin or
+/// with `EnableRemoteControlOfOtherUsers`.
 async fn target(s: &AppState, auth: &Authed, id: &str) -> ApiResult<()> {
     match s.hub.session_user(id).await {
         None => Err(ApiError::NotFound),
-        Some(owner) if auth.is_admin() || owner == auth.user_id() => Ok(()),
+        Some(owner) if crate::policy::may_control(auth, owner) => Ok(()),
         Some(_) => Err(ApiError::Forbidden),
     }
 }

@@ -90,6 +90,7 @@ async fn universal(
     q: Q,
     req: Request,
 ) -> ApiResult<Response> {
+    crate::policy::require_playback(&auth)?;
     let item = track(&s, &auth, id, &q).await?;
     if item.kind.media_type() != Some("Audio") {
         return Err(ApiError::NotFound);
@@ -97,7 +98,11 @@ async fn universal(
     let path = std::path::PathBuf::from(item.path.clone().ok_or(ApiError::NotFound)?);
     let info = media_info(&item).unwrap_or_default();
     let ask = ask(&q);
-    let Some(why) = ask.direct_play_blocker(&info) else {
+    // Without transcoding rights the file goes as it is, as upstream.
+    let blocker = ask
+        .direct_play_blocker(&info)
+        .filter(|_| crate::policy::may_transcode_audio(&auth));
+    let Some(why) = blocker else {
         return crate::routes::playback::serve_file(path, req, false).await;
     };
     // As upstream: a transcode over HLS answers with the master playlist,

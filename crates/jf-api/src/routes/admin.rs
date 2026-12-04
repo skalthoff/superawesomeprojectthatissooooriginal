@@ -112,16 +112,18 @@ async fn device_list(s: &AppState) -> ApiResult<Vec<Value>> {
             .into_iter()
             .map(|u| (u.id, u.name))
             .collect();
+    let names = s.db.device_names().await?;
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for sess in s.db.sessions_since(chrono::DateTime::UNIX_EPOCH).await? {
         if !seen.insert(sess.device_id.clone()) {
             continue;
         }
+        let custom = names.get(&sess.device_id);
         out.push(json!({
             "Id": sess.device_id,
-            "Name": sess.device_name,
-            "CustomName": null,
+            "Name": custom.unwrap_or(&sess.device_name),
+            "CustomName": custom,
             "AppName": sess.client,
             "AppVersion": sess.app_version,
             "LastUserId": sess.user_id,
@@ -155,14 +157,25 @@ async fn device_info(State(s): State<AppState>, _: Admin, q: Q) -> ApiResult<Jso
         .ok_or(ApiError::NotFound)
 }
 
-async fn device_options(_: Admin, q: Q) -> ApiResult<Json<Value>> {
+async fn device_options(State(s): State<AppState>, _: Admin, q: Q) -> ApiResult<Json<Value>> {
     let id = q.str("Id").ok_or(ApiError::NotFound)?;
-    Ok(Json(json!({ "DeviceId": id, "CustomName": null })))
+    let name = s.db.device_name(id).await?;
+    Ok(Json(json!({ "DeviceId": id, "CustomName": name })))
 }
 
-async fn set_device_options(_: Admin) -> StatusCode {
-    // Custom device names aren't stored yet.
-    StatusCode::NO_CONTENT
+/// The dashboard's "rename device".
+async fn set_device_options(
+    State(s): State<AppState>,
+    _: Admin,
+    q: Q,
+    Json(body): Json<Value>,
+) -> ApiResult<StatusCode> {
+    let id = q
+        .str("Id")
+        .ok_or_else(|| ApiError::BadRequest("id is required".into()))?;
+    s.db.set_device_name(id, body["CustomName"].as_str())
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Sign a device out (the dashboard's "delete device").
@@ -654,11 +667,16 @@ async fn check_deletable(s: &AppState, auth: &Authed, id: JfId) -> ApiResult<()>
     if crate::routes::playlists::is_playlist(s, id).await? {
         return crate::routes::playlists::check_owned(s, auth, id).await;
     }
-    if !auth.is_admin() {
-        return Err(ApiError::Forbidden);
-    }
     let v = viewer(auth, None)?;
     let item = visible_item(s, &v, id).await?;
+    let allowed = if item.kind == ItemKind::BoxSet {
+        crate::policy::may_manage_collections(auth)
+    } else {
+        crate::policy::may_delete(auth, item.library_id)
+    };
+    if !allowed {
+        return Err(ApiError::Forbidden);
+    }
     if item.kind != ItemKind::BoxSet {
         return Err(ApiError::BadRequest(
             "only collections can be deleted; remove media files on disk instead".into(),

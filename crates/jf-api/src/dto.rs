@@ -126,7 +126,7 @@ fn merged(mut defaults: Value, stored: &Value) -> Value {
 pub fn user_dto(user: &User, s: &ServerSettings) -> Value {
     let is_admin = crate::auth::is_admin(user);
     let has_password = user.password_hash.is_some();
-    json!({
+    let mut v = json!({
         "Name": user.name,
         "ServerId": s.server_id,
         "ServerName": s.server_name,
@@ -139,7 +139,11 @@ pub fn user_dto(user: &User, s: &ServerSettings) -> Value {
         "LastActivityDate": user.last_activity_at.map(jf_date),
         "Configuration": merged(default_configuration(), &user.configuration),
         "Policy": merged(default_policy(is_admin), &user.policy),
-    })
+    });
+    if let Some(tag) = crate::routes::user_images::image_tag(user) {
+        v["PrimaryImageTag"] = tag.into();
+    }
+    v
 }
 
 pub fn session_dto(session: &Session, user: &User, s: &ServerSettings) -> Value {

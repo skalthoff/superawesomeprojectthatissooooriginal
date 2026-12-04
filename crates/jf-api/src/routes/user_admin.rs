@@ -32,15 +32,6 @@ async fn user(s: &AppState, id: JfId) -> ApiResult<User> {
     s.db.user_by_id(id).await?.ok_or(ApiError::NotFound)
 }
 
-/// The caller themself, or an admin.
-fn self_or_admin(auth: &Authed, id: JfId) -> ApiResult<()> {
-    if auth.is_admin() || auth.user_id() == Some(id) {
-        Ok(())
-    } else {
-        Err(ApiError::Forbidden)
-    }
-}
-
 /// Sign a user out everywhere (except the caller's own session).
 async fn sign_out(s: &AppState, auth: &Authed, id: JfId) -> ApiResult<()> {
     let keep = auth.user.as_ref().map(|(_, sess)| sess.token.as_str());
@@ -165,7 +156,7 @@ async fn update_user_by_query(
 }
 
 async fn store_user(s: &AppState, auth: &Authed, id: JfId, b: &Value) -> ApiResult<StatusCode> {
-    self_or_admin(auth, id)?;
+    crate::policy::may_update_user(auth, id)?;
     let u = user(s, id).await?;
     if let Some(name) = b["Name"].as_str().map(str::trim).filter(|n| !n.is_empty())
         && name != u.name
@@ -185,11 +176,12 @@ async fn set_policy(
     State(s): State<AppState>,
     Admin(auth): Admin,
     Path(id): Path<JfId>,
-    Json(policy): Json<Value>,
+    Json(mut policy): Json<Value>,
 ) -> ApiResult<StatusCode> {
     if !policy.is_object() {
         return Err(ApiError::BadRequest("expected a UserPolicy".into()));
     }
+    crate::policy::normalize(&s, &mut policy).await?;
     let u = user(&s, id).await?;
     let flag = |k: &str| policy.get(k).and_then(Value::as_bool);
     let losing_admin = is_admin(&u)
@@ -242,7 +234,7 @@ async fn store_configuration(
     id: JfId,
     config: &Value,
 ) -> ApiResult<StatusCode> {
-    self_or_admin(auth, id)?;
+    crate::policy::may_update_user(auth, id)?;
     if !config.is_object() {
         return Err(ApiError::BadRequest("expected a UserConfiguration".into()));
     }
@@ -290,7 +282,7 @@ async fn change_password(
     id: JfId,
     b: PasswordChange,
 ) -> ApiResult<StatusCode> {
-    self_or_admin(auth, id)?;
+    crate::policy::may_update_user(auth, id)?;
     let u = user(s, id).await?;
     if b.reset_password {
         if !auth.is_admin() {
