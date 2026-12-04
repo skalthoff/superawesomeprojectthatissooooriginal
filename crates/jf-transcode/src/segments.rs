@@ -8,6 +8,7 @@
 //! earlier encodes be reused, and lets players switch levels anywhere.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use crate::ladder::Level;
 use crate::types::{AudioCodec, HdrHandling, SegmentContainer, VideoCodec};
@@ -22,16 +23,31 @@ use crate::types::{AudioCodec, HdrHandling, SegmentContainer, VideoCodec};
 pub const TIMESTAMP_BASE: f64 = 10.0;
 
 /// A file's segment grid.
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// Encodes use a fixed grid. A remux can only cut where the source has
+/// keyframes, so its segments start at keyframes instead (`cuts`); that
+/// grid also depends only on the file.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
     /// Segment length in seconds (a whole number of frames when the frame
-    /// rate is known).
+    /// rate is known). For a keyframe grid, the target length.
     pub segment: f64,
     /// Frames per segment, when the frame rate is known.
     pub frames: Option<u32>,
     /// File duration in seconds.
     pub duration: f64,
+    /// Keyframe grid: the start of every segment, the first at zero.
+    pub cuts: Option<Arc<[f64]>>,
+    /// Keyframe grid: every keyframe of the source, for placing a copy's
+    /// seek.
+    pub keyframes: Option<Arc<[f64]>>,
 }
+
+/// ffmpeg seeks this much before `-ss` in files with B-frames (fftools'
+/// "dts heuristic", 3/23 s), to land before the frame shown at `-ss`.
+const DTS_HEURISTIC: f64 = 3.0 / 23.0;
+/// How far a copy's seek is from where ffmpeg should land, either way.
+const COPY_SLACK: f64 = 0.1;
 
 /// A frame rate as a fraction, recovering NTSC rates from their rounded
 /// decimal form (23.976 → 24000/1001).
@@ -64,19 +80,101 @@ impl Layout {
                     segment: f64::from(frames) * den as f64 / num as f64,
                     frames: Some(frames),
                     duration,
+                    cuts: None,
+                    keyframes: None,
                 }
             }
             None => Self {
                 segment: target,
                 frames: None,
                 duration,
+                cuts: None,
+                keyframes: None,
             },
         }
+    }
+
+    /// A grid cut at the source's keyframes (seconds, ascending): each
+    /// segment starts at the first keyframe at least `target` seconds
+    /// after the previous start. Every keyframe is a possible cut, so
+    /// segments are as close to `target` as the source's GOPs allow.
+    #[must_use]
+    pub fn keyframes(duration: f64, keyframes: &[f64], target: f64) -> Self {
+        let target = target.clamp(1.0, 10.0);
+        let mut cuts = vec![0.0];
+        for &k in keyframes {
+            let last = *cuts.last().unwrap_or(&0.0);
+            // Leave the tail in the last segment rather than make a sliver.
+            if k - last >= target - 0.001 && duration - k >= 0.5 {
+                cuts.push(k);
+            }
+        }
+        Self {
+            segment: target,
+            frames: None,
+            duration,
+            cuts: Some(cuts.into()),
+            keyframes: Some(keyframes.into()),
+        }
+    }
+
+    /// Where a copy that starts at segment `n` begins: `(keyframe, seek)`.
+    /// ffmpeg is given `-ss seek` and should start at `keyframe` whether
+    /// or not it applies its B-frame heuristic, because no other keyframe
+    /// lies near (the margin also covers a file start time a little off
+    /// zero, which ffmpeg adds). The seek is before segment `n`, so the
+    /// audio covers it from its first frame. `None` for a fixed grid.
+    #[must_use]
+    pub fn copy_entry(&self, n: u32) -> Option<(f64, f64)> {
+        self.copy_start(n).map(|(i, seek)| {
+            let kf = self.keyframes.as_deref().unwrap_or(&[]);
+            (kf.get(i).copied().unwrap_or(0.0), seek)
+        })
+    }
+
+    /// The keyframes a copy started at segment `n` may really have begun
+    /// at, most likely first: the planned one, then its neighbours.
+    #[must_use]
+    pub fn copy_candidates(&self, n: u32) -> Vec<f64> {
+        let (Some((i, _)), Some(kf)) = (self.copy_start(n), self.keyframes.as_deref()) else {
+            return Vec::new();
+        };
+        let t = self.start(n);
+        [Some(i), i.checked_sub(1), i.checked_sub(2), Some(i + 1)]
+            .into_iter()
+            .flatten()
+            .filter_map(|j| kf.get(j).copied())
+            .filter(|k| n == 0 || *k < t)
+            .collect()
+    }
+
+    /// The index of the keyframe a copy from segment `n` starts at, and
+    /// its seek.
+    fn copy_start(&self, n: u32) -> Option<(usize, f64)> {
+        let kf = self.keyframes.as_deref()?;
+        if n == 0 || kf.is_empty() {
+            return Some((0, 0.0));
+        }
+        let t = self.start(n);
+        let lead = DTS_HEURISTIC + COPY_SLACK;
+        let clear_after = DTS_HEURISTIC + 2.0 * COPY_SLACK;
+        let before = kf.partition_point(|k| *k < t - 0.0005);
+        for i in (0..before).rev() {
+            let k = kf[i];
+            let clear = kf.get(i + 1).is_none_or(|next| *next > k + clear_after);
+            if clear && k + lead < t {
+                return Some((i, k + lead));
+            }
+        }
+        Some((0, 0.0))
     }
 
     /// Number of segments.
     #[must_use]
     pub fn count(&self) -> u32 {
+        if let Some(c) = &self.cuts {
+            return c.len().max(1) as u32;
+        }
         // A sliver under a millisecond at the end is not worth a segment.
         (((self.duration - 0.001) / self.segment).ceil().max(1.0)) as u32
     }
@@ -84,7 +182,13 @@ impl Layout {
     /// Start of segment `n`, in source seconds.
     #[must_use]
     pub fn start(&self, n: u32) -> f64 {
-        f64::from(n) * self.segment
+        match &self.cuts {
+            Some(c) => c
+                .get(n as usize)
+                .copied()
+                .unwrap_or_else(|| c.last().copied().unwrap_or(0.0)),
+            None => f64::from(n) * self.segment,
+        }
     }
 
     /// Length of segment `n`.
@@ -92,15 +196,32 @@ impl Layout {
     pub fn length(&self, n: u32) -> f64 {
         if n + 1 >= self.count() {
             (self.duration - self.start(n)).max(0.001)
+        } else if self.cuts.is_some() {
+            self.start(n + 1) - self.start(n)
         } else {
             self.segment
+        }
+    }
+
+    /// The longest segment, for `#EXT-X-TARGETDURATION`.
+    #[must_use]
+    pub fn longest(&self) -> f64 {
+        match &self.cuts {
+            Some(_) => (0..self.count())
+                .map(|n| self.length(n))
+                .fold(0.0, f64::max),
+            None => self.segment,
         }
     }
 
     /// The segment holding source time `t`.
     #[must_use]
     pub fn index_at(&self, t: f64) -> u32 {
-        ((t.max(0.0) / self.segment).floor() as u32).min(self.count() - 1)
+        let t = t.max(0.0);
+        match &self.cuts {
+            Some(c) => (c.partition_point(|s| *s <= t).max(1) - 1) as u32,
+            None => ((t / self.segment).floor() as u32).min(self.count() - 1),
+        }
     }
 }
 
@@ -121,7 +242,7 @@ pub fn media_playlist(
 ) -> String {
     let mut s = String::with_capacity(64 * layout.count() as usize + 256);
     // A segment can run up to a frame past the grid.
-    let target = (layout.segment + 0.5).ceil() as u32;
+    let target = (layout.longest() + 0.5).ceil() as u32;
     let version = if container == SegmentContainer::Mp4 {
         7
     } else {
@@ -316,6 +437,41 @@ mod tests {
         assert_eq!(l.count(), 3);
         let l = Layout::new(10.0, None, 4.0);
         assert_eq!((l.segment, l.count()), (4.0, 3));
+    }
+
+    #[test]
+    fn keyframe_grid() {
+        let kf = [0.0, 1.71, 3.42, 5.13, 6.84, 8.509, 10.219, 20.0, 21.0, 29.8];
+        let l = Layout::keyframes(30.0, &kf, 3.0);
+        assert_eq!(
+            l.cuts.as_deref(),
+            Some(&[0.0, 3.42, 6.84, 10.219, 20.0][..])
+        );
+        assert_eq!(l.count(), 5);
+        assert!((l.length(1) - 3.42).abs() < 1e-9);
+        assert!((l.length(4) - 10.0).abs() < 1e-9);
+        assert!((l.longest() - 10.0).abs() < 1e-9);
+        assert_eq!(l.index_at(0.0), 0);
+        assert_eq!(l.index_at(3.419), 0);
+        assert_eq!(l.index_at(3.42), 1);
+        assert_eq!(l.index_at(1e9), 4);
+        let p = media_playlist(&l, SegmentContainer::Ts, None, |n| format!("{n}.ts"));
+        assert!(p.contains("#EXT-X-TARGETDURATION:11"));
+        assert!(p.contains("#EXTINF:3.420000, nodesc\n0.ts"));
+        let m = DTS_HEURISTIC + COPY_SLACK;
+        assert_eq!(l.copy_entry(0), Some((0.0, 0.0)));
+        // Segment 1 starts at 3.42: start from the keyframe before it.
+        assert_eq!(l.copy_entry(1), Some((1.71, 1.71 + m)));
+        assert_eq!(l.copy_candidates(1), vec![1.71, 0.0]);
+        assert_eq!(l.copy_entry(4), Some((10.219, 10.219 + m)));
+        assert_eq!(l.copy_candidates(4), vec![10.219, 8.509, 6.84]);
+        // Start from a keyframe with no other close after it.
+        let l = Layout::keyframes(30.0, &[0.0, 2.0, 2.6, 2.95, 6.0], 3.0);
+        assert_eq!(l.cuts.as_deref(), Some(&[0.0, 6.0][..]));
+        assert_eq!(l.copy_entry(1), Some((2.95, 2.95 + m)));
+        let l = Layout::keyframes(30.0, &[0.0, 2.0, 2.4, 2.95, 3.0], 3.0);
+        assert_eq!(l.copy_entry(1), Some((2.4, 2.4 + m)));
+        assert_eq!(Layout::new(30.0, None, 3.0).copy_entry(1), None);
     }
 
     #[test]

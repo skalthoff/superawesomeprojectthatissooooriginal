@@ -212,3 +212,227 @@ async fn fmp4_init_segment() {
     assert!((start - expected).abs() < 0.05, "{start} vs {expected}");
     tc.stop_owner("s");
 }
+
+/// A clip whose keyframes come at uneven times, as in real films.
+fn uneven_clip(dir: &Path) -> PathBuf {
+    let p = dir.join("remux.mkv");
+    let ok = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24000/1001",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=300:sample_rate=48000",
+            "-t",
+            "30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-bf",
+            "2",
+            "-x264-params",
+            "keyint=500:scenecut=0",
+            "-force_key_frames",
+            "0,1.2,2.0,3.7,4.1,6.0,6.05,8.3,10.0,11.1,13.9,16.0,17.5,20.2,22.0,24.4,27.0,28.8",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "ac3",
+        ])
+        .arg(&p)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    p
+}
+
+fn probe_lines(file: &Path, args: &[&str]) -> Vec<String> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error"])
+        .args(args)
+        .arg(file)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The first video packet's (pts, keyframe) in a TS file.
+fn first_video_packet(file: &Path) -> (f64, bool) {
+    let l = probe_lines(
+        file,
+        &[
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time,flags",
+            "-of",
+            "csv=p=0",
+            "-read_intervals",
+            "%+#1",
+        ],
+    );
+    let mut f = l[0].split(',');
+    let pts = f.next().unwrap().parse().unwrap();
+    (pts, f.next().unwrap().starts_with('K'))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remux_cuts_at_keyframes_from_any_start() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let input = uneven_clip(tmp.path());
+    let kf = jf_transcode::keyframes::matroska(&input, 0)
+        .unwrap()
+        .expect("cues");
+    // The Cues list the same keyframes ffprobe finds.
+    let probed: Vec<f64> = probe_lines(
+        &input,
+        &[
+            "-select_streams",
+            "v:0",
+            "-skip_frame",
+            "nokey",
+            "-show_entries",
+            "frame=pts_time",
+            "-of",
+            "csv=p=0",
+        ],
+    )
+    .iter()
+    .filter_map(|l| l.trim_end_matches(',').parse().ok())
+    .collect();
+    assert_eq!(kf.len(), probed.len(), "{kf:?} vs {probed:?}");
+    for (a, b) in kf.iter().zip(&probed) {
+        assert!((a - b).abs() < 0.002, "{kf:?} vs {probed:?}");
+    }
+    let start_time: f64 = probe_lines(
+        &input,
+        &["-show_entries", "format=start_time", "-of", "csv=p=0"],
+    )[0]
+    .parse()
+    .unwrap();
+
+    let layout = Layout::keyframes(30.0, &kf, 3.0);
+    let mut sp = spec(input, SegmentContainer::Ts);
+    sp.layout = layout.clone();
+    sp.video_out = VideoOut::Copy;
+    let hw = jf_transcode::detect(Path::new("ffmpeg"), &cpu_config()).await;
+    let stream = Stream::new(sp);
+    let count = layout.count();
+    eprintln!(
+        "keyframes {kf:?}\ncuts {:?}\nstart time {start_time}",
+        layout.cuts
+    );
+    assert!(count >= 7, "{:?}", layout.cuts);
+    let check = |n: u32, seg: &Path| {
+        let (pts, key) = first_video_packet(seg);
+        let base = jf_transcode::segments::TIMESTAMP_BASE - start_time;
+        let want = layout.start(n).max(kf[0]) + base;
+        assert!(key, "segment {n} starts with a keyframe");
+        assert!((pts - want).abs() < 0.01, "segment {n}: {pts} vs {want}");
+        // Nothing from the next segment.
+        if n + 1 < count {
+            let next = layout.start(n + 1) + base;
+            let last = probe_lines(
+                seg,
+                &[
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "packet=pts_time",
+                    "-of",
+                    "csv=p=0",
+                ],
+            )
+            .iter()
+            .filter_map(|l| l.trim_end_matches(',').parse::<f64>().ok())
+            .fold(0.0, f64::max);
+            assert!(
+                last < next,
+                "segment {n} runs to {last}, next starts {next}"
+            );
+        }
+    };
+    // A copy started at each of these segments (a seek) cuts the same.
+    for (i, start) in [0, 2, 4, count - 1].into_iter().enumerate() {
+        let tc = Transcoder::new(
+            "ffmpeg".into(),
+            tmp.path().join(format!("cache-{i}")),
+            hw.clone(),
+            cpu_config(),
+        );
+        for n in start..(start + 2).min(count) {
+            let seg = tc.segment(&stream, "remux", n).await.unwrap();
+            check(n, &seg);
+        }
+    }
+    // Seek ahead, then back: the second copy stops at the first's segments.
+    let tc = Transcoder::new("ffmpeg".into(), tmp.path().join("cache"), hw, cpu_config());
+    for n in [count - 2, 1, 0, 2, 3, count - 3, count - 1] {
+        let seg = tc.segment(&stream, "remux", n).await.unwrap();
+        check(n, &seg);
+    }
+    // fMP4: the header plus a segment from a seek is a playable file.
+    let mut sp = (*stream.spec).clone();
+    sp.container = SegmentContainer::Mp4;
+    let mp4 = Stream::new(sp);
+    let init = tc.init_segment(&mp4, "remux-mp4", 3).await.unwrap();
+    let seg = tc.segment(&mp4, "remux-mp4", 3).await.unwrap();
+    let mut bytes = std::fs::read(&init).unwrap();
+    bytes.extend(std::fs::read(&seg).unwrap());
+    let joined = tmp.path().join("joined.mp4");
+    std::fs::write(&joined, bytes).unwrap();
+    let (pts, key) = first_video_packet(&joined);
+    let want = layout.start(3) - start_time + jf_transcode::segments::TIMESTAMP_BASE;
+    assert!(
+        key && (pts - want).abs() < 0.01,
+        "fMP4 segment 3: {pts} vs {want}"
+    );
+    let frames = probe_lines(
+        &joined,
+        &[
+            "-select_streams",
+            "v:0",
+            "-count_frames",
+            "-show_entries",
+            "stream=nb_read_frames",
+            "-of",
+            "csv=p=0",
+        ],
+    );
+    let expected = ((layout.start(4) - layout.start(3)) * 24000.0 / 1001.0).round() as i64;
+    let got: i64 = frames[0].trim_end_matches(',').parse().unwrap();
+    assert!(
+        (got - expected).abs() <= 1,
+        "{got} frames, expected {expected}"
+    );
+    tc.stop_owner("remux-mp4");
+
+    tc.stop_owner("remux");
+    for _ in 0..50 {
+        if tc.jobs().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // The GOP files are gone.
+    let dir = tc.segment(&stream, "remux", 0).await.unwrap();
+    let leftovers: Vec<_> = std::fs::read_dir(dir.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("gop-") || n.ends_with(".joining"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}

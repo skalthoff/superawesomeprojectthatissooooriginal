@@ -429,8 +429,15 @@ pub fn build(
         );
     }
     push(&mut a, &["-noautorotate"]);
-    if t0 > 0.0 {
-        push(&mut a, &["-ss", &secs(t0)]);
+    // A copy starts at a keyframe a little before its first segment (see
+    // `Layout::copy_entry`), so the audio is there from the segment's
+    // first frame; the video before it is thrown away.
+    let seek = match spec.layout.copy_entry(start) {
+        Some((_, seek)) if encode.is_none() => seek,
+        _ => t0,
+    };
+    if seek > 0.0 {
+        push(&mut a, &["-ss", &secs(seek)]);
     }
     a.push("-i".into());
     a.push(spec.input.clone().into_os_string());
@@ -439,7 +446,15 @@ pub fn build(
     let vin = &spec.video_in;
     let mut map_video = format!("0:{}", vin.index);
     match encode {
-        None => push(&mut a, &["-c:v:0", "copy"]),
+        None => {
+            push(&mut a, &["-c:v:0", "copy"]);
+            // Apple players take HEVC in fMP4 only as `hvc1`.
+            if spec.container == SegmentContainer::Mp4
+                && crate::profile::normalize_codec(&vin.codec) == "hevc"
+            {
+                push(&mut a, &["-tag:v:0", "hvc1"]);
+            }
+        }
         Some((codec, hdr, level)) => {
             let chain = video_chain(spec, tier, tb, codec, hdr, &level, t0, ocl);
             match chain {
@@ -499,19 +514,27 @@ pub fn build(
             "-max_muxing_queue_size",
             "2048",
             "-output_ts_offset",
-            &secs(t0 + TIMESTAMP_BASE),
+            &secs(seek + TIMESTAMP_BASE),
         ],
     );
     if spec.container == SegmentContainer::Ts {
         push(&mut a, &["-muxdelay", "0", "-muxpreload", "0"]);
     }
+    // A copy is cut at every keyframe (`hls_time` 0) into GOP files,
+    // which the manager joins into the segments of the keyframe grid: the
+    // muxer's own cuts depend on where the encode started.
+    let copy = encode.is_none();
     push(
         &mut a,
         &[
             "-f",
             "hls",
             "-hls_time",
-            &secs(spec.layout.segment),
+            &if copy {
+                "0".to_owned()
+            } else {
+                secs(spec.layout.segment)
+            },
             "-hls_list_size",
             "0",
             "-hls_playlist_type",
@@ -519,7 +542,7 @@ pub fn build(
             "-hls_flags",
             "temp_file",
             "-start_number",
-            &start.to_string(),
+            &if copy { 0 } else { start }.to_string(),
         ],
     );
     match spec.container {
@@ -537,9 +560,24 @@ pub fn build(
         ),
     }
     a.push("-hls_segment_filename".into());
-    a.push(out_dir.join(format!("%d.{ext}")).into_os_string());
+    if copy {
+        a.push(
+            gop_dir(out_dir, start)
+                .join(format!("%d.{ext}"))
+                .into_os_string(),
+        );
+    } else {
+        a.push(out_dir.join(format!("%d.{ext}")).into_os_string());
+    }
     a.push(out_dir.join(format!("job-{start}.m3u8")).into_os_string());
     a
+}
+
+/// Where a copy started at segment `start` writes its GOP files (its
+/// playlist is `job-{start}.m3u8` beside the segments, as for encodes).
+#[must_use]
+pub fn gop_dir(out_dir: &Path, start: u32) -> PathBuf {
+    out_dir.join(format!("gop-{start}"))
 }
 
 enum Chain {
@@ -771,7 +809,12 @@ fn encoder_args(
         let g = frames.to_string();
         push(a, &["-g:v:0", &g, "-keyint_min:v:0", &g]);
     }
-    if hdr == HdrHandling::Keep {
+    if tier == Tier::Gpu(Accel::Vaapi) {
+        // Output colour options make ffmpeg add a software conversion after
+        // scale_vaapi, which can't take VA-API frames ("Impossible to
+        // convert between the formats"). The frames keep the source's
+        // colour description, and the encoder writes it from them.
+    } else if hdr == HdrHandling::Keep {
         push(a, &hdr_tags(vin));
     } else {
         push(a, &SDR_TAGS);
@@ -976,6 +1019,29 @@ mod tests {
         assert!(a.contains(
             "format=nv12:out_range=tv:extra_hw_frames=24,hwmap=derive_device=qsv:mode=write:reverse=1:extra_hw_frames=16,format=qsv"
         ), "{a}");
+    }
+
+    #[test]
+    fn full_vaapi_has_no_output_colour_options() {
+        let mut t = tb(None);
+        t.qsv_map = None;
+        let a = joined(&build(
+            &spec(),
+            Tier::Gpu(Accel::Vaapi),
+            &t,
+            0,
+            Path::new("/c"),
+        ));
+        assert!(a.contains("scale_vaapi="), "{a}");
+        assert!(!a.contains("-color_primaries"), "{a}");
+        let a = joined(&build(
+            &spec(),
+            Tier::CpuDecode(Accel::Qsv),
+            &t,
+            0,
+            Path::new("/c"),
+        ));
+        assert!(a.contains("-color_primaries"), "{a}");
     }
 
     #[test]

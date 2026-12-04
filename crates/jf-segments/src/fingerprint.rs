@@ -87,6 +87,46 @@ impl Fingerprinter {
         {
             return Ok(from_bytes(&bytes));
         }
+        // Some audio tracks don't decode (damaged or unusual E-AC-3, for
+        // one): try the file's next audio tracks before giving up.
+        let mut first_error = None;
+        let mut out = None;
+        for track in 0..3 {
+            let o = self.run(media, w, track).await?;
+            if o.status.success() {
+                out = Some(o);
+                break;
+            }
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+            let no_track = err.contains("matches no streams");
+            if first_error.is_none() && !no_track {
+                first_error = Some(err);
+            }
+            if no_track {
+                break;
+            }
+        }
+        let Some(out) = out else {
+            // Only the last line: the rest is ffmpeg's decoder chatter.
+            let err = first_error.unwrap_or_default();
+            let last = err.lines().last().unwrap_or_default().to_owned();
+            return Err(FingerprintError::Ffmpeg(last));
+        };
+        if let Some(p) = &cached {
+            if let Some(dir) = p.parent() {
+                let _ = tokio::fs::create_dir_all(dir).await;
+            }
+            let _ = tokio::fs::write(p, &out.stdout).await;
+        }
+        Ok(from_bytes(&out.stdout))
+    }
+
+    async fn run(
+        &self,
+        media: &Path,
+        w: Window,
+        track: u32,
+    ) -> Result<std::process::Output, FingerprintError> {
         let mut cmd = if self.nice {
             let mut c = tokio::process::Command::new("nice");
             c.args(["-n", "19"]).arg(&self.ffmpeg);
@@ -101,7 +141,7 @@ impl Fingerprinter {
             .arg(media)
             .args([
                 "-map",
-                "0:a:0",
+                &format!("0:a:{track}"),
                 "-ac",
                 "2",
                 "-f",
@@ -111,21 +151,9 @@ impl Fingerprinter {
                 "-",
             ])
             .kill_on_drop(true);
-        let out = tokio::time::timeout(Duration::from_secs(600), cmd.output())
+        Ok(tokio::time::timeout(Duration::from_secs(600), cmd.output())
             .await
-            .map_err(|_| FingerprintError::Timeout)??;
-        if !out.status.success() {
-            return Err(FingerprintError::Ffmpeg(
-                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-            ));
-        }
-        if let Some(p) = &cached {
-            if let Some(dir) = p.parent() {
-                let _ = tokio::fs::create_dir_all(dir).await;
-            }
-            let _ = tokio::fs::write(p, &out.stdout).await;
-        }
-        Ok(from_bytes(&out.stdout))
+            .map_err(|_| FingerprintError::Timeout)??)
     }
 }
 

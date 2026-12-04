@@ -18,7 +18,7 @@ use axum::routing::{delete, get};
 use jf_core::id::JfId;
 use jf_core::media::MediaInfo;
 use jf_transcode::plan::{self, StreamParams};
-use jf_transcode::segments::{self, SubtitleRendition};
+use jf_transcode::segments::{self, Layout, SubtitleRendition};
 use jf_transcode::{Stream, TranscodeError};
 
 use crate::auth::Authed;
@@ -43,11 +43,23 @@ struct Source {
     info: MediaInfo,
     item: jf_db::Item,
     target: jf_transcode::decision::Target,
+    /// The segment grid: keyframes for a remux, fixed for an encode.
+    layout: Layout,
 }
 
-/// Remux (video copy) needs a keyframe index, which isn't built yet;
-/// until then copied streams are encoded.
-const COPY_READY: bool = false;
+/// Can `info`'s video be remuxed? Copied video is cut at the source's
+/// keyframes, so it needs the file's keyframe index (Matroska Cues);
+/// without one the video is encoded.
+pub async fn keyframes(
+    s: &AppState,
+    path: &std::path::Path,
+    info: &MediaInfo,
+) -> Option<std::sync::Arc<[f64]>> {
+    let video = jf_transcode::decision::main_video(info)?;
+    s.transcoder
+        .keyframes(path, info.container.as_deref(), video.index)
+        .await
+}
 
 async fn source(s: &AppState, auth: &Authed, id: JfId, q: &Q) -> ApiResult<Source> {
     let v = viewer(auth, None)?;
@@ -74,13 +86,21 @@ async fn source(s: &AppState, auth: &Authed, id: JfId, q: &Q) -> ApiResult<Sourc
         return Err(ApiError::BadRequest("no video stream".into()));
     }
     let params = StreamParams::from_query(|n| q.str(n).map(str::to_owned));
-    let target = params.target(&info, s.transcoder.hardware().encoders, COPY_READY);
+    let kf = keyframes(s, &path, &info).await;
+    let target = params.target(&info, s.transcoder.hardware().encoders, kf.is_some());
+    let layout = plan::layout_for(
+        &target,
+        &info,
+        kf.as_deref(),
+        s.config.transcoding.segment_seconds,
+    );
     Ok(Source {
         id: item.id,
         path,
         info,
         item,
         target,
+        layout,
     })
 }
 
@@ -135,7 +155,7 @@ async fn master(
             .find(|st| st.kind == "Subtitle" && st.index == idx);
         if let Some(st) = stream {
             let token = auth.client.token.clone().unwrap_or_default();
-            let seg = plan::layout(&src.info, s.config.transcoding.segment_seconds).segment;
+            let seg = src.layout.segment;
             subs.push(SubtitleRendition {
                 name: st
                     .display_title
@@ -157,11 +177,10 @@ async fn master(
 }
 
 /// The playlist of one level, with segment URLs relative to `prefix`.
-fn level_playlist(s: &AppState, src: &Source, prefix: &str, raw: &str) -> String {
-    let layout = plan::layout(&src.info, s.config.transcoding.segment_seconds);
+fn level_playlist(src: &Source, prefix: &str, raw: &str) -> String {
     let ext = src.target.container.extension();
     segments::media_playlist(
-        &layout,
+        &src.layout,
         src.target.container,
         Some(&format!("{prefix}init.mp4?{raw}")),
         |n| format!("{prefix}{n}.{ext}?{raw}"),
@@ -179,7 +198,7 @@ async fn single_level(
 ) -> ApiResult<Response> {
     let src = source(&s, &auth, id, &q).await?;
     let raw = raw.unwrap_or_default();
-    Ok(playlist(level_playlist(&s, &src, "hls1/0/", &raw)))
+    Ok(playlist(level_playlist(&src, "hls1/0/", &raw)))
 }
 
 async fn level_file(
@@ -195,9 +214,9 @@ async fn level_file(
     let level_index: usize = level.parse().map_err(|_| ApiError::NotFound)?;
     let lvl = *levels.get(level_index).ok_or(ApiError::NotFound)?;
     if file.eq_ignore_ascii_case("main.m3u8") {
-        return Ok(playlist(level_playlist(&s, &src, "", &raw)));
+        return Ok(playlist(level_playlist(&src, "", &raw)));
     }
-    let layout = plan::layout(&src.info, s.config.transcoding.segment_seconds);
+    let layout = src.layout.clone();
     let external = external_streams(&src.item).await;
     let fonts = if src.target.burn_subtitle_index.is_some() {
         jf_subtitles::fonts::fonts_dir(
@@ -217,7 +236,7 @@ async fn level_file(
         &src.info,
         &src.target,
         lvl,
-        layout,
+        layout.clone(),
         &external,
         fonts,
     );
@@ -342,7 +361,9 @@ pub struct SourcePlan {
 }
 
 /// Decide how a client plays `info`, and build the transcoding URL.
+/// `remuxable`: the file has a keyframe index, so its video can be copied.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn plan_source(
     s: &AppState,
     ask: &PlaybackAsk,
@@ -351,6 +372,7 @@ pub fn plan_source(
     token: &str,
     play_session: &str,
     device_id: Option<&str>,
+    remuxable: bool,
 ) -> SourcePlan {
     use jf_transcode::decision::{PlayMethod, SubtitleDelivery};
     // No profile, or one that says nothing about containers and codecs
@@ -380,7 +402,7 @@ pub fn plan_source(
     };
     let params = StreamParams::from_target(&target, info);
     // What the segment requests will actually do with these parameters.
-    let effective = params.target(info, encoders, COPY_READY);
+    let effective = params.target(info, encoders, remuxable);
     let copied = matches!(effective.video, jf_transcode::decision::VideoTarget::Copy);
     let subtitle_hls = d.subtitle == Some(SubtitleDelivery::Hls);
     let mut url = format!(
