@@ -1,5 +1,6 @@
 pub(crate) mod admin;
 mod audio;
+mod backup;
 mod branding;
 mod collections;
 mod dashboard;
@@ -27,6 +28,7 @@ mod socket;
 mod startup;
 pub(crate) mod subtitles;
 mod system;
+mod trickplay;
 mod usage_stats;
 mod user_admin;
 pub(crate) mod users;
@@ -58,6 +60,8 @@ pub fn router() -> Router<AppState> {
         .merge(audio::router())
         .merge(subtitles::router())
         .merge(media_segments::router())
+        .merge(trickplay::router())
+        .merge(backup::router())
         .merge(socket::router())
         .merge(collections::router())
         .merge(names::router())
