@@ -606,14 +606,21 @@ pub fn decide(
         {
             AudioTarget::Copy
         } else {
-            let mut usable = tp_audio
+            let usable = tp_audio
                 .split(',')
                 .filter_map(AudioCodec::parse)
                 .filter(|c| c.fits(container_out));
             let first = usable.clone().next();
-            // Opus holds up far better than AAC at low rates.
+            // Opus holds up far better than AAC at low rates; lossless
+            // can't be squeezed, so it's passed over.
             let codec = if low {
-                usable.find(|c| *c == AudioCodec::Opus).or(first)
+                let lossy: Vec<AudioCodec> = usable.filter(|c| *c != AudioCodec::Flac).collect();
+                lossy
+                    .iter()
+                    .copied()
+                    .find(|c| *c == AudioCodec::Opus)
+                    .or_else(|| lossy.first().copied())
+                    .or(Some(AudioCodec::Aac))
             } else {
                 first
             }
@@ -867,6 +874,16 @@ mod tests {
                 channels: 6,
                 ..
             }) | Some(AudioTarget::Copy)
+        ));
+        // FLAC is never picked for a thin connection.
+        let mut flac = p.clone();
+        flac.transcoding_profiles[0].audio_codec = "flac,aac".into();
+        assert!(matches!(
+            at_with(&flac, 720_000).audio,
+            Some(AudioTarget::Encode {
+                codec: AudioCodec::Aac,
+                ..
+            })
         ));
         // A client without Opus gets stereo AAC at a low rate.
         let mut p = p.clone();
