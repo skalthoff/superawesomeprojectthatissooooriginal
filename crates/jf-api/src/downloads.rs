@@ -299,7 +299,7 @@ impl Downloads {
                     ..
                 }) = st.jobs.get_mut(&key)
                 {
-                    *done = secs;
+                    *done = done.max(secs);
                 }
             };
             let result = self
