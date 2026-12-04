@@ -19,7 +19,9 @@ use jf_transcode::Hardware;
 use jf_transcode::command::CpuTonemap;
 use tokio::process::Command;
 
-use crate::{item_dir, set_dir, set_name};
+#[cfg(test)]
+use crate::set_dir;
+use crate::{item_dir, set_name};
 
 /// Where a video's tiles came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,9 +150,9 @@ impl Generator {
             let Some(set) = read_set(&from, width, &self.cfg, c.run_time_ticks) else {
                 continue;
             };
-            if from != ours
-                && let Err(e) = copy_set(&from, &ours, &self.root, c.id).await
-            {
+            let beside = from == crate::media_dir(&c.path).join(&name);
+            let keep = from == ours || (beside && c.save_with_media);
+            if !keep && let Err(e) = copy_set(&from, &ours, &self.root, c.id).await {
                 tracing::warn!(from = %from.display(), error = %e, "copying trickplay tiles");
                 continue;
             }
@@ -226,16 +228,26 @@ impl Generator {
             if count_jpegs(&tiles) as i64 != crate::tile_count(&set) {
                 return Err("ffmpeg made the wrong number of tiles".to_owned());
             }
-            let dest = set_dir(&self.root, c.id, w, set.tile_width, set.tile_height);
-            let _ = tokio::fs::remove_dir_all(&dest).await;
-            if let Some(p) = dest.parent() {
-                tokio::fs::create_dir_all(p)
-                    .await
-                    .map_err(|e| format!("creating {}: {e}", p.display()))?;
+            let name = set_name(w, set.tile_width, set.tile_height);
+            let ours = item_dir(&self.root, c.id).join(&name);
+            if c.save_with_media {
+                let beside = crate::media_dir(&c.path).join(&name);
+                match crate::place_set(&tiles, &beside).await {
+                    Ok(()) => {
+                        // Served from beside the media now.
+                        let _ = tokio::fs::remove_dir_all(&ours).await;
+                        return Ok((set, gpu));
+                    }
+                    Err(e) => tracing::warn!(
+                        dir = %beside.display(),
+                        error = %e,
+                        "can't save trickplay beside the media; keeping it in the data folder"
+                    ),
+                }
             }
-            tokio::fs::rename(&tiles, &dest)
+            crate::place_set(&tiles, &ours)
                 .await
-                .map_err(|e| format!("moving tiles to {}: {e}", dest.display()))?;
+                .map_err(|e| format!("moving tiles to {}: {e}", ours.display()))?;
             Ok((set, gpu))
         }
         .await;
@@ -667,6 +679,7 @@ mod tests {
             run_time_ticks: 95 * 10_000_000,
             media_info: Some(serde_json::to_value(&probe).unwrap()),
             changed: false,
+            save_with_media: false,
         };
         let (sets, how) = g.run(&c).await.unwrap();
         assert_eq!(how, Thumbs::Made { gpu: false });

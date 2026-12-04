@@ -397,6 +397,25 @@ fn trickplay_task_id() -> &'static str {
     ID.get_or_init(|| JfId::for_item("", "TrickplayImagesTask", false).to_n())
 }
 
+/// The task that moves tile sets to where their library keeps them.
+fn trickplay_move_task_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| JfId::for_item("", "TrickplayMoveImagesTask", false).to_n())
+}
+
+fn trickplay_move_task(s: &AppState) -> Value {
+    json!({
+        "Name": "Migrate Trickplay Image Location",
+        "State": if s.trickplay.moving() { "Running" } else { "Idle" },
+        "Id": trickplay_move_task_id(),
+        "Key": "MoveTrickplayImages",
+        "Category": "Library",
+        "Description": "Move trickplay files according to the library settings.",
+        "IsHidden": false,
+        "Triggers": [],
+    })
+}
+
 fn scan_task(s: &AppState) -> Value {
     let running = s.refresher.any_running();
     json!({
@@ -431,7 +450,7 @@ fn trickplay_task(s: &AppState) -> Value {
 
 /// The tasks the dashboard can run here.
 pub(crate) fn task_list(s: &AppState) -> Value {
-    json!([scan_task(s), trickplay_task(s)])
+    json!([scan_task(s), trickplay_task(s), trickplay_move_task(s)])
 }
 
 async fn tasks(State(s): State<AppState>, _: Admin) -> Json<Value> {
@@ -447,6 +466,8 @@ async fn task(
         Ok(Json(scan_task(&s)))
     } else if id == trickplay_task_id() {
         Ok(Json(trickplay_task(&s)))
+    } else if id == trickplay_move_task_id() {
+        Ok(Json(trickplay_move_task(&s)))
     } else {
         Err(ApiError::NotFound)
     }
@@ -464,6 +485,13 @@ async fn run_task(
         });
     } else if id == trickplay_task_id() {
         s.trickplay.trigger();
+    } else if id == trickplay_move_task_id() {
+        let w = s.trickplay.clone();
+        tokio::spawn(async move {
+            if let Err(e) = w.move_pass().await {
+                tracing::warn!(error = %e, "moving trickplay tiles failed");
+            }
+        });
     } else {
         return Err(ApiError::NotFound);
     }
@@ -477,7 +505,7 @@ async fn stop_task(
 ) -> ApiResult<StatusCode> {
     if id == trickplay_task_id() {
         s.trickplay.stop();
-    } else if id != scan_task_id() {
+    } else if id != scan_task_id() && id != trickplay_move_task_id() {
         return Err(ApiError::NotFound);
     }
     // A scan finishes its current library; there's no cancel yet.

@@ -50,6 +50,17 @@ fn folder_info(state: &AppState, l: &LibraryRecord) -> Value {
         options = json!({});
     }
     options["PathInfos"] = l.paths.iter().map(|p| json!({ "Path": p })).collect();
+    // Trickplay switches not set on the library follow the server's.
+    let on = state.config.trickplay.enabled;
+    for (key, default) in [
+        ("EnableTrickplayImageExtraction", on),
+        ("ExtractTrickplayImagesDuringLibraryScan", on),
+        ("SaveTrickplayWithMedia", false),
+    ] {
+        if options.get(key).is_none_or(Value::is_null) {
+            options[key] = default.into();
+        }
+    }
     let running = state.refresher.is_running(l.id);
     json!({
         "Name": l.name,
@@ -246,6 +257,23 @@ async fn update_options(
         o.remove("PathInfos");
     }
     s.db.update_library_options(lib.id, &options).await?;
+    // Trickplay switched on: make tiles now. Kept beside the media or not:
+    // move the existing ones.
+    let flag = |o: &Value, k: &str| o.get(k).and_then(Value::as_bool);
+    let on = s.config.trickplay.enabled;
+    let enabled = |o: &Value| flag(o, "EnableTrickplayImageExtraction").unwrap_or(on);
+    let beside = |o: &Value| flag(o, "SaveTrickplayWithMedia").unwrap_or(false);
+    if enabled(&options) && !enabled(&lib.options) {
+        s.trickplay.trigger();
+    }
+    if beside(&options) != beside(&lib.options) {
+        let w = s.trickplay.clone();
+        tokio::spawn(async move {
+            if let Err(e) = w.move_pass().await {
+                tracing::warn!(error = %e, "moving trickplay tiles failed");
+            }
+        });
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -268,6 +296,14 @@ async fn refresh_item(
     q: Q,
 ) -> ApiResult<StatusCode> {
     let item = s.db.item(id).await?.ok_or(ApiError::NotFound)?;
+    // "Replace existing trickplay images": made again by the background
+    // job, for this video or every video under it.
+    if q.bool("RegenerateTrickplay").unwrap_or(false) {
+        let n = s.db.regenerate_trickplay(item.id).await?;
+        if n > 0 {
+            s.trickplay.trigger();
+        }
+    }
     if item.kind == jf_core::item::ItemKind::CollectionFolder {
         spawn_refresh(&s, item.id);
         return Ok(StatusCode::NO_CONTENT);
