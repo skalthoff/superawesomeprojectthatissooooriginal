@@ -39,6 +39,9 @@ pub struct PlaybackRequest {
     /// The user's own resolution cap (picture height), whatever the
     /// client could play.
     pub max_height: Option<i32>,
+    /// The client's player ignores mp4 edit lists (Firefox): copied video
+    /// with B-frames in fMP4 would show late there.
+    pub ignores_edit_lists: bool,
 }
 
 impl Default for PlaybackRequest {
@@ -55,6 +58,7 @@ impl Default for PlaybackRequest {
             allow_audio_stream_copy: true,
             always_burn_in_when_transcoding: false,
             max_height: None,
+            ignores_edit_lists: false,
         }
     }
 }
@@ -467,7 +471,7 @@ pub fn decide(
     // ---- Direct stream or transcode ----
     let tp = transcoding_profile(p);
     let tp_video = tp.map_or("h264", |t| t.video_codec.as_str());
-    let tp_audio = tp.map_or("aac", |t| t.audio_codec.as_str());
+    let mut tp_audio = tp.map_or("aac", |t| t.audio_codec.as_str());
     let mut container_out = match tp.map(|t| t.container.to_ascii_lowercase()) {
         Some(c) if c == "mp4" || c == "fmp4" => SegmentContainer::Mp4,
         _ => SegmentContainer::Ts,
@@ -492,8 +496,12 @@ pub fn decide(
     let video_reason = reasons.iter().any(|r| r.is_video());
     let copy_codec_ok = list_allows(tp_video, video_codec.as_deref())
         && video_codec.as_deref().is_some_and(|c| {
-            // HEVC and AV1 only travel in fMP4 segments.
-            c == "h264" || container_out == SegmentContainer::Mp4
+            // HEVC and AV1 only travel in fMP4 segments. Copied HEVC
+            // has B-frames, which fMP4 can only line up through an edit
+            // list: players that ignore those get an encode instead.
+            c == "h264"
+                || (container_out == SegmentContainer::Mp4
+                    && !(c == "hevc" && req.ignores_edit_lists))
         });
     let can_copy_video = req.enable_direct_stream
         && req.allow_video_stream_copy
@@ -504,6 +512,23 @@ pub fn decide(
         && copy_codec_ok
         && !video.is_some_and(|v| v.is_interlaced);
 
+    // Copied H.264 goes in TS segments when the client takes them: its
+    // B-frames need an edit list in fMP4, which MSE players may ignore
+    // (the picture then runs behind the sound); TS carries the real
+    // timestamps.
+    if can_copy_video
+        && video_codec.as_deref() == Some("h264")
+        && container_out == SegmentContainer::Mp4
+        && let Some(ts) = p.transcoding_profiles.iter().find(|t| {
+            t.kind.eq_ignore_ascii_case("Video")
+                && t.protocol.eq_ignore_ascii_case("hls")
+                && t.container.eq_ignore_ascii_case("ts")
+                && list_allows(&t.video_codec, Some("h264"))
+        })
+    {
+        container_out = SegmentContainer::Ts;
+        tp_audio = ts.audio_codec.as_str();
+    }
     let video_target = if can_copy_video {
         VideoTarget::Copy
     } else {
@@ -816,6 +841,57 @@ mod tests {
             EncoderSupport::CPU,
         );
         assert_eq!(d.method, PlayMethod::DirectPlay);
+    }
+
+    #[test]
+    fn copies_avoid_fmp4_edit_lists() {
+        // Jellyfin Web on Firefox: fMP4 first, then TS.
+        let p: DeviceProfile = serde_json::from_str(
+            r#"{"TranscodingProfiles":[
+                {"Container":"mp4","Type":"Video","Protocol":"hls","VideoCodec":"av1,hevc,h264","AudioCodec":"aac,opus,flac"},
+                {"Container":"ts","Type":"Video","Protocol":"hls","VideoCodec":"h264","AudioCodec":"aac,mp3"}]}"#,
+        )
+        .unwrap();
+        let mut req = PlaybackRequest {
+            ignores_edit_lists: true,
+            ..PlaybackRequest::default()
+        };
+        let gpu = EncoderSupport {
+            hevc: true,
+            av1: true,
+            ten_bit: true,
+            av1_ten_bit: true,
+            prefer_av1: false,
+        };
+        // H.264 is copied into TS, its audio made to fit.
+        let t = decide(&movie("mkv", "h264", "flac"), &p, &req, gpu)
+            .target
+            .unwrap();
+        assert_eq!(
+            (t.video, t.container),
+            (VideoTarget::Copy, SegmentContainer::Ts)
+        );
+        assert!(matches!(
+            t.audio,
+            Some(AudioTarget::Encode {
+                codec: AudioCodec::Aac,
+                ..
+            })
+        ));
+        // HEVC is encoded for a player that ignores edit lists...
+        let t = decide(&movie("mkv", "hevc", "aac"), &p, &req, gpu)
+            .target
+            .unwrap();
+        assert!(matches!(t.video, VideoTarget::Encode { .. }));
+        // ...and copied into fMP4 for the others.
+        req.ignores_edit_lists = false;
+        let t = decide(&movie("mkv", "hevc", "aac"), &p, &req, gpu)
+            .target
+            .unwrap();
+        assert_eq!(
+            (t.video, t.container),
+            (VideoTarget::Copy, SegmentContainer::Mp4)
+        );
     }
 
     #[test]
