@@ -32,6 +32,7 @@ mod trickplay;
 mod usage_stats;
 mod user_admin;
 pub(crate) mod users;
+mod versions;
 
 use axum::Router;
 use axum::http::StatusCode;
@@ -56,6 +57,7 @@ pub fn router() -> Router<AppState> {
         .merge(sessions::router())
         .merge(images::router())
         .merge(playback::router())
+        .merge(versions::router())
         .merge(hls::router())
         .merge(audio::router())
         .merge(subtitles::router())

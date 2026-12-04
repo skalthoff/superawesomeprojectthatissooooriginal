@@ -294,8 +294,8 @@ fn print_report(label: &str, r: &Report) {
         r.user_data_dropped
     );
     println!(
-        "display preferences: {}, media segments: {}, Playback Reporting events: {}",
-        r.display_preferences, r.segments, r.play_events
+        "display preferences: {}, media segments: {}, Playback Reporting events: {}, merged versions: {}",
+        r.display_preferences, r.segments, r.play_events, r.merged_versions
     );
 }
 

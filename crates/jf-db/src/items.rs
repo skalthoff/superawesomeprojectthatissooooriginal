@@ -716,6 +716,57 @@ impl Db {
         Ok(rows.into_iter().map(Item::from).collect())
     }
 
+    /// `MergeVersions`: make `alternates` (and their own alternates)
+    /// versions of `primary`, kept across rescans.
+    pub async fn merge_versions(&self, primary: JfId, alternates: &[JfId]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let p = primary.to_n();
+        // The primary is nobody's alternate any more.
+        sqlx::query("UPDATE items SET primary_version_id = NULL WHERE id = ?")
+            .bind(&p)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM version_links WHERE alt_id = ?")
+            .bind(&p)
+            .execute(&mut *tx)
+            .await?;
+        for alt in alternates.iter().filter(|a| **a != primary) {
+            let a = alt.to_n();
+            // Its alternates move along with it.
+            for q in [
+                "UPDATE items SET primary_version_id = ?1 WHERE primary_version_id = ?2 OR id = ?2",
+                "UPDATE version_links SET primary_id = ?1 WHERE primary_id = ?2",
+                "INSERT INTO version_links (alt_id, primary_id) VALUES (?2, ?1)
+                 ON CONFLICT(alt_id) DO UPDATE SET primary_id = excluded.primary_id",
+            ] {
+                sqlx::query(q).bind(&p).bind(&a).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// `DELETE /Videos/{id}/AlternateSources`: undo merges into `primary`.
+    /// Versions grouped by their file names come back on the next scan,
+    /// as upstream's local alternate versions do.
+    pub async fn split_versions(&self, primary: JfId) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let p = primary.to_n();
+        sqlx::query(
+            "UPDATE items SET primary_version_id = NULL
+             WHERE id IN (SELECT alt_id FROM version_links WHERE primary_id = ?)",
+        )
+        .bind(&p)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM version_links WHERE primary_id = ?")
+            .bind(&p)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Alternate versions of an item.
     pub async fn alternate_versions(&self, primary: JfId) -> Result<Vec<Item>> {
         let rows: Vec<ItemRow> = sqlx::query_as(&format!(
