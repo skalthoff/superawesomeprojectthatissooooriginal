@@ -26,6 +26,33 @@ note = "output hint; safe to ignore"
 status = "dropped"
 note = "output hint; safe to ignore"
 
+# Things 12.4 accepts but never acts on (checked against DtoService,
+# UserViewManager and the controllers), so there is nothing to build.
+[item."ItemFields.DateLastSaved"]
+status = "dropped"
+note = "12.4's DtoService never fills it"
+[item."ItemFields.DateLastRefreshed"]
+status = "dropped"
+note = "12.4's DtoService never fills it"
+[item."ItemFields.ExtraIds"]
+status = "dropped"
+note = "12.4's DtoService never fills it"
+[item."ItemFields.SeasonUserData"]
+status = "dropped"
+note = "12.4's DtoService never fills it"
+[item."ItemFields.RefreshState"]
+status = "dropped"
+note = "12.4's DtoService never fills it"
+[item."ItemFields.ChannelImage"]
+status = "dropped"
+note = "Live TV channels only"
+[item."ItemFields.ChannelInfo"]
+status = "dropped"
+note = "Live TV channels only"
+[item."UserConfiguration.DisplayCollectionsView"]
+status = "dropped"
+note = "stored by 12.4 but no server code reads it"
+
 # "UserDeleted" is also an activity log type (jf-api/src/activity.rs), which
 # the literal check can't tell from the socket message; that isn't sent yet.
 [item."SessionMessageType.UserDeleted"]

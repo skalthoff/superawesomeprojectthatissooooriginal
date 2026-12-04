@@ -1,5 +1,7 @@
 //! Reading library items.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, NaiveDate, Utc};
 use jf_core::id::JfId;
 use jf_core::item::ItemKind;
@@ -202,6 +204,17 @@ pub enum ItemSort {
     AlbumArtist,
     /// The first artist.
     Artist,
+    /// Episodes in broadcast order: by air date, then season and number.
+    AiredEpisodeOrder,
+    /// A series' air time of day.
+    AirTime,
+    /// When the user last played anything in the series.
+    SeriesDatePlayed,
+    /// Favourites and liked items together.
+    IsFavoriteOrLiked,
+    VideoBitRate,
+    /// When a program starts: the premiere date for library items.
+    StartDate,
 }
 
 impl ItemSort {
@@ -225,6 +238,14 @@ impl ItemSort {
             "album" => Self::Album,
             "albumartist" => Self::AlbumArtist,
             "artist" => Self::Artist,
+            "airedepisodeorder" => Self::AiredEpisodeOrder,
+            "airtime" => Self::AirTime,
+            "seriesdateplayed" => Self::SeriesDatePlayed,
+            "isfavoriteorliked" => Self::IsFavoriteOrLiked,
+            "videobitrate" => Self::VideoBitRate,
+            "startdate" => Self::StartDate,
+            // Upstream's "Default" leaves the order to the query: by name.
+            "default" => Self::SortName,
             _ => return None,
         })
     }
@@ -247,6 +268,17 @@ impl ItemSort {
             Self::Album => "lower(json_extract(i.metadata, '$.Album'))",
             Self::AlbumArtist => "lower(json_extract(i.metadata, '$.AlbumArtists[0]'))",
             Self::Artist => "lower(json_extract(i.metadata, '$.Artists[0]'))",
+            Self::AiredEpisodeOrder => "i.index_number",
+            Self::AirTime => "json_extract(i.metadata, '$.AirTime')",
+            Self::SeriesDatePlayed => "u.last_played_at",
+            Self::IsFavoriteOrLiked => {
+                "(COALESCE(u.is_favorite, 0) = 1 OR COALESCE(u.rating, 0) >= 6.5)"
+            }
+            Self::VideoBitRate => {
+                "COALESCE(json_extract(i.media_info, '$.Bitrate'), \
+                 i.size * 80000000 / NULLIF(i.run_time_ticks, 0))"
+            }
+            Self::StartDate => "i.premiere_date",
         }
     }
 }
@@ -307,7 +339,94 @@ pub struct ItemQuery {
     pub sort: Vec<(ItemSort, bool)>,
     pub start_index: u32,
     pub limit: Option<u32>,
+    /// Leave these out.
+    pub exclude_ids: Vec<JfId>,
+    /// Items linked to any of these music genre items.
+    pub genre_item_ids: Vec<JfId>,
+    /// With `people`: only people credited in these roles.
+    pub person_types: Vec<String>,
+    /// Leave out items with any of these as an artist or album artist.
+    pub exclude_artist_ids: Vec<JfId>,
+    /// Tracks of albums with these names (case-insensitive).
+    pub album_names: Vec<String>,
+    pub min_community_rating: Option<f64>,
+    pub min_critic_rating: Option<f64>,
+    pub min_premiere_date: Option<NaiveDate>,
+    pub max_premiere_date: Option<NaiveDate>,
+    /// Only items saved (scanned, edited, refreshed) at or after this.
+    pub min_date_last_saved: Option<DateTime<Utc>>,
+    pub has_overview: Option<bool>,
+    pub has_official_rating: Option<bool>,
+    /// Provider ids (`Imdb`, `Tmdb`, `Tvdb`) the item must have or lack.
+    pub has_provider_ids: Vec<(String, bool)>,
+    /// Extras of these kinds the item must have or lack.
+    pub has_extras: Vec<(ExtraFilter, bool)>,
+    pub has_subtitles: Option<bool>,
+    /// Items with an audio track in any of these languages.
+    pub audio_languages: Vec<String>,
+    /// Items with a subtitle track in any of these languages.
+    pub subtitle_languages: Vec<String>,
+    /// Items with an image of any of these types.
+    pub image_types: Vec<String>,
+    /// `VideoFile`, `Dvd`, `BluRay`, `Iso`.
+    pub video_types: Vec<String>,
+    /// SD (`Some(false)`), HD (`Some(true)`) and 4K picks, OR-ed together
+    /// as upstream does.
+    pub is_hd: Option<bool>,
+    pub is_4k: Option<bool>,
+    pub min_width: Option<i32>,
+    pub min_height: Option<i32>,
+    pub max_width: Option<i32>,
+    pub max_height: Option<i32>,
+    pub is_3d: Option<bool>,
+    /// Items with every field locked.
+    pub is_locked: Option<bool>,
+    /// Only virtual (missing) items.
+    pub only_virtual: bool,
+    /// Premiere date in the future.
+    pub is_unaired: Option<bool>,
+    /// Series status (`Continuing`, `Ended`, `Unreleased`).
+    pub series_statuses: Vec<String>,
+    /// Items tagged with any of these, and none of `exclude_tags`.
+    pub tags: Vec<String>,
+    pub exclude_tags: Vec<String>,
+    /// Movies only (`true`) or no movies (`false`).
+    pub is_movie: Option<bool>,
+    /// Matches nothing (filters for things this server never has).
+    pub none: bool,
+    /// Rated at least 6.5 (`Likes`) or below it (`Dislikes`).
+    pub is_liked: Option<bool>,
+    /// Favourite or liked.
+    pub is_favorite_or_liked: bool,
+    /// Leave out items whose own or series' official rating is one of
+    /// these (outside the asked-for parental range).
+    pub rating_not_in: Vec<String>,
+    /// Only items whose own or series' rating is one of these.
+    pub rating_in: Option<Vec<String>>,
+    /// Season 0 only, or never.
+    pub is_special_season: Option<bool>,
+    /// Show box sets in place of the movies and series they hold.
+    pub collapse_box_sets: bool,
 }
+
+/// Kinds of extras for `HasTrailer`, `HasThemeSong` and the like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtraFilter {
+    Trailer,
+    ThemeSong,
+    ThemeVideo,
+    /// Anything but trailers and theme media.
+    SpecialFeature,
+}
+
+/// The first video stream's width and height, from the probe result.
+const VIDEO_WIDTH: &str = "(SELECT json_extract(s.value, '$.Width') FROM json_each(i.media_info, '$.Streams') s \
+     WHERE json_extract(s.value, '$.Type') = 'Video' LIMIT 1)";
+const VIDEO_HEIGHT: &str = "(SELECT json_extract(s.value, '$.Height') FROM json_each(i.media_info, '$.Streams') s \
+     WHERE json_extract(s.value, '$.Type') = 'Video' LIMIT 1)";
+/// An item's official rating, or its series' when it has none.
+const INHERITED_RATING: &str = "COALESCE(NULLIF(i.official_rating, ''), \
+     (SELECT NULLIF(sr.official_rating, '') FROM items sr WHERE sr.id = i.series_id), '')";
 
 /// Items named by links from other items: the artists or genres in use.
 #[derive(Debug, Clone, Default)]
@@ -315,6 +434,15 @@ pub struct LinkedFilter {
     pub link_types: Vec<crate::LinkType>,
     /// Count links only from items in these libraries; `None` means all.
     pub library_ids: Option<Vec<JfId>>,
+    /// Count links only from items linked to any of these genre items.
+    pub source_genre_ids: Vec<JfId>,
+    /// ... or carrying any of these genre, studio or person names.
+    pub source_genres: Vec<String>,
+    pub source_studios: Vec<String>,
+    pub source_people: Vec<String>,
+    /// With `source_people`: only these roles.
+    pub source_person_types: Vec<String>,
+    pub source_min_community_rating: Option<f64>,
 }
 
 fn push_ids<'a>(q: &mut QueryBuilder<'a, Sqlite>, ids: &'a [JfId]) {
@@ -470,7 +598,16 @@ impl ItemQuery {
             for p in &self.people {
                 sep.push_bind(p.to_lowercase());
             }
-            q.push("))");
+            q.push(")");
+            if !self.person_types.is_empty() {
+                q.push(" AND lower(COALESCE(json_extract(p.value, '$.Type'), 'Actor')) IN (");
+                let mut sep = q.separated(", ");
+                for t in &self.person_types {
+                    sep.push_bind(t.to_lowercase());
+                }
+                q.push(")");
+            }
+            q.push(")");
         }
         if !self.studios.is_empty() {
             push_where(q, &mut first);
@@ -548,6 +685,63 @@ impl ItemQuery {
                     push_ids(q, libs);
                 }
             }
+            if !f.source_genre_ids.is_empty() || !f.source_genres.is_empty() {
+                q.push(" AND (0");
+                if !f.source_genre_ids.is_empty() {
+                    q.push(
+                        " OR EXISTS (SELECT 1 FROM item_links sg WHERE sg.item_id = src.id \
+                         AND sg.link_type = 'Genre' AND sg.target_id IN ",
+                    );
+                    push_ids(q, &f.source_genre_ids);
+                    q.push(")");
+                }
+                if !f.source_genres.is_empty() {
+                    q.push(
+                        " OR EXISTS (SELECT 1 FROM json_each(src.metadata, '$.Genres') g \
+                         WHERE lower(g.value) IN (",
+                    );
+                    let mut sep = q.separated(", ");
+                    for g in &f.source_genres {
+                        sep.push_bind(g.to_lowercase());
+                    }
+                    q.push("))");
+                }
+                q.push(")");
+            }
+            if !f.source_studios.is_empty() {
+                q.push(
+                    " AND EXISTS (SELECT 1 FROM json_each(src.metadata, '$.Studios') s \
+                     WHERE lower(s.value) IN (",
+                );
+                let mut sep = q.separated(", ");
+                for st in &f.source_studios {
+                    sep.push_bind(st.to_lowercase());
+                }
+                q.push("))");
+            }
+            if !f.source_people.is_empty() {
+                q.push(
+                    " AND EXISTS (SELECT 1 FROM json_each(src.metadata, '$.People') p \
+                     WHERE lower(json_extract(p.value, '$.Name')) IN (",
+                );
+                let mut sep = q.separated(", ");
+                for p in &f.source_people {
+                    sep.push_bind(p.to_lowercase());
+                }
+                q.push(")");
+                if !f.source_person_types.is_empty() {
+                    q.push(" AND lower(COALESCE(json_extract(p.value, '$.Type'), 'Actor')) IN (");
+                    let mut sep = q.separated(", ");
+                    for t in &f.source_person_types {
+                        sep.push_bind(t.to_lowercase());
+                    }
+                    q.push(")");
+                }
+                q.push(")");
+            }
+            if let Some(r) = f.source_min_community_rating {
+                q.push(" AND src.community_rating >= ").push_bind(r);
+            }
             q.push(")");
         }
         if let Some(libs) = &self.library_ids {
@@ -572,7 +766,9 @@ impl ItemQuery {
                 q.push("))");
             }
         }
-        if let Some(u) = self.user_id {
+        let may_hold_playlists =
+            self.include_kinds.is_empty() || self.include_kinds.contains(&ItemKind::Playlist);
+        if let Some(u) = self.user_id.filter(|_| may_hold_playlists) {
             // Playlists only for their owner, the users they are shared
             // with, or everyone when public.
             push_where(q, &mut first);
@@ -588,26 +784,344 @@ impl ItemQuery {
             .push_bind(u.to_n())
             .push("))))");
         }
+        self.build_more(q, &mut first);
         if self.exclude_virtual {
             push_where(q, &mut first);
             q.push("i.is_virtual = 0");
         }
-        if self.user_id.is_some() {
-            if let Some(played) = self.is_played {
+        if let Some(u) = self.user_id {
+            // As sets of the user's rows rather than per-item lookups: the
+            // sets are small, the libraries are not.
+            let mut in_set = |q: &mut QueryBuilder<'a, Sqlite>, want: bool, cond: &str| {
                 push_where(q, &mut first);
-                if played {
-                    q.push("COALESCE(u.played, 0) = 1");
-                } else {
-                    q.push("COALESCE(u.played, 0) = 0");
-                }
+                q.push(if want { "i.id IN" } else { "i.id NOT IN" })
+                    .push(" (SELECT item_id FROM user_item_data WHERE user_id = ")
+                    .push_bind(u.to_n())
+                    .push(" AND ")
+                    .push(cond)
+                    .push(")");
+            };
+            if let Some(played) = self.is_played {
+                in_set(q, played, "played = 1");
             }
             if let Some(fav) = self.is_favorite {
-                push_where(q, &mut first);
-                q.push("COALESCE(u.is_favorite, 0) = ").push_bind(fav);
+                in_set(q, fav, "is_favorite = 1");
             }
             if self.is_resumable {
-                push_where(q, &mut first);
-                q.push("COALESCE(u.playback_position_ticks, 0) > 0");
+                // Matches the partial index user_item_data_resume.
+                in_set(q, true, "playback_position_ticks > 0");
+            }
+        }
+    }
+}
+
+impl ItemQuery {
+    /// The filters beyond the basic ones: ratings, dates, media, extras.
+    #[allow(clippy::too_many_lines)]
+    fn build_more<'a>(&'a self, q: &mut QueryBuilder<'a, Sqlite>, first: &mut bool) {
+        let mut w = |q: &mut QueryBuilder<'a, Sqlite>| push_where(q, first);
+        if self.none {
+            w(q);
+            q.push("0");
+        }
+        if !self.exclude_ids.is_empty() {
+            w(q);
+            q.push("i.id NOT IN ");
+            push_ids(q, &self.exclude_ids);
+        }
+        if !self.genre_item_ids.is_empty() {
+            w(q);
+            q.push(
+                "EXISTS (SELECT 1 FROM item_links gl WHERE gl.item_id = i.id \
+                 AND gl.link_type = 'Genre' AND gl.target_id IN ",
+            );
+            push_ids(q, &self.genre_item_ids);
+            q.push(")");
+        }
+        if !self.exclude_artist_ids.is_empty() {
+            w(q);
+            q.push(
+                "NOT EXISTS (SELECT 1 FROM item_links l WHERE l.item_id = i.id \
+                 AND l.link_type IN ('Artist', 'AlbumArtist') AND l.target_id IN ",
+            );
+            push_ids(q, &self.exclude_artist_ids);
+            q.push(")");
+        }
+        if !self.album_names.is_empty() {
+            w(q);
+            q.push("(lower(json_extract(i.metadata, '$.Album')) IN (");
+            let mut sep = q.separated(", ");
+            for a in &self.album_names {
+                sep.push_bind(a.to_lowercase());
+            }
+            q.push(") OR i.album_id IN (SELECT al.id FROM items al WHERE al.kind = 'MusicAlbum' AND lower(al.name) IN (");
+            let mut sep = q.separated(", ");
+            for a in &self.album_names {
+                sep.push_bind(a.to_lowercase());
+            }
+            q.push(")))");
+        }
+        if let Some(r) = self.min_community_rating {
+            w(q);
+            q.push("i.community_rating >= ").push_bind(r);
+        }
+        if let Some(r) = self.min_critic_rating {
+            w(q);
+            q.push("i.critic_rating >= ").push_bind(r);
+        }
+        if let Some(d) = self.min_premiere_date {
+            w(q);
+            q.push("substr(i.premiere_date, 1, 10) >= ")
+                .push_bind(d.to_string());
+        }
+        if let Some(d) = self.max_premiere_date {
+            w(q);
+            q.push("substr(i.premiere_date, 1, 10) <= ")
+                .push_bind(d.to_string());
+        }
+        if let Some(t) = self.min_date_last_saved {
+            w(q);
+            q.push("i.updated_at >= ")
+                .push_bind(t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+        }
+        for (col, want) in [
+            ("i.overview", self.has_overview),
+            ("i.official_rating", self.has_official_rating),
+        ] {
+            if let Some(want) = want {
+                w(q);
+                q.push(format!(
+                    "{}(COALESCE({col}, '') != '')",
+                    if want { "" } else { "NOT " }
+                ));
+            }
+        }
+        for (provider, want) in &self.has_provider_ids {
+            w(q);
+            if !want {
+                q.push("NOT ");
+            }
+            q.push(
+                "(EXISTS (SELECT 1 FROM item_external_ids e WHERE e.item_id = i.id \
+                 AND lower(e.provider) = ",
+            )
+            .push_bind(provider.to_lowercase())
+            .push(") OR COALESCE(json_extract(i.metadata, '$.ProviderIds.")
+            // Provider names are fixed identifiers, never user input.
+            .push(
+                provider
+                    .chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .collect::<String>(),
+            )
+            .push("'), '') != '')");
+        }
+        for (extra, want) in &self.has_extras {
+            w(q);
+            if !want {
+                q.push("NOT ");
+            }
+            let types = match extra {
+                ExtraFilter::Trailer => "e.extra_type = 'Trailer'",
+                ExtraFilter::ThemeSong => "e.extra_type = 'ThemeSong'",
+                ExtraFilter::ThemeVideo => "e.extra_type = 'ThemeVideo'",
+                ExtraFilter::SpecialFeature => {
+                    "COALESCE(e.extra_type, '') NOT IN ('Trailer', 'ThemeSong', 'ThemeVideo')"
+                }
+            };
+            q.push(format!(
+                "(EXISTS (SELECT 1 FROM items e WHERE e.owner_id = i.id AND {types})"
+            ));
+            if *extra == ExtraFilter::Trailer {
+                // Trailers from metadata (YouTube links) count too.
+                q.push(" OR COALESCE(json_array_length(i.metadata, '$.RemoteTrailers'), 0) > 0");
+            }
+            q.push(")");
+        }
+        if let Some(want) = self.has_subtitles {
+            w(q);
+            if !want {
+                q.push("NOT ");
+            }
+            q.push(
+                "EXISTS (SELECT 1 FROM json_each(i.media_info, '$.Streams') s \
+                 WHERE json_extract(s.value, '$.Type') = 'Subtitle')",
+            );
+        }
+        for (kind, langs) in [
+            ("Audio", &self.audio_languages),
+            ("Subtitle", &self.subtitle_languages),
+        ] {
+            if langs.is_empty() {
+                continue;
+            }
+            w(q);
+            q.push(format!(
+                "EXISTS (SELECT 1 FROM json_each(i.media_info, '$.Streams') s \
+                 WHERE json_extract(s.value, '$.Type') = '{kind}' \
+                 AND lower(json_extract(s.value, '$.Language')) IN ("
+            ));
+            let mut sep = q.separated(", ");
+            for l in langs {
+                sep.push_bind(l.to_lowercase());
+            }
+            q.push("))");
+        }
+        if !self.image_types.is_empty() {
+            w(q);
+            q.push("EXISTS (SELECT 1 FROM item_images im WHERE im.item_id = i.id AND im.image_type IN (");
+            let mut sep = q.separated(", ");
+            for t in &self.image_types {
+                sep.push_bind(t.as_str());
+            }
+            q.push("))");
+        }
+        if !self.video_types.is_empty() {
+            w(q);
+            q.push("COALESCE(i.video_type, 'VideoFile') IN (");
+            let mut sep = q.separated(", ");
+            for t in &self.video_types {
+                sep.push_bind(t.as_str());
+            }
+            q.push(")");
+        }
+        if self.is_hd.is_some() || self.is_4k.is_some() {
+            // Upstream: HD from 1200 wide, 4K from 3800 wide or 2100 tall.
+            let uhd = format!("({VIDEO_WIDTH} >= 3800 OR {VIDEO_HEIGHT} >= 2100)");
+            let mut picks = Vec::new();
+            if self.is_hd.is_none() && self.is_4k == Some(false) {
+                // Only "not 4K": SD and HD.
+                picks.push(format!("NOT {uhd}"));
+            }
+            if self.is_hd == Some(false) {
+                picks.push(format!("{VIDEO_WIDTH} < 1200"));
+            }
+            if self.is_hd == Some(true) {
+                picks.push(format!("({VIDEO_WIDTH} >= 1200 AND NOT {uhd})"));
+            }
+            if self.is_4k == Some(true) {
+                picks.push(uhd.clone());
+            }
+            w(q);
+            if picks.is_empty() {
+                q.push("0");
+            } else {
+                q.push(format!("({})", picks.join(" OR ")));
+            }
+        }
+        for (expr, op, v) in [
+            (VIDEO_WIDTH, ">=", self.min_width),
+            (VIDEO_HEIGHT, ">=", self.min_height),
+            (VIDEO_WIDTH, "<=", self.max_width),
+            (VIDEO_HEIGHT, "<=", self.max_height),
+        ] {
+            if let Some(v) = v {
+                w(q);
+                q.push(format!("{expr} {op} ")).push_bind(v);
+            }
+        }
+        if self.is_3d == Some(true) {
+            // Nothing detects 3D files yet, so none are 3D.
+            w(q);
+            q.push("0");
+        }
+        if let Some(want) = self.is_locked {
+            w(q);
+            q.push(format!(
+                "{}EXISTS (SELECT 1 FROM json_each(COALESCE(i.locked_fields, '[]')) lf WHERE lf.value = 'All')",
+                if want { "" } else { "NOT " }
+            ));
+        }
+        if self.only_virtual {
+            w(q);
+            q.push("i.is_virtual = 1");
+        }
+        if let Some(want) = self.is_unaired {
+            let today = Utc::now().date_naive().to_string();
+            w(q);
+            if want {
+                q.push("substr(i.premiere_date, 1, 10) >= ")
+                    .push_bind(today);
+            } else {
+                q.push("substr(i.premiere_date, 1, 10) < ").push_bind(today);
+            }
+        }
+        if !self.series_statuses.is_empty() {
+            w(q);
+            q.push("json_extract(i.metadata, '$.Status') IN (");
+            let mut sep = q.separated(", ");
+            for st in &self.series_statuses {
+                sep.push_bind(st.as_str());
+            }
+            q.push(")");
+        }
+        for (tags, negate) in [(&self.tags, false), (&self.exclude_tags, true)] {
+            if tags.is_empty() {
+                continue;
+            }
+            w(q);
+            if negate {
+                q.push("NOT ");
+            }
+            q.push(
+                "EXISTS (SELECT 1 FROM json_each(i.metadata, '$.Tags') t WHERE lower(t.value) IN (",
+            );
+            let mut sep = q.separated(", ");
+            for t in tags {
+                sep.push_bind(t.to_lowercase());
+            }
+            q.push("))");
+        }
+        if let Some(m) = self.is_movie {
+            w(q);
+            q.push(if m {
+                "i.kind IN ('Movie', 'Trailer')"
+            } else {
+                "i.kind NOT IN ('Movie', 'Trailer')"
+            });
+        }
+        if !self.rating_not_in.is_empty() {
+            w(q);
+            q.push(format!("{INHERITED_RATING} NOT IN ("));
+            let mut sep = q.separated(", ");
+            for r in &self.rating_not_in {
+                sep.push_bind(r.as_str());
+            }
+            q.push(")");
+        }
+        if let Some(rs) = &self.rating_in {
+            w(q);
+            if rs.is_empty() {
+                q.push("0");
+            } else {
+                q.push(format!("{INHERITED_RATING} IN ("));
+                let mut sep = q.separated(", ");
+                for r in rs {
+                    sep.push_bind(r.as_str());
+                }
+                q.push(")");
+            }
+        }
+        if let Some(sp) = self.is_special_season {
+            w(q);
+            q.push(if sp {
+                "i.index_number = 0"
+            } else {
+                "COALESCE(i.index_number, -1) != 0"
+            });
+        }
+        if self.user_id.is_some() {
+            if let Some(liked) = self.is_liked {
+                w(q);
+                q.push(if liked {
+                    "u.rating >= 6.5"
+                } else {
+                    "u.rating < 6.5"
+                });
+            }
+            if self.is_favorite_or_liked {
+                w(q);
+                q.push("(COALESCE(u.is_favorite, 0) = 1 OR u.rating >= 6.5)");
             }
         }
     }
@@ -624,6 +1138,60 @@ fn push_from<'a>(q: &mut QueryBuilder<'a, Sqlite>, user_id: Option<JfId>) {
     if let Some(u) = user_id {
         q.push(" LEFT JOIN user_item_data u ON u.item_id = i.id AND u.user_id = ")
             .push_bind(u.to_n());
+    }
+}
+
+impl ItemQuery {
+    /// `SELECT {cols} FROM items i ... WHERE ...` for the matching items.
+    /// With `collapse_box_sets`, movies and series in a collection give
+    /// way to the collection, as upstream's `CollapseBoxSetItems`.
+    fn push_matching<'a>(
+        &'a self,
+        q: &mut QueryBuilder<'a, Sqlite>,
+        parent: Option<&'a Item>,
+        cols: &str,
+        sorted: bool,
+    ) {
+        // Join the user's data only when a filter or sort reads it: the
+        // played, favourite and resume filters are subqueries, and a join
+        // nobody reads still costs a lookup per item.
+        let user = self.user_id.filter(|_| {
+            self.is_liked.is_some()
+                || self.is_favorite_or_liked
+                || (sorted
+                    && self.sort.iter().any(|(s, _)| {
+                        matches!(
+                            s,
+                            ItemSort::DatePlayed
+                                | ItemSort::PlayCount
+                                | ItemSort::IsFavoriteOrLiked
+                        )
+                    }))
+        });
+        // Collections live in their own library; a user who can't see it
+        // keeps the movies themselves.
+        let collapse = self.collapse_box_sets
+            && self
+                .library_ids
+                .as_ref()
+                .is_none_or(|l| l.contains(&crate::collections_folder_id()));
+        if collapse {
+            q.push("WITH m AS (SELECT i.id AS id, i.kind AS kind");
+            push_from(q, user);
+            self.build(q, parent);
+            q.push(format!(
+                "), picked AS (SELECT id FROM m WHERE kind NOT IN ('Movie', 'Series') \
+                 OR id NOT IN (SELECT item_id FROM collection_items) \
+                 UNION SELECT ci.collection_id FROM collection_items ci \
+                 JOIN m ON m.id = ci.item_id WHERE m.kind IN ('Movie', 'Series')) SELECT {cols}"
+            ));
+            push_from(q, user);
+            q.push(" WHERE i.id IN (SELECT id FROM picked)");
+        } else {
+            q.push(format!("SELECT {cols}"));
+            push_from(q, user);
+            self.build(q, parent);
+        }
     }
 }
 
@@ -658,14 +1226,11 @@ impl Db {
             None => None,
         };
 
-        let mut count = QueryBuilder::<Sqlite>::new("SELECT COUNT(*)");
-        push_from(&mut count, query.user_id);
-        query.build(&mut count, parent.as_ref());
-        let (total,): (i64,) = count.build_query_as().fetch_one(&self.pool).await?;
-
-        let mut q = QueryBuilder::<Sqlite>::new(format!("SELECT {ITEM_COLUMNS}"));
-        push_from(&mut q, query.user_id);
-        query.build(&mut q, parent.as_ref());
+        // Item rows are wide (ffprobe and metadata JSON), and SQLite's
+        // sorter carries whole result rows: sort and page the ids alone,
+        // then read the rows of the page.
+        let mut q = QueryBuilder::<Sqlite>::new("");
+        query.push_matching(&mut q, parent.as_ref(), "i.id", true);
         q.push(" ORDER BY ");
         let sorts: Vec<(ItemSort, bool)> = if query.sort.is_empty() {
             vec![(ItemSort::SortName, false)]
@@ -677,8 +1242,31 @@ impl Db {
                 q.push(", ");
             }
             let col = match s {
-                ItemSort::DatePlayed | ItemSort::PlayCount if query.user_id.is_none() => {
+                ItemSort::DatePlayed
+                | ItemSort::PlayCount
+                | ItemSort::IsFavoriteOrLiked
+                | ItemSort::SeriesDatePlayed
+                    if query.user_id.is_none() =>
+                {
                     ItemSort::SortName.sql()
+                }
+                ItemSort::SeriesDatePlayed => {
+                    // The latest play of any episode of the item's series.
+                    q.push(
+                        "(SELECT MAX(sd.last_played_at) FROM user_item_data sd \
+                         JOIN items se ON se.id = sd.item_id WHERE sd.user_id = ",
+                    )
+                    .push_bind(query.user_id.map(|u| u.to_n()))
+                    .push(" AND se.series_id = COALESCE(i.series_id, i.id))");
+                    ""
+                }
+                ItemSort::AiredEpisodeOrder => {
+                    q.push("i.premiere_date IS NULL, i.premiere_date")
+                        .push(if *desc { " DESC" } else { "" })
+                        .push(", i.parent_index_number")
+                        .push(if *desc { " DESC" } else { "" })
+                        .push(", ");
+                    "i.index_number"
                 }
                 ItemSort::IndexNumber => {
                     // Seasons and episodes in order, unnumbered last.
@@ -691,18 +1279,104 @@ impl Db {
             };
             q.push(col).push(if *desc { " DESC" } else { "" });
         }
-        q.push(", i.sort_name, i.id");
+        // Ties by name, then id, for a stable order across pages.
+        if !sorts.iter().any(|(s, _)| *s == ItemSort::SortName) {
+            q.push(", ").push(ItemSort::SortName.sql());
+        }
+        q.push(", i.id");
         if let Some(limit) = query.limit {
             q.push(" LIMIT ").push_bind(i64::from(limit));
         } else {
             q.push(" LIMIT -1");
         }
         q.push(" OFFSET ").push_bind(i64::from(query.start_index));
-        let rows: Vec<ItemRow> = q.build_query_as().fetch_all(&self.pool).await?;
+        let ids: Vec<(String,)> = q.build_query_as().fetch_all(&self.pool).await?;
+
+        // The total only needs counting when this page doesn't settle it.
+        let got = u64::try_from(ids.len()).unwrap_or(u64::MAX);
+        let settled =
+            query.limit.is_none_or(|l| got < u64::from(l)) && (got > 0 || query.start_index == 0);
+        let total = if settled {
+            u64::from(query.start_index) + got
+        } else {
+            let mut count = QueryBuilder::<Sqlite>::new("");
+            query.push_matching(&mut count, parent.as_ref(), "COUNT(*)", false);
+            let (n,): (i64,) = count.build_query_as().fetch_one(&self.pool).await?;
+            u64::try_from(n).unwrap_or(0)
+        };
+
+        let ids: Vec<String> = ids.into_iter().map(|(id,)| id).collect();
+        let mut by_id: HashMap<String, Item> = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let mut q = QueryBuilder::<Sqlite>::new(format!(
+                "SELECT {ITEM_COLUMNS} FROM items i WHERE i.id IN ("
+            ));
+            let mut sep = q.separated(", ");
+            for id in chunk {
+                sep.push_bind(id.as_str());
+            }
+            q.push(")");
+            let rows: Vec<ItemRow> = q.build_query_as().fetch_all(&self.pool).await?;
+            for r in rows {
+                let item = Item::from(r);
+                by_id.insert(item.id.to_n(), item);
+            }
+        }
         Ok((
-            rows.into_iter().map(Item::from).collect(),
-            u64::try_from(total).unwrap_or(0),
+            ids.iter().filter_map(|id| by_id.remove(id)).collect(),
+            total,
         ))
+    }
+
+    /// The distinct production years of items matching `query`.
+    pub async fn production_years(&self, query: &ItemQuery) -> Result<Vec<i32>> {
+        let parent = match query.parent_id {
+            Some(p) => match self.item(p).await? {
+                Some(item) => Some(item),
+                None => return Ok(Vec::new()),
+            },
+            None => None,
+        };
+        let mut q = QueryBuilder::<Sqlite>::new("SELECT DISTINCT y FROM (");
+        query.push_matching(&mut q, parent.as_ref(), "i.production_year AS y", false);
+        q.push(") WHERE y IS NOT NULL AND y > 0 ORDER BY y");
+        let rows: Vec<(i64,)> = q.build_query_as().fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(y,)| i32::try_from(y).ok())
+            .collect())
+    }
+
+    /// How many alternate versions each of these primary items has (only
+    /// those with any).
+    pub async fn version_counts(
+        &self,
+        primaries: &[JfId],
+    ) -> Result<std::collections::HashMap<JfId, u64>> {
+        if primaries.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let mut q = QueryBuilder::<Sqlite>::new(
+            "SELECT primary_version_id, COUNT(*) FROM items WHERE primary_version_id IN ",
+        );
+        push_ids(&mut q, primaries);
+        q.push(" GROUP BY primary_version_id");
+        let rows: Vec<(String, i64)> = q.build_query_as().fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, n)| Some((id.parse().ok()?, u64::try_from(n).ok()?)))
+            .collect())
+    }
+
+    /// Every official rating in the library.
+    pub async fn official_ratings(&self) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT DISTINCT official_rating FROM items
+             WHERE official_rating IS NOT NULL AND official_rating != ''",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|(r,)| r).collect())
     }
 
     /// Extras owned by an item, by type then name.
