@@ -227,6 +227,9 @@ pub struct NextUpCandidate {
     pub last_watched: DateTime<Utc>,
     /// When the next episode was added to the library.
     pub episode_added: Option<DateTime<Utc>>,
+    /// Episodes of the show ever watched (all history, not just the
+    /// window [`Habits`] covers).
+    pub episodes_watched: usize,
     /// When the show itself was added. An episode added with the show (a
     /// first scan, an import) is never "new".
     pub series_added: Option<DateTime<Utc>>,
@@ -416,7 +419,7 @@ pub fn rank_next_up(
             reasons.push("favourite (x1.20)".into());
         }
         if !c.favorite && !new_episode {
-            let watched = habits.distinct_items(g, None);
+            let watched = c.episodes_watched.max(habits.distinct_items(g, None));
             if age > p.next_up_max_age_days {
                 shown = false;
                 reasons.push(format!(
@@ -553,6 +556,7 @@ mod tests {
             last_watched: ago(d),
             episode_added: None,
             series_added: Some(ago(1000)),
+            episodes_watched: 0,
             favorite: false,
         }
     }
@@ -622,6 +626,23 @@ mod tests {
         let why = |id| r.iter().find(|r| r.id == id).unwrap().reasons.join("; ");
         assert!(why(cands[1].episode).contains("tried 1 episode"));
         assert!(why(cands[2].episode).contains("no episode watched"));
+    }
+
+    #[test]
+    fn long_history_is_not_a_sample() {
+        let show = JfId::new_random();
+        let h = Habits::new(vec![watch(
+            JfId::new_random(),
+            Group::Series(show),
+            60,
+            EVENING,
+        )]);
+        let mut c = next(show, 60);
+        let p = HomeParams::default();
+        assert!(!rank_next_up(&[c.clone()], &h, none, now(), EVENING, &p)[0].shown);
+        // Seasons watched long before the history window.
+        c.episodes_watched = 30;
+        assert!(rank_next_up(&[c], &h, none, now(), EVENING, &p)[0].shown);
     }
 
     #[test]

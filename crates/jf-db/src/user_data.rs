@@ -451,6 +451,24 @@ impl Db {
             .collect())
     }
 
+    /// Episodes played per series, all time.
+    pub async fn played_episode_counts(&self, user: JfId) -> Result<HashMap<JfId, usize>> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT i.series_id, COUNT(*)
+             FROM user_item_data u JOIN items i ON i.id = u.item_id
+             WHERE u.user_id = ? AND u.played = 1 AND i.kind = 'Episode'
+               AND i.series_id IS NOT NULL
+             GROUP BY i.series_id",
+        )
+        .bind(user.to_n())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(s, n)| Some((s.parse().ok()?, usize::try_from(n).ok()?)))
+            .collect())
+    }
+
     /// Series a user has watched episodes of, most recently watched first.
     pub async fn watched_series(&self, user: JfId) -> Result<Vec<(JfId, DateTime<Utc>)>> {
         let rows: Vec<(String, String)> = sqlx::query_as(
