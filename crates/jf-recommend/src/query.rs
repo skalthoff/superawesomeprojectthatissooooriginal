@@ -76,6 +76,14 @@ impl Model {
         user.and_then(|u| self.users.get(&u))
     }
 
+    /// A user's affinity for an item (a show, for episodes' plays): positive
+    /// for liked, negative for skipped or abandoned, 0 when unknown.
+    #[must_use]
+    pub fn user_affinity(&self, user: JfId, id: JfId) -> f32 {
+        let t = self.taste(Some(user));
+        self.index.get(&id).map_or(0.0, |&i| self.affinity(t, i))
+    }
+
     pub(crate) fn affinity(&self, t: Option<&Taste>, i: Ix) -> f32 {
         t.and_then(|t| t.affinity.get(&i).copied()).unwrap_or(0.0)
     }

@@ -1891,3 +1891,125 @@ async fn merge_and_split_versions() {
     h.state.refresher.refresh_library(lib).await.unwrap();
     assert_eq!(names(&h.get(list).await).len(), 3);
 }
+
+#[tokio::test]
+async fn home_rows_decay_dedupe_and_explain() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    touch(m, "movies/Heat (1995)/Heat (1995).mkv");
+    for e in 1..=3 {
+        touch(m, &format!("tv/Show/Season 1/Show S01E0{e}.mkv"));
+        touch(m, &format!("tv/Old/Season 1/Old S01E0{e}.mkv"));
+    }
+    let h = Harness::new().await;
+    for (name, ty, dir) in [("Movies", "movies", "movies"), ("Shows", "tvshows", "tv")] {
+        let path = m.join(dir).to_string_lossy().replace('/', "%2F");
+        let (st, _) = h
+            .call(
+                "POST",
+                &format!("/Library/VirtualFolders?collectionType={ty}&name={name}&paths={path}"),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+    }
+    for f in h.get("/Library/VirtualFolders").await.as_array().unwrap() {
+        let id = f["ItemId"].as_str().unwrap().to_owned();
+        h.state
+            .refresher
+            .refresh_library(id.parse().unwrap())
+            .await
+            .unwrap();
+    }
+    let user: jf_core::id::JfId = h.user.parse().unwrap();
+    let id_of = |v: &Value, name: &str| -> jf_core::id::JfId {
+        v["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["Name"] == name || i["Path"].as_str().is_some_and(|p| p.ends_with(name)))
+            .unwrap_or_else(|| panic!("{name} in {v}"))["Id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let all = h
+        .get("/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Fields=Path")
+        .await;
+    let (alien, heat) = (id_of(&all, "Alien"), id_of(&all, "Heat"));
+    let (show1, show2) = (
+        id_of(&all, "Show S01E01.mkv"),
+        id_of(&all, "Show S01E02.mkv"),
+    );
+    let old1 = id_of(&all, "Old S01E01.mkv");
+    let days_ago = |d: i64| Some(chrono::Utc::now() - chrono::Duration::days(d));
+    let resume_at = |item, d| {
+        let db = h.state.db.clone();
+        async move {
+            db.put_user_data(
+                user,
+                item,
+                &jf_db::UserData {
+                    playback_position_ticks: 6_000_000_000,
+                    last_played_at: days_ago(d),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+    };
+    resume_at(alien, 300).await; // untouched for months
+    resume_at(heat, 2).await;
+    resume_at(show1, 1).await;
+    resume_at(show2, 3).await; // same show: one entry
+    h.state
+        .db
+        .set_played(user, old1, true, days_ago(300))
+        .await
+        .unwrap();
+
+    let resume = h.get("/UserItems/Resume?MediaTypes=Video&Limit=12").await;
+    assert_eq!(resume["TotalRecordCount"], 2, "{resume}");
+    assert_eq!(resume["Items"][0]["Id"], show1.to_n());
+    assert_eq!(resume["Items"][1]["Id"], heat.to_n());
+    // The old show's next episode is hidden: not watched in months.
+    let next = h.get("/Shows/NextUp?Limit=24&EnableResumable=false").await;
+    assert_eq!(next["TotalRecordCount"], 0, "{next}");
+
+    let why = h.get("/HomeRows/Explain").await;
+    assert_eq!(why["Enabled"], true);
+    let reasons = |row: &str, id: jf_core::id::JfId| -> String {
+        why[row]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["Id"] == id.to_n())
+            .unwrap_or_else(|| panic!("{id} in {why}"))["Reasons"]
+            .to_string()
+    };
+    assert!(reasons("Resume", alien).contains("untouched"));
+    assert!(reasons("Resume", show2).contains("ranks higher"));
+    assert_eq!(why["NextUp"].as_array().unwrap().len(), 1, "{why}");
+    assert!(
+        why["NextUp"][0]["Reasons"]
+            .to_string()
+            .contains("no episode watched")
+    );
+
+    // Switched off: upstream's lists, most recent first.
+    let (st, _) = h
+        .call(
+            "POST",
+            "/System/Configuration",
+            Some(json!({"EnableSmartHomeRows": false})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let resume = h.get("/UserItems/Resume?MediaTypes=Video&Limit=12").await;
+    assert_eq!(resume["TotalRecordCount"], 4, "{resume}");
+    let next = h.get("/Shows/NextUp?Limit=24&EnableResumable=false").await;
+    assert_eq!(next["TotalRecordCount"], 1, "{next}");
+}

@@ -5,6 +5,7 @@ mod branding;
 mod collections;
 mod dashboard;
 mod hls;
+mod home_rows;
 pub(crate) mod images;
 pub(crate) mod items;
 mod library;
@@ -52,6 +53,7 @@ pub fn router() -> Router<AppState> {
         .merge(user_images::router())
         .merge(branding::router())
         .merge(items::router())
+        .merge(home_rows::router())
         .merge(recommend::router())
         .merge(library::router())
         .merge(livetv::router())
