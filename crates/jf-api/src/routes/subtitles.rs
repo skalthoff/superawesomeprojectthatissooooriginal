@@ -571,33 +571,6 @@ async fn remote_fetch(
     Ok(resp)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn base64() {
-        assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
-        assert_eq!(decode_base64("SGVs\nbG8h").unwrap(), b"Hello!");
-        assert_eq!(decode_base64("SGk").unwrap(), b"Hi");
-        assert!(decode_base64("S").is_none());
-        assert!(decode_base64("**").is_none());
-    }
-
-    #[test]
-    fn file_names() {
-        let v = FsPath::new("/m/Movie (2000)/Movie (2000).mkv");
-        assert_eq!(
-            subtitle_file_name(v, "eng", true, false, "srt").unwrap(),
-            PathBuf::from("/m/Movie (2000)/Movie (2000).eng.forced.srt")
-        );
-        assert_eq!(
-            subtitle_file_name(v, "../x", false, true, "s/rt").unwrap(),
-            PathBuf::from("/m/Movie (2000)/Movie (2000).x.sdh.srt")
-        );
-    }
-}
-
 /// The fonts a file carries for its ASS/SSA subtitles, as `MediaAttachments`
 /// (Jellyfin Web hands their URLs to its subtitle renderer). Read from the
 /// file when asked, so already-scanned files need no rescan.
@@ -706,4 +679,31 @@ async fn attachment(
         }
     }
     Err(ApiError::NotFound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64() {
+        assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
+        assert_eq!(decode_base64("SGVs\nbG8h").unwrap(), b"Hello!");
+        assert_eq!(decode_base64("SGk").unwrap(), b"Hi");
+        assert!(decode_base64("S").is_none());
+        assert!(decode_base64("**").is_none());
+    }
+
+    #[test]
+    fn file_names() {
+        let v = FsPath::new("/m/Movie (2000)/Movie (2000).mkv");
+        assert_eq!(
+            subtitle_file_name(v, "eng", true, false, "srt").unwrap(),
+            PathBuf::from("/m/Movie (2000)/Movie (2000).eng.forced.srt")
+        );
+        assert_eq!(
+            subtitle_file_name(v, "../x", false, true, "s/rt").unwrap(),
+            PathBuf::from("/m/Movie (2000)/Movie (2000).x.sdh.srt")
+        );
+    }
 }

@@ -1610,6 +1610,7 @@ name = "jf-transcode"
 version = "0.1.0"
 dependencies = [
  "jf-core",
+ "jf-subtitles",
  "md-5",
  "serde",
  "serde_json",
