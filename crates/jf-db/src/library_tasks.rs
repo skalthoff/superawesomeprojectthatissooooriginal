@@ -180,6 +180,128 @@ impl Db {
     }
 }
 
+impl Db {
+    /// Videos with chapters in libraries that turn chapter images on
+    /// (`EnableChapterImageExtraction`, off unless set): id, path, the
+    /// probe, and the file's mtime. Ids after `after`, at most `limit`.
+    pub async fn chapter_image_videos(
+        &self,
+        after: Option<JfId>,
+        limit: i64,
+    ) -> Result<Vec<(JfId, String, serde_json::Value)>> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT i.id, i.path, i.media_info FROM items i
+             JOIN libraries l ON l.id = i.library_id
+             WHERE i.kind IN ('Movie', 'Episode', 'MusicVideo', 'Video')
+               AND i.path IS NOT NULL AND i.media_info IS NOT NULL
+               AND json_extract(l.options, '$.EnableChapterImageExtraction') = 1
+               AND json_array_length(i.media_info, '$.Chapters') > 0
+               AND i.id > ?
+             ORDER BY i.id LIMIT ?",
+        )
+        .bind(after.map(|a| a.to_n()).unwrap_or_default())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, path, mi)| {
+                Some((id.parse().ok()?, path, serde_json::from_str(&mi).ok()?))
+            })
+            .collect())
+    }
+
+    /// Every video file with a probe: path and probe, ids after `after`.
+    pub async fn probed_videos(
+        &self,
+        after: Option<JfId>,
+        limit: i64,
+    ) -> Result<Vec<(JfId, String, serde_json::Value)>> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id, path, media_info FROM items
+             WHERE kind IN ('Movie', 'Episode', 'MusicVideo', 'Video')
+               AND path IS NOT NULL AND media_info IS NOT NULL
+               AND (video_type IS NULL OR video_type = 'VideoFile')
+               AND id > ?
+             ORDER BY id LIMIT ?",
+        )
+        .bind(after.map(|a| a.to_n()).unwrap_or_default())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, path, mi)| {
+                Some((id.parse().ok()?, path, serde_json::from_str(&mi).ok()?))
+            })
+            .collect())
+    }
+
+    /// Stored keyframes of a file, if they were found for this size and
+    /// mtime.
+    pub async fn stored_keyframes(
+        &self,
+        path: &str,
+        size: i64,
+        mtime: i64,
+    ) -> Result<Option<Vec<f64>>> {
+        let row: Option<String> = sqlx::query_scalar(
+            "SELECT times FROM keyframes WHERE path = ? AND size = ? AND mtime = ?",
+        )
+        .bind(path)
+        .bind(size)
+        .bind(mtime)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.and_then(|t| serde_json::from_str(&t).ok()))
+    }
+
+    /// Remember a file's keyframes.
+    pub async fn store_keyframes(
+        &self,
+        path: &str,
+        size: i64,
+        mtime: i64,
+        times: &[f64],
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO keyframes (path, size, mtime, times) VALUES (?, ?, ?, ?)
+             ON CONFLICT (path) DO UPDATE
+               SET size = excluded.size, mtime = excluded.mtime, times = excluded.times",
+        )
+        .bind(path)
+        .bind(size)
+        .bind(mtime)
+        .bind(serde_json::to_string(times).unwrap_or_else(|_| "[]".into()))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Forget keyframes of files no item points at any more. Returns how
+    /// many went.
+    pub async fn prune_keyframes(&self) -> Result<u64> {
+        Ok(sqlx::query(
+            "DELETE FROM keyframes WHERE NOT EXISTS (SELECT 1 FROM items i WHERE i.path = keyframes.path)",
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
+    }
+
+    /// Forget people no item credits any more (Jellyfin's people validation
+    /// deletes them). Returns how many went.
+    pub async fn prune_uncredited_people(&self) -> Result<u64> {
+        Ok(sqlx::query(
+            "DELETE FROM names WHERE kind = 'Person' AND NOT EXISTS
+               (SELECT 1 FROM item_names n WHERE n.kind = 'Person' AND n.lname = lower(names.name))",
+        )
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +321,17 @@ mod tests {
             .unwrap();
         let (_, outcome) = db.subtitle_attempt(id, "eng").await.unwrap().unwrap();
         assert_eq!(outcome, "downloaded");
+
+        // Keyframes only count for the same size and mtime.
+        db.store_keyframes("/m/a.mp4", 10, 20, &[0.0, 2.5])
+            .await
+            .unwrap();
+        assert_eq!(
+            db.stored_keyframes("/m/a.mp4", 10, 20).await.unwrap(),
+            Some(vec![0.0, 2.5])
+        );
+        assert_eq!(db.stored_keyframes("/m/a.mp4", 11, 20).await.unwrap(), None);
+        // No item has that path: pruned.
+        assert_eq!(db.prune_keyframes().await.unwrap(), 1);
     }
 }

@@ -315,3 +315,157 @@ async fn system_info_can_restart() {
     assert_eq!(info["CanSelfRestart"], true);
     assert_eq!(info["IsShuttingDown"], false);
 }
+
+impl Harness {
+    /// Run a task by key and wait for its result.
+    async fn run_key(&self, key: &str) -> Value {
+        let (_, tasks) = self.call("GET", "/ScheduledTasks", None).await;
+        let id = task(&tasks, key).await["Id"].as_str().unwrap().to_owned();
+        let (st, _) = self
+            .call("POST", &format!("/ScheduledTasks/Running/{id}"), None)
+            .await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        for _ in 0..600 {
+            let (_, t) = self
+                .call("GET", &format!("/ScheduledTasks/{id}"), None)
+                .await;
+            if t["State"] == "Idle" && t["LastExecutionResult"].is_object() {
+                return t["LastExecutionResult"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("{key} did not finish");
+    }
+}
+
+/// Twelve seconds of test pattern in MP4 with three chapters.
+fn chaptered_mp4(path: &std::path::Path) {
+    let meta = path.with_extension("txt");
+    std::fs::write(
+        &meta,
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=4000\ntitle=One\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=4000\nEND=8000\ntitle=Two\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=8000\nEND=12000\ntitle=Three\n",
+    )
+    .unwrap();
+    let ok = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=25:duration=12",
+        ])
+        .arg("-i")
+        .arg(&meta)
+        .args([
+            "-map_metadata",
+            "1",
+            "-map_chapters",
+            "1",
+            "-c:v",
+            "libx264",
+            "-g",
+            "50",
+        ])
+        .arg(path)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    std::fs::remove_file(meta).unwrap();
+}
+
+#[tokio::test]
+async fn chapter_images_keyframes_and_people() {
+    let media = tempfile::tempdir().unwrap();
+    let movies = media.path().join("Movies/Test Film (2020)");
+    std::fs::create_dir_all(&movies).unwrap();
+    let file = movies.join("Test Film (2020).mp4");
+    chaptered_mp4(&file);
+    let h = Harness::new().await;
+    let lib = h
+        .state
+        .db
+        .create_library(
+            "Movies",
+            Some("movies"),
+            &[media.path().join("Movies").to_str().unwrap().to_owned()],
+            &json!({ "EnableChapterImageExtraction": true }),
+        )
+        .await
+        .unwrap();
+    h.state.refresher.refresh_library(lib.id).await.unwrap();
+    let (_, items) = h
+        .call(
+            "GET",
+            &format!(
+                "/Items?ParentId={}&Recursive=true&IncludeItemTypes=Movie",
+                lib.id
+            ),
+            None,
+        )
+        .await;
+    let id = items["Items"][0]["Id"].as_str().unwrap().to_owned();
+
+    // Before the task: chapters without pictures.
+    let (_, item) = h
+        .call("GET", &format!("/Items/{id}?Fields=Chapters"), None)
+        .await;
+    assert_eq!(item["Chapters"].as_array().unwrap().len(), 3, "{item}");
+    assert!(item["Chapters"][1].get("ImageTag").is_none());
+
+    let r = h.run_key("RefreshChapterImages").await;
+    assert_eq!(r["Status"], "Completed", "{r}");
+    let (_, item) = h
+        .call("GET", &format!("/Items/{id}?Fields=Chapters"), None)
+        .await;
+    for ch in item["Chapters"].as_array().unwrap() {
+        assert!(ch["ImageTag"].is_string(), "{item}");
+    }
+    let (st, bytes, ct) = h
+        .raw("GET", &format!("/Items/{id}/Images/Chapter/2"), None)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ct, "image/jpeg");
+    assert!(bytes.len() > 1000);
+    let (_, list) = h.call("GET", &format!("/Items/{id}/Images"), None).await;
+    let chapter_count = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["ImageType"] == "Chapter")
+        .count();
+    assert_eq!(chapter_count, 3, "{list}");
+    // Not an item image: ImageTags leave chapters out.
+    assert!(item["ImageTags"].get("Chapter").is_none());
+
+    // MP4 has no index read on demand; the task stores the keyframes (one
+    // every two seconds here).
+    let r = h.run_key("KeyframeExtraction").await;
+    assert_eq!(r["Status"], "Completed", "{r}");
+    let meta = std::fs::metadata(&file).unwrap();
+    let mtime = meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let kf = h
+        .state
+        .db
+        .stored_keyframes(
+            file.to_str().unwrap(),
+            i64::try_from(meta.len()).unwrap(),
+            i64::try_from(mtime).unwrap(),
+        )
+        .await
+        .unwrap()
+        .expect("keyframes stored");
+    assert_eq!(kf.len(), 6, "{kf:?}");
+
+    let r = h.run_key("RefreshPeople").await;
+    assert_eq!(r["Status"], "Completed", "{r}");
+}

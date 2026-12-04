@@ -64,6 +64,23 @@ pub fn image_tag(img: &StoredImage) -> String {
     format!("{:x}", h.finalize())
 }
 
+/// Give each chapter with a picture its `ImageTag` and
+/// `ImageDateModified`, as upstream's chapter DTOs.
+async fn chapter_image_tags(state: &AppState, id: JfId, v: &mut Value) {
+    let Some(chapters) = v.get_mut("Chapters").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for (n, ch) in chapters.iter_mut().enumerate() {
+        let Ok(n) = i64::try_from(n) else { break };
+        if let Some(img) = crate::routes::images::chapter_image(state, id, n).await {
+            ch["ImageTag"] = image_tag(&img).into();
+            if let Ok(d) = chrono::DateTime::parse_from_rfc3339(&img.modified_at) {
+                ch["ImageDateModified"] = jf_date(d.with_timezone(&chrono::Utc)).into();
+            }
+        }
+    }
+}
+
 /// A stable id for a name-only item (genre, studio, person).
 pub fn name_id(kind: ItemKind, name: &str) -> JfId {
     jf_db::name_id(kind, name)
@@ -504,6 +521,7 @@ pub async fn item_dtos(
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let mut v = base(item, server_id, opts);
+        chapter_image_tags(state, item.id, &mut v).await;
         if let Some(people) = v.get_mut("People").and_then(Value::as_array_mut) {
             for p in people {
                 if let Some(img) = p

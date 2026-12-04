@@ -621,3 +621,333 @@ mod tests {
         ));
     }
 }
+
+// ---- Refresh People -----------------------------------------------------
+
+/// "Refresh People": record every credited name so its id resolves, and
+/// forget people nothing credits any more. Photos stay fetched on first
+/// view: metadata services name full-size originals, and fetching one per
+/// credited person ahead of time would cost gigabytes.
+pub async fn run_people_refresh(ctx: &Ctx) -> Result<(), String> {
+    let s = &ctx.state;
+    s.db.sync_names().await.map_err(|e| e.to_string())?;
+    ctx.report_progress(50.0);
+    let gone =
+        s.db.prune_uncredited_people()
+            .await
+            .map_err(|e| e.to_string())?;
+    tracing::info!(removed = gone, "people refreshed");
+    Ok(())
+}
+
+// ---- Extract Chapter Images ---------------------------------------------
+
+/// Where a video's chapter images are kept: `<data>/chapters/<id>/<n>.jpg`.
+pub fn chapter_image_path(s: &AppState, item: JfId, index: usize) -> std::path::PathBuf {
+    s.config
+        .data_dir
+        .join("chapters")
+        .join(item.to_n())
+        .join(format!("{index}.jpg"))
+}
+
+/// When to take a chapter's picture: its start, but not the very first
+/// frame of the film (usually black), and never past the end.
+fn chapter_image_time(start_ticks: i64, runtime_ticks: Option<i64>) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let start = start_ticks.max(0) as f64 / 10_000_000.0;
+    #[allow(clippy::cast_precision_loss)]
+    let end = runtime_ticks.map_or(f64::MAX, |t| t as f64 / 10_000_000.0);
+    let at = if start < 1.0 {
+        10.0_f64.min(end * 0.1)
+    } else {
+        start
+    };
+    at.min((end - 1.0).max(0.0))
+}
+
+fn chapter_image_command(
+    s: &AppState,
+    video: &str,
+    stream: &MediaStream,
+    at: f64,
+    out: &Path,
+) -> tokio::process::Command {
+    let mut filters = vec!["scale=w='min(1280,iw)':h=-2".to_owned()];
+    if matches!(
+        stream.color_transfer.as_deref(),
+        Some("smpte2084" | "arib-std-b67")
+    ) {
+        use jf_transcode::command::CpuTonemap;
+        match s.transcoder.hardware().toolbox.cpu_tonemap {
+            CpuTonemap::Tonemapx => filters.push(
+                "tonemapx=tonemap=bt2390:desat=0:peak=100:t=bt709:m=bt709:p=bt709:format=yuv420p"
+                    .to_owned(),
+            ),
+            CpuTonemap::Zscale => filters.push(
+                "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
+                 tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
+                    .to_owned(),
+            ),
+            CpuTonemap::None => {}
+        }
+    }
+    filters.push("format=yuvj420p".to_owned());
+    let mut cmd = tokio::process::Command::new(&s.config.ffmpeg);
+    cmd.args(["-hide_banner", "-v", "error", "-y", "-skip_frame", "nokey"])
+        .args(["-ss", &format!("{at:.3}"), "-i", video])
+        .args(["-map", &format!("0:{}", stream.index), "-frames:v", "1"])
+        .args(["-vf", &filters.join(","), "-q:v", "4"])
+        .arg(out)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true);
+    cmd
+}
+
+/// "Extract Chapter Images": a picture per chapter, for videos in
+/// libraries with `EnableChapterImageExtraction` on.
+pub async fn run_chapter_images(ctx: &Ctx) -> Result<(), String> {
+    let s = &ctx.state;
+    let mut after = None;
+    let mut made = 0usize;
+    loop {
+        let page =
+            s.db.chapter_image_videos(after, PAGE)
+                .await
+                .map_err(|e| e.to_string())?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        after = Some(last.0);
+        for (id, path, info) in page {
+            if ctx.cancelled() {
+                return Ok(());
+            }
+            let Ok(info) = serde_json::from_value::<jf_core::media::MediaInfo>(info) else {
+                continue;
+            };
+            let Some(video) = jf_transcode::decision::main_video(&info) else {
+                continue;
+            };
+            let file_time = tokio::fs::metadata(&path)
+                .await
+                .and_then(|m| m.modified())
+                .ok();
+            for (n, ch) in info.chapters.iter().enumerate() {
+                let out = chapter_image_path(s, id, n);
+                // Made since the file last changed: keep it.
+                if let (Ok(m), Some(f)) = (
+                    tokio::fs::metadata(&out).await.and_then(|m| m.modified()),
+                    file_time,
+                ) && m >= f
+                {
+                    continue;
+                }
+                if let Some(dir) = out.parent() {
+                    tokio::fs::create_dir_all(dir)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                let at = chapter_image_time(ch.start_position_ticks, info.run_time_ticks);
+                match chapter_image_command(s, &path, video, at, &out)
+                    .status()
+                    .await
+                {
+                    Ok(st) if st.success() => made += 1,
+                    _ => {
+                        tracing::debug!(%path, chapter = n, "no chapter image");
+                        let _ = tokio::fs::remove_file(&out).await;
+                    }
+                }
+            }
+        }
+    }
+    tracing::info!(images = made, "chapter images extracted");
+    Ok(())
+}
+
+// ---- Keyframe Extraction ------------------------------------------------
+
+/// Parse `ffprobe -show_entries packet=pts_time,flags -of csv=p=0`: the
+/// times of packets flagged `K`, ascending.
+fn keyframes_from_packets(out: &str) -> Vec<f64> {
+    let mut times: Vec<f64> = out
+        .lines()
+        .filter_map(|l| {
+            let (t, flags) = l.trim().split_once(',')?;
+            flags.starts_with('K').then(|| t.parse::<f64>().ok())?
+        })
+        .filter(|t| t.is_finite())
+        .collect();
+    times.sort_by(f64::total_cmp);
+    times.dedup();
+    times
+}
+
+/// The file's start time (`format=start_time`): ffmpeg's `-ss` counts
+/// from it, so keyframes are kept relative to it. MPEG-TS recordings often
+/// start far from zero.
+async fn probe_start_time(s: &AppState, path: &str) -> Option<f64> {
+    let out = tokio::process::Command::new(&s.config.ffprobe)
+        .args(["-v", "error", "-show_entries", "format=start_time"])
+        .args(["-of", "csv=p=0", path])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|t| t.is_finite())
+}
+
+/// Keyframe times relative to the file's start, if they make a usable
+/// grid: the first near the start and none past the end.
+pub fn keyframe_grid(times: &[f64], start: f64, duration: Option<f64>) -> Option<Vec<f64>> {
+    let rel: Vec<f64> = times.iter().map(|t| (t - start).max(0.0)).collect();
+    let first = *rel.first()?;
+    let end = duration.unwrap_or(f64::MAX);
+    (first < 1.0 && rel.iter().all(|t| *t <= end + 1.0)).then_some(rel)
+}
+
+/// Every keyframe of a file's video stream, read by ffprobe, relative to
+/// the file's start.
+async fn probe_keyframes(
+    s: &AppState,
+    path: &str,
+    stream: i32,
+    duration: Option<f64>,
+) -> Option<Vec<f64>> {
+    let out = tokio::process::Command::new(&s.config.ffprobe)
+        .args(["-v", "error", "-select_streams", &stream.to_string()])
+        .args([
+            "-show_entries",
+            "packet=pts_time,flags",
+            "-of",
+            "csv=p=0",
+            path,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let times = keyframes_from_packets(&String::from_utf8_lossy(&out.stdout));
+    let start = probe_start_time(s, path).await.unwrap_or(0.0);
+    keyframe_grid(&times, start, duration)
+}
+
+/// A file's size and mtime (seconds), what stored keyframes are valid for.
+pub async fn file_stamp(path: &Path) -> Option<(i64, i64)> {
+    let m = tokio::fs::metadata(path).await.ok()?;
+    let mtime = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some((i64::try_from(m.len()).ok()?, i64::try_from(mtime).ok()?))
+}
+
+/// "Keyframe Extractor": find and keep the keyframes of every video whose
+/// container has no index read on demand (anything but Matroska with
+/// Cues), so their video can be copied instead of encoded. No default
+/// triggers, as upstream: it reads every such file whole.
+pub async fn run_keyframe_extraction(ctx: &Ctx) -> Result<(), String> {
+    let s = &ctx.state;
+    let mut after = None;
+    let (mut found, mut skipped) = (0usize, 0usize);
+    loop {
+        let page =
+            s.db.probed_videos(after, PAGE)
+                .await
+                .map_err(|e| e.to_string())?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        after = Some(last.0);
+        for (_, path, info) in page {
+            if ctx.cancelled() {
+                return Ok(());
+            }
+            let Ok(info) = serde_json::from_value::<jf_core::media::MediaInfo>(info) else {
+                continue;
+            };
+            let Some(video) = jf_transcode::decision::main_video(&info) else {
+                continue;
+            };
+            let p = Path::new(&path);
+            // The on-demand index covers it.
+            if s.transcoder
+                .keyframes(p, info.container.as_deref(), video.index)
+                .await
+                .is_some()
+            {
+                skipped += 1;
+                continue;
+            }
+            let Some((size, mtime)) = file_stamp(p).await else {
+                continue;
+            };
+            if s.db
+                .stored_keyframes(&path, size, mtime)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                skipped += 1;
+                continue;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let duration = info.run_time_ticks.map(|t| t as f64 / 10_000_000.0);
+            if let Some(times) = probe_keyframes(s, &path, video.index, duration).await {
+                s.db.store_keyframes(&path, size, mtime, &times)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                found += 1;
+            }
+        }
+    }
+    let pruned = s.db.prune_keyframes().await.map_err(|e| e.to_string())?;
+    tracing::info!(found, skipped, pruned, "keyframes extracted");
+    Ok(())
+}
+
+#[cfg(test)]
+mod batch3_tests {
+    use super::*;
+
+    #[test]
+    fn packet_keyframes() {
+        let out = "0.000000,K__\n0.041708,___\n2.002000,K__\nN/A,K__\n2.002000,K_\n";
+        assert_eq!(keyframes_from_packets(out), vec![0.0, 2.002]);
+    }
+
+    #[test]
+    fn keyframes_are_relative_to_the_start() {
+        // An MPEG-TS recording starting at 1000 s.
+        let grid = keyframe_grid(&[1000.0, 1002.0, 1004.0], 1000.0, Some(6.0)).unwrap();
+        assert_eq!(grid, vec![0.0, 2.0, 4.0]);
+        // Not anchored at the start, or past the end: no grid, so encode.
+        assert!(keyframe_grid(&[1000.0, 1002.0], 0.0, Some(6.0)).is_none());
+        assert!(keyframe_grid(&[5.0, 7.0], 0.0, Some(60.0)).is_none());
+    }
+
+    #[test]
+    fn chapter_times() {
+        // The first chapter: ten seconds in, or a tenth of a short video.
+        assert!((chapter_image_time(0, Some(3_600 * 10_000_000)) - 10.0).abs() < 1e-9);
+        assert!((chapter_image_time(0, Some(30 * 10_000_000)) - 3.0).abs() < 1e-9);
+        assert!((chapter_image_time(600 * 10_000_000, None) - 600.0).abs() < 1e-9);
+        // Never past the end.
+        assert!((chapter_image_time(100 * 10_000_000, Some(50 * 10_000_000)) - 49.0).abs() < 1e-9);
+    }
+}
