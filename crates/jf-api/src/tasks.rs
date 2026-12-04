@@ -216,6 +216,15 @@ pub static TASKS: &[TaskDef] = &[
         },
     },
     TaskDef {
+        key: "MoveTrickplayImages",
+        id_seed: "TrickplayMoveImagesTask",
+        name: "Migrate Trickplay Image Location",
+        description: "Move trickplay files according to the library settings.",
+        category: LIBRARY,
+        // Runs when a library's SaveTrickplayWithMedia changes, and by hand.
+        defaults: |_| Vec::new(),
+    },
+    TaskDef {
         key: "TaskExtractMediaSegments",
         id_seed: "MediaSegmentExtractionTask",
         name: "Media Segment Scan",
@@ -777,6 +786,11 @@ async fn run_task(key: &str, ctx: &Ctx) -> Result<(), String> {
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
+            Ok(())
+        }
+        "MoveTrickplayImages" => {
+            let moved = s.trickplay.move_pass().await.map_err(|e| e.to_string())?;
+            tracing::info!(moved, "trickplay tile sets moved");
             Ok(())
         }
         "TaskExtractMediaSegments" => crate::library_jobs::run_segment_scan(ctx).await,

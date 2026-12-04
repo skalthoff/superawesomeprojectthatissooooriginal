@@ -46,6 +46,68 @@ pub fn tile_path(root: &Path, item: JfId, info: &TrickplayInfo, index: u32) -> P
     set_dir(root, item, info.width, info.tile_width, info.tile_height).join(format!("{index}.jpg"))
 }
 
+/// Where a library with `SaveTrickplayWithMedia` keeps a video's tile
+/// sets: `movie.trickplay/` beside `movie.mkv`, as upstream.
+#[must_use]
+pub fn media_dir(media_path: &str) -> PathBuf {
+    Path::new(media_path).with_extension("trickplay")
+}
+
+/// A tile's file: in the data folder, or else beside the media.
+#[must_use]
+pub fn find_tile(
+    root: &Path,
+    item: JfId,
+    media_path: Option<&str>,
+    info: &TrickplayInfo,
+    index: u32,
+) -> Option<PathBuf> {
+    let file = format!("{index}.jpg");
+    let name = set_name(info.width, info.tile_width, info.tile_height);
+    let ours = item_dir(root, item).join(&name).join(&file);
+    if ours.is_file() {
+        return Some(ours);
+    }
+    let beside = media_dir(media_path?).join(name).join(file);
+    beside.is_file().then_some(beside)
+}
+
+/// Move a tile folder to `to`, replacing what is there. A rename where it
+/// can; across file systems, a copy into `<to>.part` renamed into place,
+/// so a half-written set is never served.
+///
+/// # Errors
+/// If `to` can't be written (a read-only media mount); `from` is then left
+/// as it was.
+pub async fn place_set(from: &Path, to: &Path) -> std::io::Result<()> {
+    if let Some(p) = to.parent() {
+        tokio::fs::create_dir_all(p).await?;
+    }
+    let _ = tokio::fs::remove_dir_all(to).await;
+    if tokio::fs::rename(from, to).await.is_ok() {
+        return Ok(());
+    }
+    let part = to.with_extension("part");
+    let _ = tokio::fs::remove_dir_all(&part).await;
+    let copied = async {
+        tokio::fs::create_dir_all(&part).await?;
+        let mut rd = tokio::fs::read_dir(from).await?;
+        while let Some(e) = rd.next_entry().await? {
+            if e.file_type().await?.is_file() {
+                tokio::fs::copy(e.path(), part.join(e.file_name())).await?;
+            }
+        }
+        tokio::fs::rename(&part, to).await
+    }
+    .await;
+    if let Err(e) = copied {
+        let _ = tokio::fs::remove_dir_all(&part).await;
+        return Err(e);
+    }
+    let _ = tokio::fs::remove_dir_all(from).await;
+    Ok(())
+}
+
 /// How many tile images a set has.
 #[must_use]
 pub fn tile_count(info: &TrickplayInfo) -> i64 {

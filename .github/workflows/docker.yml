@@ -13,6 +13,9 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  # Merge queue runs (only take effect if the repo moves to an organization;
+  # see CONTRIBUTING.md).
+  merge_group:
   workflow_dispatch:
 
 concurrency:
@@ -102,14 +105,14 @@ jobs:
 
       # ---- push the image that passed the smoke test -----------------------
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Push
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |

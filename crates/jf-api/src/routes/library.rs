@@ -56,6 +56,17 @@ fn folder_info(state: &AppState, l: &LibraryRecord) -> Value {
         options = json!({});
     }
     options["PathInfos"] = l.paths.iter().map(|p| json!({ "Path": p })).collect();
+    // Trickplay switches not set on the library follow the server's.
+    let on = state.config.trickplay.enabled;
+    for (key, default) in [
+        ("EnableTrickplayImageExtraction", on),
+        ("ExtractTrickplayImagesDuringLibraryScan", on),
+        ("SaveTrickplayWithMedia", false),
+    ] {
+        if options.get(key).is_none_or(Value::is_null) {
+            options[key] = default.into();
+        }
+    }
     let running = state.refresher.is_running(l.id);
     json!({
         "Name": l.name,
@@ -252,6 +263,23 @@ async fn update_options(
         o.remove("PathInfos");
     }
     s.db.update_library_options(lib.id, &options).await?;
+    // Trickplay switched on: make tiles now. Kept beside the media or not:
+    // move the existing ones.
+    let flag = |o: &Value, k: &str| o.get(k).and_then(Value::as_bool);
+    let on = s.config.trickplay.enabled;
+    let enabled = |o: &Value| flag(o, "EnableTrickplayImageExtraction").unwrap_or(on);
+    let beside = |o: &Value| flag(o, "SaveTrickplayWithMedia").unwrap_or(false);
+    if enabled(&options) && !enabled(&lib.options) {
+        s.trickplay.trigger();
+    }
+    if beside(&options) != beside(&lib.options) {
+        let w = s.trickplay.clone();
+        tokio::spawn(async move {
+            if let Err(e) = w.move_pass().await {
+                tracing::warn!(error = %e, "moving trickplay tiles failed");
+            }
+        });
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -307,6 +335,14 @@ async fn refresh_item(
     q: Q,
 ) -> ApiResult<StatusCode> {
     let item = s.db.item(id).await?.ok_or(ApiError::NotFound)?;
+    // "Replace existing trickplay images": made again by the background
+    // job, for this video or every video under it.
+    if q.bool("RegenerateTrickplay").unwrap_or(false) {
+        let n = s.db.regenerate_trickplay(item.id).await?;
+        if n > 0 {
+            s.trickplay.trigger();
+        }
+    }
     if item.kind == jf_core::item::ItemKind::CollectionFolder {
         spawn_refresh(&s, item.id);
         return Ok(StatusCode::NO_CONTENT);
@@ -318,9 +354,8 @@ async fn refresh_item(
     let metadata_mode = mode_of("MetadataRefreshMode");
     let image_mode = mode_of("ImageRefreshMode");
     let passive = |m: &str| m == "none" || m == "validationonly";
-    let regenerate_trickplay = q.bool("RegenerateTrickplay").unwrap_or(false);
     // Neither asks for anything new.
-    if passive(&metadata_mode) && passive(&image_mode) && !regenerate_trickplay {
+    if passive(&metadata_mode) && passive(&image_mode) {
         return Ok(StatusCode::NO_CONTENT);
     }
     let mode = if passive(&metadata_mode) {
@@ -347,24 +382,6 @@ async fn refresh_item(
             })
             .await?;
         ids.extend(inside.into_iter().map(|i| i.id));
-    }
-    if regenerate_trickplay {
-        // Drop the tiles (the generator would otherwise reuse them) and
-        // queue the videos again.
-        s.db.forget_trickplay(&ids).await?;
-        let root = s.config.trickplay_dir();
-        for id in &ids {
-            let dir = jf_trickplay::item_dir(&root, *id);
-            if let Err(e) = tokio::fs::remove_dir_all(&dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(dir = %dir.display(), error = %e, "removing trickplay tiles");
-            }
-        }
-        s.trickplay.trigger();
-    }
-    if passive(&metadata_mode) && passive(&image_mode) {
-        return Ok(StatusCode::NO_CONTENT);
     }
     let (r, hub, lib) = (s.refresher.clone(), s.hub.clone(), item.library_id);
     tokio::spawn(async move {

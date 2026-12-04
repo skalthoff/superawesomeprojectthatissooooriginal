@@ -249,6 +249,22 @@ async fn get_config(State(s): State<AppState>, _: Admin) -> ApiResult<Json<Value
     let settings = s.settings().await;
     let mut v = overlay(default_config(), &stored);
     v["ServerName"] = settings.server_name.into();
+    // What the trickplay job runs with; set in the [trickplay] table.
+    let t = &s.config.trickplay;
+    v["TrickplayOptions"] = json!({
+        "EnableHwAcceleration": t.hw_decode,
+        "EnableHwEncoding": false,
+        "EnableKeyFrameOnlyExtraction": t.keyframes_only,
+        "ScanBehavior": "NonBlocking",
+        "ProcessPriority": "Idle",
+        "Interval": t.interval_ms.max(1000),
+        "WidthResolutions": t.widths,
+        "TileWidth": t.tile_width,
+        "TileHeight": t.tile_height,
+        "Qscale": t.jpeg_qscale,
+        "JpegQuality": 90,
+        "ProcessThreads": 0,
+    });
     v["UICulture"] = settings.ui_culture.into();
     v["PreferredMetadataLanguage"] = settings.preferred_metadata_language.into();
     v["MetadataCountryCode"] = settings.metadata_country_code.into();

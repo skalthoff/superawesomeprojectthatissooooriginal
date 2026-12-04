@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Merge queue runs (only take effect if the repo moves to an organization;
+  # see CONTRIBUTING.md).
+  merge_group:
 
 # A newer push to the same PR cancels the older run.
 concurrency:

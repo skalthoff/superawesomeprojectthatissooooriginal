@@ -119,6 +119,18 @@ fn playlist(body: String) -> Response {
 }
 
 /// Who a request belongs to, for stopping its encodes on a seek.
+/// Tell the transcoder which device the play session is on, so the
+/// device's previous play session (the episode it skipped past) stops.
+fn claim(s: &AppState, q: &Q, auth: &Authed) -> String {
+    let who = owner(q, auth);
+    if let Some(device) = q.str("DeviceId").or(auth.client.device_id.as_deref())
+        && device != who
+    {
+        s.transcoder.claim(device, &who);
+    }
+    who
+}
+
 fn owner(q: &Q, auth: &Authed) -> String {
     q.str("PlaySessionId")
         .or_else(|| q.str("DeviceId"))
@@ -135,6 +147,7 @@ async fn master(
     q: Q,
 ) -> ApiResult<Response> {
     let src = source(&s, &auth, id, &q).await?;
+    claim(&s, &q, &auth);
     let raw = raw.unwrap_or_default();
     let levels = plan::levels(&src.target, &src.info, s.config.transcoding.max_levels);
     let variants = plan::variants(&src.target, &src.info, &levels, |i| {
@@ -173,7 +186,24 @@ async fn master(
             });
         }
     }
-    Ok(playlist(segments::master_playlist(&variants, &subs)))
+    let mut body = segments::master_playlist(&variants, &subs);
+    // Trickplay tile playlists, for players that show them from the
+    // stream (Apple's), as upstream does unless EnableTrickplay=false.
+    if q.bool("EnableTrickplay").unwrap_or(true) {
+        let token = auth.client.token.clone().unwrap_or_default();
+        let sets = s.db.trickplay_infos(&[src.id]).await?;
+        for t in sets.get(&src.id).into_iter().flatten() {
+            body.push_str(&format!(
+                "#EXT-X-IMAGE-STREAM-INF:BANDWIDTH={},RESOLUTION={}x{},CODECS=\"jpeg\",URI=\"Trickplay/{}/tiles.m3u8?MediaSourceId={}&ApiKey={token}\"\n",
+                t.bandwidth,
+                t.width,
+                t.height,
+                t.width,
+                src.id.to_n(),
+            ));
+        }
+    }
+    Ok(playlist(body))
 }
 
 /// The playlist of one level, with segment URLs relative to `prefix`.
@@ -243,7 +273,7 @@ async fn level_file(
     let stream = tokio::task::spawn_blocking(move || Stream::new(spec))
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let who = owner(&q, &auth);
+    let who = claim(&s, &q, &auth);
     let ext = src.target.container.extension();
 
     let path = if file.eq_ignore_ascii_case("init.mp4") {

@@ -232,6 +232,7 @@ pub struct ServerInfo {
 pub struct Webhooks {
     config: Arc<RwLock<WebhookConfig>>,
     http: reqwest::Client,
+    health: Arc<send::Health>,
 }
 
 impl Webhooks {
@@ -245,6 +246,7 @@ impl Webhooks {
         Self {
             config: Arc::new(RwLock::new(config)),
             http,
+            health: Arc::default(),
         }
     }
 
@@ -284,7 +286,7 @@ impl Webhooks {
                     config.server_url.clone()
                 }),
             );
-            send::all(&this.http, &config, &data).await;
+            send::all(&this.http, &this.health, &config, &data).await;
         });
     }
 
@@ -299,7 +301,7 @@ impl Webhooks {
             .insert("ServerVersion".into(), Field::Str(server.version.clone()));
         data.fields
             .insert("ServerUrl".into(), Field::Str(config.server_url.clone()));
-        send::all(&self.http, &config, &data).await;
+        send::all(&self.http, &self.health, &config, &data).await;
     }
 }
 

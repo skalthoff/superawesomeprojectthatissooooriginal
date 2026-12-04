@@ -748,6 +748,11 @@ async fn stopped(
     auth: Authed,
     Json(r): Json<PlaybackReport>,
 ) -> ApiResult<StatusCode> {
+    // The player left: its encodes stop now rather than when they idle
+    // out. Their segments stay cached for coming back.
+    if let Some(ps) = r.play_session_id.as_deref().filter(|p| !p.is_empty()) {
+        s.transcoder.stop_owner(ps);
+    }
     if let Some((user, item)) = report_target(&s, &auth, &r).await? {
         s.sessions.stopped(&auth).await;
         if r.failed {
