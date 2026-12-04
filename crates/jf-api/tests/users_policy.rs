@@ -14,6 +14,9 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 fn client(device: &str) -> String {
+    if device.is_empty() {
+        return r#"MediaBrowser Client="Jellyfin Web", Device="Firefox", Version="10.11.0""#.into();
+    }
     format!(
         r#"MediaBrowser Client="Jellyfin Web", Device="Firefox", DeviceId="{device}", Version="10.11.0""#
     )
@@ -239,6 +242,11 @@ async fn devices_sessions_and_schedules_limit_sign_in() {
     .await;
     assert_eq!(
         h.login_on("phone", "kid", "pw").await.status,
+        StatusCode::FORBIDDEN
+    );
+    // Leaving the device id out doesn't get around the list.
+    assert_eq!(
+        h.login_on("", "kid", "pw").await.status,
         StatusCode::FORBIDDEN
     );
     assert_eq!(h.login_on("tv-1", "kid", "pw").await.status, StatusCode::OK);

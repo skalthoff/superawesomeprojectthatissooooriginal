@@ -79,11 +79,18 @@ pub fn require_playback(auth: &Authed) -> ApiResult<()> {
 
 /// Narrow what `PlaybackInfo` may offer a video: without remuxing no
 /// stream copy, and without video transcoding nothing that re-encodes.
+/// Without audio transcoding any HLS plan might need to re-encode the
+/// audio, so the client is left to play the file itself (upstream forces
+/// an audio copy the client may not decode; this is the safe side).
 pub fn limit_video_playback(auth: &Authed, req: &mut jf_transcode::PlaybackRequest) {
     if !allows(auth, "EnablePlaybackRemuxing") {
         req.enable_direct_stream = false;
     }
     if !allows(auth, "EnableVideoPlaybackTranscoding") {
+        req.enable_transcoding = false;
+    }
+    if !allows(auth, "EnableAudioPlaybackTranscoding") {
+        req.enable_direct_stream = false;
         req.enable_transcoding = false;
     }
 }
@@ -113,6 +120,12 @@ pub fn mark_sources(auth: &Authed, is_audio: bool, sources: &mut [Value]) {
 /// `EnableVideoPlaybackTranscoding`; one that copies it needs remuxing.
 pub fn check_hls(auth: &Authed, target: &jf_transcode::decision::Target) -> ApiResult<()> {
     require_playback(auth)?;
+    if matches!(
+        target.audio,
+        Some(jf_transcode::decision::AudioTarget::Encode { .. })
+    ) {
+        require(auth, "EnableAudioPlaybackTranscoding")?;
+    }
     match target.video {
         jf_transcode::decision::VideoTarget::Copy => {
             if allows(auth, "EnablePlaybackRemuxing")
@@ -222,9 +235,10 @@ pub async fn check_sign_in(
         tracing::info!(user = %user.name, "sign-in refused: outside the user's access schedule");
         return Err(ApiError::Forbidden);
     }
-    if let Some(dev) = device_id
-        && !may_use_device(user, dev)
-    {
+    // A client that leaves out its device id signs in as "unknown", which
+    // a device allowlist doesn't cover.
+    let dev = device_id.unwrap_or("unknown");
+    if !may_use_device(user, dev) {
         tracing::info!(user = %user.name, device = dev, "sign-in refused: device not allowed");
         return Err(ApiError::Forbidden);
     }
