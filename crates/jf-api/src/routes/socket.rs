@@ -220,8 +220,24 @@ async fn target(s: &AppState, auth: &Authed, id: &str) -> ApiResult<()> {
     match s.hub.session_user(id).await {
         None => Err(ApiError::NotFound),
         Some(owner) if crate::policy::may_control(auth, owner) => Ok(()),
+        Some(_) if joined(s, auth, id).await? => Ok(()),
         Some(_) => Err(ApiError::Forbidden),
     }
+}
+
+/// Whether the caller has joined the session as an additional user, which
+/// lets them control it, as upstream's `ContainsUser`.
+async fn joined(s: &AppState, auth: &Authed, id: &str) -> ApiResult<bool> {
+    let Some(me) = auth.user_id() else {
+        return Ok(false);
+    };
+    let Some(sess) = crate::routes::sessions::session_by_id(s, id).await? else {
+        return Ok(false);
+    };
+    Ok(s.sessions
+        .get(&sess.token)
+        .await
+        .is_some_and(|l| l.additional_users.iter().any(|(u, _)| *u == me)))
 }
 
 async fn send(s: &AppState, id: &str, kind: &str, data: Value) -> ApiResult<StatusCode> {
