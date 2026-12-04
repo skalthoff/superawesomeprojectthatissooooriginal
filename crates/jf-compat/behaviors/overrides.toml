@@ -52,3 +52,15 @@ note = "Live TV channels only"
 [item."UserConfiguration.DisplayCollectionsView"]
 status = "dropped"
 note = "stored by 12.4 but no server code reads it"
+
+# "UserDeleted" is also an activity log type (jf-api/src/activity.rs), which
+# the literal check can't tell from the socket message; that isn't sent yet.
+[item."SessionMessageType.UserDeleted"]
+status = "missing"
+note = "only the activity log type exists; the socket message isn't sent"
+
+# Cancelling is a flag the running task checks, so the handler neither
+# awaits nor returns more than 204, which the stub heuristic flags.
+[item."DELETE /ScheduledTasks/Running/{taskId}"]
+status = "implemented"
+note = "sets the running task's cancel flag (jf-api tasks.rs stop_by_id)"

@@ -834,3 +834,196 @@ async fn lyrics() {
         .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
 }
+
+impl Harness {
+    /// Run a scheduled task by its key and wait for it to end; returns its
+    /// `LastExecutionResult`.
+    async fn run_task(&self, key: &str) -> Value {
+        let tasks = self.get("/ScheduledTasks").await;
+        let id = tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["Key"] == key)
+            .unwrap_or_else(|| panic!("no task {key}"))["Id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (st, _) = self
+            .call("POST", &format!("/ScheduledTasks/Running/{id}"), None)
+            .await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        for _ in 0..300 {
+            let t = self.get(&format!("/ScheduledTasks/{id}")).await;
+            if t["State"] == "Idle" && t["LastExecutionResult"].is_object() {
+                return t["LastExecutionResult"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("task {key} did not finish");
+    }
+}
+
+/// Two seconds of a tone at `volume`.
+fn tone(root: &Path, rel: &str, volume: f64, meta: &[(&str, &str)]) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=2",
+    ])
+    .arg("-af")
+    .arg(format!("volume={volume}"));
+    for (k, v) in meta {
+        cmd.arg("-metadata").arg(format!("{k}={v}"));
+    }
+    assert!(cmd.arg(&p).status().unwrap().success());
+}
+
+#[tokio::test]
+async fn audio_normalization_task() {
+    let media = tempfile::tempdir().unwrap();
+    let (on, off) = (media.path().join("on"), media.path().join("off"));
+    for (n, vol) in [(1, 1.0), (2, 0.25)] {
+        tone(
+            &on,
+            &format!("Band/Loud/0{n} T{n}.flac"),
+            vol,
+            &[
+                ("title", &format!("T{n}")),
+                ("artist", "Band"),
+                ("album", "Loud"),
+                ("track", &n.to_string()),
+            ],
+        );
+    }
+    tone(
+        &off,
+        "Other/Quiet/01 Q.flac",
+        0.5,
+        &[("title", "Q"), ("artist", "Other"), ("album", "Quiet")],
+    );
+    let h = Harness::new().await;
+    let lib_on = h
+        .state
+        .db
+        .create_library(
+            "On",
+            Some("music"),
+            &[on.to_str().unwrap().to_owned()],
+            &json!({"EnableLUFSScan": true}),
+        )
+        .await
+        .unwrap();
+    let lib_off = h
+        .state
+        .db
+        .create_library(
+            "Off",
+            Some("music"),
+            &[off.to_str().unwrap().to_owned()],
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    h.state.refresher.refresh_library(lib_on.id).await.unwrap();
+    h.state.refresher.refresh_library(lib_off.id).await.unwrap();
+
+    let result = h.run_task("AudioNormalization").await;
+    assert_eq!(result["Status"], "Completed", "{result}");
+
+    let tracks = h
+        .get(&format!(
+            "/Items?ParentId={}&IncludeItemTypes=Audio&Recursive=true&SortBy=IndexNumber",
+            lib_on.id
+        ))
+        .await;
+    let gain = |n: usize| tracks["Items"][n]["NormalizationGain"].as_f64().unwrap();
+    // A quarter of the amplitude is about 12 dB quieter, so 12 dB more gain.
+    assert!(
+        (gain(1) - gain(0) - 12.04).abs() < 0.5,
+        "{} {}",
+        gain(0),
+        gain(1)
+    );
+    let albums = h
+        .get(&format!(
+            "/Items?ParentId={}&IncludeItemTypes=MusicAlbum&Recursive=true",
+            lib_on.id
+        ))
+        .await;
+    let album_gain = albums["Items"][0]["NormalizationGain"].as_f64().unwrap();
+    assert!(album_gain > gain(0) && album_gain < gain(1), "{album_gain}");
+
+    // The library without EnableLUFSScan is left alone.
+    let other = h
+        .get(&format!(
+            "/Items?ParentId={}&IncludeItemTypes=Audio&Recursive=true",
+            lib_off.id
+        ))
+        .await;
+    assert!(
+        other["Items"][0].get("NormalizationGain").is_none(),
+        "{other}"
+    );
+}
+
+#[tokio::test]
+async fn missing_lyrics_task() {
+    use std::sync::atomic::Ordering;
+    let media = tempfile::tempdir().unwrap();
+    let (yes, no) = (media.path().join("yes"), media.path().join("no"));
+    for root in [&yes, &no] {
+        track(
+            root,
+            "Band/Record/02 Known.flac",
+            &[("title", "Known"), ("artist", "Band"), ("album", "Record")],
+        );
+    }
+    let (url, calls) = fake_lrclib().await;
+    let h = Harness::with_lrclib(url).await;
+    let lib = h
+        .state
+        .db
+        .create_library(
+            "Yes",
+            Some("music"),
+            &[yes.to_str().unwrap().to_owned()],
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    let skipped = h
+        .state
+        .db
+        .create_library(
+            "No",
+            Some("music"),
+            &[no.to_str().unwrap().to_owned()],
+            &json!({"DisabledLyricFetchers": ["LrcLib"]}),
+        )
+        .await
+        .unwrap();
+    h.state.refresher.refresh_library(lib.id).await.unwrap();
+    h.state.refresher.refresh_library(skipped.id).await.unwrap();
+
+    let result = h.run_task("DownloadLyrics").await;
+    assert_eq!(result["Status"], "Completed", "{result}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let found = h
+        .get(&format!(
+            "/Items?ParentId={}&IncludeItemTypes=Audio&Recursive=true",
+            lib.id
+        ))
+        .await;
+    assert_eq!(found["Items"][0]["HasLyrics"], true);
+    // Stored, so a second run asks nothing.
+    h.run_task("DownloadLyrics").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

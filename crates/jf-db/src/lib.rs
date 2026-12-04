@@ -3,14 +3,17 @@
 //! All SQL lives in this crate. Callers get typed functions, never a raw
 //! connection, so the schema can change without touching the API layer.
 
+mod activity;
 mod collections;
 mod edit;
 mod images;
 mod import;
 mod items;
 mod libraries;
+mod library_tasks;
 mod lyrics;
 mod music;
+mod name_images;
 mod names;
 mod play_events;
 mod playlists;
@@ -33,12 +36,14 @@ use std::time::Duration;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
+pub use activity::{Activity, ActivityQuery, ActivitySort, NewActivity};
 pub use collections::collections_folder_id;
 pub use edit::{EditField, EditValue, ItemEdit};
 pub use images::{NewImage, allows_multiple};
 pub use import::{ImportedSession, ImportedUser};
 pub use items::{ExtraFilter, Item, ItemQuery, ItemSort, LinkedFilter};
 pub use libraries::{LibraryRecord, ScanStats, library_id_for_name};
+pub use library_tasks::LoudnessTarget;
 pub use lyrics::StoredLyrics;
 pub use music::{
     AlbumTrackRow, AlbumUpdate, ArtTarget, Link, LinkType, LyricRow, TagTarget, TrackTagResult,

@@ -49,13 +49,23 @@ pub(crate) async fn lookup(s: &AppState, id: JfId) -> ApiResult<Option<(ItemKind
 /// A `BaseItemDto` for a name.
 pub(crate) async fn name_dto(s: &AppState, kind: ItemKind, name: &str) -> Value {
     let server_id = s.settings().await.server_id;
+    let id = name_id(kind, name);
+    let mut tags = serde_json::Map::new();
+    for img in s.db.name_images(id).await.unwrap_or_default() {
+        if img.idx == 0 && img.image_type != "Backdrop" {
+            tags.insert(
+                img.image_type.clone(),
+                crate::item_dto::image_tag(&img).into(),
+            );
+        }
+    }
     json!({
         "Name": name,
         "ServerId": server_id,
         "Id": name_id(kind, name),
         "Type": kind.as_str(),
         "IsFolder": kind != ItemKind::Person,
-        "ImageTags": {},
+        "ImageTags": tags,
         "BackdropImageTags": [],
         "ImageBlurHashes": {},
         "LocationType": "FileSystem",

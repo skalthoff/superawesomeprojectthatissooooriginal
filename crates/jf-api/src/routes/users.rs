@@ -29,16 +29,19 @@ pub fn router() -> Router<AppState> {
 async fn authenticate_by_name(
     State(state): State<AppState>,
     client: ClientInfo,
+    crate::network::ClientIp(ip): crate::network::ClientIp,
     Json(body): Json<AuthenticateUserByName>,
 ) -> ApiResult<Json<Value>> {
     let name = body.username.unwrap_or_default();
     let pw = body.pw.unwrap_or_default();
     let Some(user) = state.db.user_by_name(name.trim()).await? else {
         auth_failed(&state, &client, name.trim(), None).await;
+        crate::activity::sign_in_failed(&state, name.trim(), ip).await;
         return Err(ApiError::Unauthorized);
     };
     if !verify_password(&user, pw.clone()).await? {
         auth_failed(&state, &client, name.trim(), Some(user.id)).await;
+        crate::activity::sign_in_failed(&state, name.trim(), ip).await;
         return Err(ApiError::Unauthorized);
     }
     // An imported Jellyfin hash is replaced with Argon2 on first login.
@@ -54,7 +57,9 @@ async fn authenticate_by_name(
         return Err(ApiError::Forbidden);
     }
 
-    Ok(Json(sign_in(&state, &user, &client).await?))
+    let result = sign_in(&state, &user, &client).await?;
+    crate::activity::signed_in(&state, &user, ip).await;
+    Ok(Json(result))
 }
 
 /// The "authentication failure" webhook.

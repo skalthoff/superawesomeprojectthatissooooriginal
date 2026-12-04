@@ -283,11 +283,10 @@ async fn update_options(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// "Scan All Libraries": runs the scan task, so the dashboard shows its
+/// progress and result, as Jellyfin queues its scan task.
 async fn refresh_all(State(s): State<AppState>, _: Admin) -> StatusCode {
-    let r = s.refresher.clone();
-    tokio::spawn(async move {
-        r.refresh_all().await;
-    });
+    s.tasks.start_key(&s, "RefreshLibrary");
     StatusCode::NO_CONTENT
 }
 

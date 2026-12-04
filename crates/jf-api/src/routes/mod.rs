@@ -10,7 +10,8 @@ pub(crate) mod items;
 mod library;
 mod livetv;
 mod localization;
-mod lyrics;
+pub(crate) mod logs;
+pub(crate) mod lyrics;
 mod media_segments;
 pub(crate) mod music;
 pub(crate) mod names;
@@ -69,6 +70,7 @@ pub fn router() -> Router<AppState> {
         .merge(lyrics::router())
         .merge(playlists::router())
         .merge(admin::router())
+        .merge(logs::router())
         .merge(quickconnect::router())
         .merge(usage_stats::router())
         .merge(usage_stats::web_router())

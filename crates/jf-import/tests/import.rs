@@ -51,6 +51,8 @@ CREATE TABLE Devices (Id INTEGER PRIMARY KEY, AccessToken TEXT, AppName TEXT, Ap
   IsActive INTEGER, UserId TEXT);
 CREATE TABLE ApiKeys (Id INTEGER PRIMARY KEY, AccessToken TEXT, DateCreated TEXT,
   DateLastActivity TEXT, Name TEXT);
+CREATE TABLE ActivityLogs (Id INTEGER PRIMARY KEY, Name TEXT, Overview TEXT, ShortOverview TEXT,
+  Type TEXT, UserId TEXT, ItemId TEXT, DateCreated TEXT, LogSeverity INTEGER, RowVersion INTEGER);
 CREATE TABLE BaseItems (Id TEXT PRIMARY KEY, Type TEXT, Path TEXT, Name TEXT, OriginalTitle TEXT,
   ForcedSortName TEXT, Overview TEXT, Tagline TEXT, OfficialRating TEXT, CommunityRating REAL,
   CriticRating REAL, ProductionYear INTEGER, PremiereDate TEXT, EndDate TEXT, IndexNumber INTEGER,
@@ -126,7 +128,7 @@ async fn imports_users_libraries_metadata_and_history() {
         &cfg,
         "root/default/Movies/options.xml",
         format!(
-            "<?xml version=\"1.0\"?>\n<LibraryOptions>\n  <PathInfos>\n    <MediaPathInfo>\n      <Path>{}</Path>\n    </MediaPathInfo>\n  </PathInfos>\n</LibraryOptions>\n",
+            "<?xml version=\"1.0\"?>\n<LibraryOptions>\n  <EnableLUFSScan>false</EnableLUFSScan>\n  <PathInfos>\n    <MediaPathInfo>\n      <Path>{}</Path>\n    </MediaPathInfo>\n  </PathInfos>\n</LibraryOptions>\n",
             media.join("movies").display()
         )
         .as_bytes(),
@@ -141,6 +143,11 @@ async fn imports_users_libraries_metadata_and_history() {
     touch(&cfg, "root/default/Collections/boxsets.collection", b"");
     // A poster in Jellyfin's own metadata folder.
     touch(&cfg, "metadata/library/ab/alien/poster.jpg", b"jpeg");
+    touch(
+        &cfg,
+        "metadata/People/S/Sigourney Weaver/folder.jpg",
+        b"jpeg",
+    );
 
     let movie = JfId::for_item(
         ItemKind::Movie.type_full_name(),
@@ -204,6 +211,14 @@ async fn imports_users_libraries_metadata_and_history() {
             (chrono::Utc::now() - chrono::Duration::days(2)).format("%Y-%m-%d %H:%M:%S"),
             g(alice)
         )),
+        q(format!(
+            "INSERT INTO ActivityLogs (Name, ShortOverview, Type, UserId, DateCreated, LogSeverity)
+             VALUES ('alice successfully authenticated', 'IP address: 10.0.0.2',
+                     'AuthenticationSucceeded', '{}', '2025-03-01 10:00:00', 2),
+                    ('Scan Media Library failed', NULL, 'TaskFailed',
+                     '00000000-0000-0000-0000-000000000000', '2025-03-02 10:00:00', 4)",
+            g(alice)
+        )),
         q("INSERT INTO ApiKeys (AccessToken, Name, DateCreated)
              VALUES ('seerrkey', 'Jellyseerr', '2025-01-01 00:00:00')"
             .into()),
@@ -244,6 +259,17 @@ async fn imports_users_libraries_metadata_and_history() {
                 0, 1000, 1500, X'4c4b4e', '2024-01-01 00:00:00')",
             g(JfId::new_random()),
             g(movie)
+        )),
+        // A cast photo, on the old Person item under metadata/People.
+        q(format!(
+            "INSERT INTO BaseItems (Id, Type, Path, Name) VALUES ('{p}',
+               'MediaBrowser.Controller.Entities.Person',
+               '%MetadataPath%/People/S/Sigourney Weaver', 'Sigourney Weaver');
+             INSERT INTO BaseItemImageInfos VALUES ('{}', '{p}',
+               '%MetadataPath%/People/S/Sigourney Weaver/folder.jpg', 0, 400, 600, NULL,
+               '2024-01-01 00:00:00')",
+            g(JfId::new_random()),
+            p = g(person)
         )),
         q(format!(
             "INSERT INTO UserData (ItemId, UserId, CustomDataKey, IsFavorite, LastPlayedDate,
@@ -636,7 +662,21 @@ async fn imports_users_libraries_metadata_and_history() {
         (1, 1, 0),
         "libraries came from the prescan"
     );
+    assert_eq!(video.activity_log, 2);
+    let (log, _) = db.activity(&jf_db::ActivityQuery::default()).await.unwrap();
+    assert_eq!(log[0].severity, "Error");
+    assert_eq!(log[0].user_id, None);
+    assert_eq!(log[1].user_id, Some(alice));
+    assert_eq!(
+        log[1].short_overview.as_deref(),
+        Some("IP address: 10.0.0.2")
+    );
     assert_eq!(db.libraries().await.unwrap().len(), 2);
+    assert_eq!(
+        db.library(movies_lib).await.unwrap().unwrap().options,
+        serde_json::json!({ "EnableLUFSScan": false }),
+        "library settings come across"
+    );
     assert!(
         db.item(late).await.unwrap().is_some(),
         "rescanned at import"
@@ -713,6 +753,16 @@ async fn imports_users_libraries_metadata_and_history() {
         hooks.discord_options.len(),
         2,
         "both servers' Discord hooks carried over"
+    );
+    assert_eq!(video.name_images, 1);
+    let photo = db
+        .name_images(jf_db::name_id(ItemKind::Person, "Sigourney Weaver"))
+        .await
+        .unwrap();
+    assert_eq!(photo.len(), 1, "cast photo kept by the person's id");
+    assert!(
+        photo[0].path.starts_with(image_dir.to_str().unwrap()),
+        "copied out of the old config folder"
     );
     let settings = db.server_settings("x").await.unwrap();
     assert_eq!(settings.server_id, server_id, "clients see the same server");
