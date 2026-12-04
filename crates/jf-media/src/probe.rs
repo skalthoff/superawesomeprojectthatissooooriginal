@@ -262,7 +262,11 @@ fn normalize(raw: Raw, path: &Path) -> MediaInfo {
                 .bit_rate
                 .as_deref()
                 .and_then(|b| b.parse().ok())
-                .or_else(|| tag(&s.tags, "BPS").and_then(|b| b.parse().ok())),
+                .or_else(|| {
+                    tag(&s.tags, "BPS")
+                        .or_else(|| tag(&s.tags, "BPS-eng"))
+                        .and_then(|b| b.parse().ok())
+                }),
             width: s.width,
             height: s.height,
             aspect_ratio: s.display_aspect_ratio.filter(|a| a != "0:1"),

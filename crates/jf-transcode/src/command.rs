@@ -503,6 +503,10 @@ pub fn build(
             if let Some(b) = bitrate {
                 push(&mut a, &["-b:a:0", &b.to_string()]);
             }
+            // Fill holes in the source's audio (broadcast recordings
+            // have them) with silence, so players that lay audio end to
+            // end don't drift ahead of the picture.
+            push(&mut a, &["-af:a:0", "aresample=async=1"]);
         }
     }
 
@@ -795,6 +799,14 @@ fn encoder_args(
     if codec == VideoCodec::Hevc && spec.container == SegmentContainer::Mp4 {
         // Apple players want the hvc1 sample entry.
         push(a, &["-tag:v:0", "hvc1"]);
+    }
+    if spec.container == SegmentContainer::Mp4 && codec != VideoCodec::Av1 {
+        // No B-frames in fMP4: with them the muxer delays the video and
+        // undoes it with an edit list, which players that ignore edit
+        // lists (Firefox through hls.js) don't apply, so the picture
+        // runs two to four frames behind the sound. AV1 doesn't reorder
+        // its output.
+        push(a, &["-bf:v:0", "0"]);
     }
     // Keyframes exactly on the segment grid: forced by time, and the GOP
     // set to one segment so the encoder adds none in between.

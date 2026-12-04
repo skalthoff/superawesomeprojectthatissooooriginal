@@ -30,7 +30,6 @@ pub fn router() -> Router<AppState> {
             get(default_metadata_options),
         )
         .route("/library/physicalpaths", get(physical_paths))
-        .route("/backup", get(|_: Admin| async { Json(json!([])) }))
         .route("/getutctime", get(utc_time))
         .route("/userviews/groupingoptions", get(grouping_options))
         .route("/users/{uid}/groupingoptions", get(user_grouping_options))
@@ -196,9 +195,9 @@ async fn physical_paths(State(s): State<AppState>, _: Admin) -> ApiResult<Json<V
 }
 
 async fn utc_time() -> Json<Value> {
-    let now = chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%S%.7fZ")
-        .to_string();
+    // .NET writes seven fractional digits; chrono's `%.7f` doesn't exist
+    // (it panicked here), so pad microseconds.
+    let now = format!("{}0Z", chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6f"));
     Json(json!({ "RequestReceptionTime": now, "ResponseTransmissionTime": now }))
 }
 

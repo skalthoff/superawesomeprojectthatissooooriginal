@@ -141,7 +141,7 @@ async fn run(
                 }
             }
             () = tasks_tick => {
-                let list = json!([crate::routes::admin::task_dto(&s)]);
+                let list = crate::routes::admin::task_list(&s);
                 let msg = message("ScheduledTasksInfo", list);
                 if socket.send(Message::Text(msg.into())).await.is_err() {
                     break;

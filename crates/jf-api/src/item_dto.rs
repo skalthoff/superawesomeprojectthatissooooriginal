@@ -169,9 +169,31 @@ fn video_type(item: &Item) -> &'static str {
 
 /// The parsed probe result of an item, if any.
 pub fn media_info(item: &Item) -> Option<MediaInfo> {
-    item.media_info
+    let mut info: MediaInfo = item
+        .media_info
         .as_ref()
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .and_then(|v| serde_json::from_value(v.clone()).ok())?;
+    if info.bitrate.is_none() {
+        info.bitrate = estimated_bitrate(&info, item.size);
+    }
+    Some(info)
+}
+
+/// The file's overall bitrate when the probe (or the old server's
+/// database) didn't record one: its size over its length, else the sum of
+/// its streams'. Without it, playback would never be held to the client's
+/// bitrate limit.
+fn estimated_bitrate(info: &MediaInfo, size: Option<i64>) -> Option<i64> {
+    let ticks = info.run_time_ticks.filter(|t| *t > 0);
+    if let (Some(size), Some(ticks)) = (size.filter(|s| *s > 0), ticks) {
+        let bits = i128::from(size) * 8 * 10_000_000 / i128::from(ticks);
+        return i64::try_from(bits).ok();
+    }
+    let streams: i64 = info.streams.iter().filter_map(|s| s.bit_rate).sum();
+    info.streams
+        .iter()
+        .any(|s| s.kind == "Video" && s.bit_rate.is_some())
+        .then_some(streams)
 }
 
 /// One `MediaSourceInfo` for a video item (or one of its versions).
@@ -400,6 +422,21 @@ pub async fn item_dtos(
             state.db.have_stored_lyrics(&music_ids).await?,
         )
     };
+    // Trickplay tile sets, by media source (each version is its own item).
+    let mut trickplay = if opts.has("Trickplay") {
+        let video: Vec<JfId> = items
+            .iter()
+            .filter(|i| i.kind.media_type() == Some("Video"))
+            .map(|i| i.id)
+            .collect();
+        if video.is_empty() {
+            HashMap::new()
+        } else {
+            state.db.trickplay_infos(&video).await?
+        }
+    } else {
+        HashMap::new()
+    };
     let libraries: HashMap<JfId, Option<String>> =
         if items.iter().any(|i| i.kind == ItemKind::CollectionFolder) {
             state
@@ -586,9 +623,26 @@ pub async fn item_dtos(
                     .is_some_and(|a| a.iter().any(|s| s["Type"] == "Subtitle"))
                     .into();
             }
+            if opts.has("Trickplay") {
+                // Other versions' sets too, keyed by their source id.
+                let others: Vec<JfId> = sources
+                    .iter()
+                    .filter_map(|src| src["Id"].as_str()?.parse::<JfId>().ok())
+                    .filter(|id| *id != item.id && !trickplay.contains_key(id))
+                    .collect();
+                if !others.is_empty() {
+                    trickplay.extend(state.db.trickplay_infos(&others).await?);
+                }
+                let ids = sources
+                    .iter()
+                    .filter_map(|src| src["Id"].as_str()?.parse::<JfId>().ok());
+                v["Trickplay"] = trickplay_dto(&trickplay, ids);
+            }
             if opts.has("MediaSources") {
                 v["MediaSources"] = sources.into();
             }
+        } else if item.kind.media_type() == Some("Video") && opts.has("Trickplay") {
+            v["Trickplay"] = trickplay_dto(&trickplay, std::iter::once(item.id));
         }
         if opts.all {
             let extras = state.db.extras(item.id).await?;
@@ -602,6 +656,39 @@ pub async fn item_dtos(
         out.push(v);
     }
     Ok(out)
+}
+
+/// `{ "<source id>": { "<width>": TrickplayInfoDto } }`, for sources
+/// that have tiles.
+fn trickplay_dto(
+    sets: &HashMap<JfId, Vec<jf_db::TrickplayInfo>>,
+    sources: impl Iterator<Item = JfId>,
+) -> Value {
+    let mut out = Map::new();
+    for id in sources {
+        let Some(list) = sets.get(&id).filter(|l| !l.is_empty()) else {
+            continue;
+        };
+        let by_width: Map<String, Value> = list
+            .iter()
+            .map(|t| {
+                (
+                    t.width.to_string(),
+                    json!({
+                        "Width": t.width,
+                        "Height": t.height,
+                        "TileWidth": t.tile_width,
+                        "TileHeight": t.tile_height,
+                        "ThumbnailCount": t.thumbnail_count,
+                        "Interval": t.interval_ms,
+                        "Bandwidth": t.bandwidth,
+                    }),
+                )
+            })
+            .collect();
+        out.insert(id.to_n(), Value::Object(by_width));
+    }
+    Value::Object(out)
 }
 
 fn is_music(kind: ItemKind) -> bool {
@@ -814,4 +901,35 @@ fn external_urls(item: &Item) -> Vec<Value> {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod bitrate_tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_bitrate_is_estimated() {
+        let stream = |kind: &str, b: Option<i64>| MediaStream {
+            kind: kind.into(),
+            bit_rate: b,
+            ..MediaStream::default()
+        };
+        let info = MediaInfo {
+            run_time_ticks: Some(100 * 10_000_000),
+            streams: vec![
+                stream("Video", Some(20_000_000)),
+                stream("Audio", Some(1_000_000)),
+            ],
+            ..MediaInfo::default()
+        };
+        // No size: the streams' sum.
+        assert_eq!(estimated_bitrate(&info, None), Some(21_000_000));
+        // 300 MB over 100 s: 24 Mbps.
+        assert_eq!(
+            estimated_bitrate(&info, Some(300_000_000)),
+            Some(24_000_000)
+        );
+        // Nothing to go on.
+        assert_eq!(estimated_bitrate(&MediaInfo::default(), None), None);
+    }
 }

@@ -31,6 +31,29 @@ pub struct Source {
     pub fps: f64,
     /// Whole-file bitrate, if known.
     pub bitrate: Option<i64>,
+    /// How many bits this picture needs relative to typical content, from
+    /// [`complexity`]: 1.0 when unknown.
+    pub complexity: f64,
+}
+
+/// How hard a source is to encode, relative to the H.264 table: the bits
+/// its own encoder spent per pixel against what the table expects at its
+/// size, adjusted for that encoder's efficiency (`source_efficiency`,
+/// H.264 = 1). A TV episode at 4 Mbps 1080p is easy (about 0.45); a
+/// grainy Blu-ray at 30 Mbps is hard (capped at 1.25).
+#[must_use]
+pub fn complexity(
+    height: i32,
+    fps: f64,
+    video_bitrate: Option<i64>,
+    source_efficiency: f64,
+) -> f64 {
+    let Some(b) = video_bitrate.filter(|b| *b > 0) else {
+        return 1.0;
+    };
+    let fps_factor = if fps > 31.0 { 1.4 } else { 1.0 };
+    let expected = base_bitrate(height) as f64 * fps_factor * source_efficiency;
+    (b as f64 / expected).clamp(0.35, 1.25)
 }
 
 /// H.264 bitrates for 30 fps, by height. Generous: the A380 encodes in
@@ -102,7 +125,9 @@ pub fn build(
     }
     // Lower the top level until its natural bitrate fits the budget, but
     // not below 360p: there the bitrate is squeezed instead.
-    let natural = |h: i32| (base_bitrate(h) as f64 * factor) as i64;
+    // The bits each size needs for this codec and this picture: an easy
+    // source keeps its full size at budgets that would shrink a hard one.
+    let natural = |h: i32| (base_bitrate(h) as f64 * factor * src.complexity) as i64;
     let rungs: Vec<i32> = H264_TABLE.iter().map(|(h, _)| *h).collect();
     while top_height > 360 && natural(top_height) / 2 > budget {
         top_height = rungs
@@ -151,6 +176,7 @@ mod tests {
         height: 2160,
         fps: 23.976,
         bitrate: Some(60_000_000),
+        complexity: 1.0,
     };
 
     #[test]
@@ -217,6 +243,7 @@ mod tests {
             height: 800,
             fps: 24.0,
             bitrate: Some(3_000_000),
+            complexity: 1.0,
         };
         let l = build(
             src,
@@ -231,5 +258,70 @@ mod tests {
         assert_eq!(l[0].height, 800);
         assert_eq!(l[0].video_bitrate, 3_300_000);
         assert!(l.iter().all(|x| x.width % 2 == 0 && x.height % 2 == 0));
+    }
+
+    #[test]
+    fn easy_sources_keep_their_size() {
+        // A 1080p episode at 4 Mbps of H.264, watched with 3 Mbps to spare.
+        let c = complexity(1080, 23.976, Some(3_800_000), 1.0);
+        assert!((0.4..0.45).contains(&c), "{c}");
+        let ep = Source {
+            width: 1920,
+            height: 1080,
+            fps: 23.976,
+            bitrate: Some(4_000_000),
+            complexity: c,
+        };
+        let l = build(
+            ep,
+            VideoCodec::H264,
+            HdrHandling::Sdr,
+            3_000_000,
+            192_000,
+            None,
+            None,
+            3,
+        );
+        assert_eq!(l[0].height, 1080);
+        // A hard source at the same budget steps down.
+        let hard = Source {
+            complexity: complexity(1080, 23.976, Some(30_000_000), 1.0),
+            bitrate: Some(32_000_000),
+            ..ep
+        };
+        let l = build(
+            hard,
+            VideoCodec::H264,
+            HdrHandling::Sdr,
+            3_000_000,
+            192_000,
+            None,
+            None,
+            3,
+        );
+        assert!(l[0].height < 1080);
+        // HEVC keeps 1080p where H.264 can't.
+        let l = build(
+            hard,
+            VideoCodec::Hevc,
+            HdrHandling::Sdr,
+            5_000_000,
+            192_000,
+            None,
+            None,
+            3,
+        );
+        assert_eq!(l[0].height, 1080);
+        let l = build(
+            hard,
+            VideoCodec::H264,
+            HdrHandling::Sdr,
+            5_000_000,
+            192_000,
+            None,
+            None,
+            3,
+        );
+        assert!(l[0].height < 1080);
     }
 }

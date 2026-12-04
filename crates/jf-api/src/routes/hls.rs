@@ -346,6 +346,8 @@ impl PlaybackAsk {
                 allow_video_stream_copy: flag("AllowVideoStreamCopy", true),
                 allow_audio_stream_copy: flag("AllowAudioStreamCopy", true),
                 always_burn_in_when_transcoding: flag("AlwaysBurnInSubtitleWhenTranscoding", false),
+                // The user's setting, filled in by the caller.
+                max_height: None,
             },
             start_ticks: int("StartTimeTicks"),
         }

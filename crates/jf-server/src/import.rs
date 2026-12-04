@@ -175,6 +175,7 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
     let opts = Options {
         scan: !args.no_scan,
         image_dir: config.data_dir.join("metadata").join("imported"),
+        trickplay_dir: Some(config.trickplay_dir()),
         timezone,
         session_max_age_days: (args.keep_sessions_days > 0).then_some(args.keep_sessions_days),
     };
