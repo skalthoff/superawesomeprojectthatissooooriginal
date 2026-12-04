@@ -498,14 +498,22 @@ async fn save_upload(
         return Err(ApiError::BadRequest("Incorrect ContentType.".into()));
     }
     let bytes = decode_upload(body)
-        .ok_or_else(|| ApiError::BadRequest("not a JPEG, PNG, WebP, GIF or BMP image".into()))?;
+        .ok_or_else(|| ApiError::BadRequest("not a JPEG, PNG, WebP or GIF image".into()))?;
     let ext = sniff(&bytes)
-        .ok_or_else(|| ApiError::BadRequest("not a JPEG, PNG, WebP, GIF or BMP image".into()))?;
-    let dims = image::ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format()
-        .ok()
-        .and_then(|r| r.into_dimensions().ok())
-        .and_then(|(w, h)| Some((i32::try_from(w).ok()?, i32::try_from(h).ok()?)));
+        .ok_or_else(|| ApiError::BadRequest("not a JPEG, PNG, WebP or GIF image".into()))?;
+    // Decode it all now: a truncated file would otherwise replace good
+    // artwork with one that can't be shown.
+    let decoded = {
+        let bytes = bytes.clone();
+        tokio::task::spawn_blocking(move || {
+            image::load_from_memory(&bytes).map(|i| (i.width(), i.height()))
+        })
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?
+    };
+    let dims = decoded
+        .map_err(|e| ApiError::BadRequest(format!("unreadable image: {e}")))
+        .map(|(w, h)| Some((i32::try_from(w).ok()?, i32::try_from(h).ok()?)))?;
     let dir = s.config.image_dir().join("user").join(id.to_n());
     let path = dir.join(format!(
         "{}-{}.{ext}",
@@ -570,8 +578,6 @@ fn sniff(b: &[u8]) -> Option<&'static str> {
         Some("webp")
     } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
         Some("gif")
-    } else if b.starts_with(b"BM") && b.len() > 26 {
-        Some("bmp")
     } else {
         None
     }
@@ -818,6 +824,14 @@ mod tests {
         );
         assert_eq!(decode_upload(&png), Some(png));
         assert_eq!(decode_upload(b"aGVsbG8="), None);
+        // BMP can't be decoded here, so it isn't taken.
+        assert_eq!(
+            decode_upload(&[
+                b'B', b'M', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0
+            ]),
+            None
+        );
     }
 
     #[test]

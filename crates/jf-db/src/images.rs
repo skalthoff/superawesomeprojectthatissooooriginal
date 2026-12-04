@@ -152,18 +152,19 @@ impl Db {
     }
 
     /// The photo URL a metadata service gave for a person, from any item
-    /// that credits them.
+    /// that credits them. Names compare with SQLite's `lower()`, as
+    /// `item_names.lname` was made with it (ASCII only).
     pub async fn person_image_url(&self, name: &str) -> Result<Option<String>> {
         let url: Option<String> = sqlx::query_scalar(
             "SELECT json_extract(p.value, '$.ImageUrl')
              FROM item_names n JOIN items i ON i.id = n.item_id,
                   json_each(CASE WHEN json_valid(i.metadata) THEN i.metadata ELSE '{}' END, '$.People') p
-             WHERE n.kind = 'Person' AND n.lname = ?
+             WHERE n.kind = 'Person' AND n.lname = lower(?)
                AND lower(json_extract(p.value, '$.Name')) = n.lname
                AND json_extract(p.value, '$.ImageUrl') IS NOT NULL
              LIMIT 1",
         )
-        .bind(name.to_lowercase())
+        .bind(name)
         .fetch_optional(&self.pool)
         .await?
         .flatten();

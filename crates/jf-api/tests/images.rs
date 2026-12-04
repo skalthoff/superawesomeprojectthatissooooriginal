@@ -247,6 +247,21 @@ async fn image_editor_uploads_deletes_and_reorders() {
         )
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+    // A truncated PNG (right header, no image) is refused and the poster
+    // stays.
+    let st = h
+        .send(
+            "POST",
+            &format!("/Items/{id}/Images/Primary"),
+            "image/png",
+            base64::engine::general_purpose::STANDARD
+                .encode(b"\x89PNG\r\n\x1a\n")
+                .into_bytes(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let list = h.get(&format!("/Items/{id}/Images")).await;
+    assert_eq!(infos(&list)[2], ("Primary".into(), 0, 300));
 
     // Swap the backdrops, then delete the first.
     let (st, _) = h
