@@ -196,9 +196,9 @@ async fn physical_paths(State(s): State<AppState>, _: Admin) -> ApiResult<Json<V
 }
 
 async fn utc_time() -> Json<Value> {
-    let now = chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%S%.7fZ")
-        .to_string();
+    // .NET writes seven fractional digits; chrono's `%.7f` doesn't exist
+    // (it panicked here), so pad microseconds.
+    let now = format!("{}0Z", chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6f"));
     Json(json!({ "RequestReceptionTime": now, "ResponseTransmissionTime": now }))
 }
 

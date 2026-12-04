@@ -1115,6 +1115,26 @@ async fn admin_manages_users() {
     assert_eq!(st, StatusCode::NO_CONTENT);
     let u = h.get(&format!("/Users/{kid}")).await;
     assert_eq!(u["Name"], "Kiddo");
+    // 12.x clients (web's user editor) send the id as `?userId=`.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users?userId={kid}"),
+            Some(json!({"Name": "Kiddo2"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(h.get(&format!("/Users/{kid}")).await["Name"], "Kiddo2");
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/Users?userId={kid}"),
+            Some(json!({"Name": "Kiddo"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let u = h.get(&format!("/Users/{kid}")).await;
+    assert_eq!(u["Name"], "Kiddo");
     assert_eq!(u["Configuration"]["SubtitleLanguagePreference"], "eng");
     assert_eq!(u["Configuration"]["HidePlayedInLatest"], false);
 

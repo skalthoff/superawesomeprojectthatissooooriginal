@@ -18,6 +18,9 @@ use crate::state::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/users/new", post(create))
+        // 12.x's UpdateUser: the user comes from `?userId=` (web's user
+        // editor and profile page use this form).
+        .route("/users", post(update_user_by_query))
         .route("/users/{id}/policy", post(set_policy))
         .route("/users/{id}/configuration", post(set_configuration))
         .route("/users/configuration", post(set_my_configuration))
@@ -124,8 +127,25 @@ pub(crate) async fn update_user(
     Path(id): Path<JfId>,
     Json(b): Json<Value>,
 ) -> ApiResult<StatusCode> {
-    self_or_admin(&auth, id)?;
-    let u = user(&s, id).await?;
+    store_user(&s, &auth, id, &b).await
+}
+
+async fn update_user_by_query(
+    State(s): State<AppState>,
+    auth: Authed,
+    q: Q,
+    Json(b): Json<Value>,
+) -> ApiResult<StatusCode> {
+    let id = q
+        .id("UserId")?
+        .or(auth.user_id())
+        .ok_or(ApiError::BadRequest("userId is required".into()))?;
+    store_user(&s, &auth, id, &b).await
+}
+
+async fn store_user(s: &AppState, auth: &Authed, id: JfId, b: &Value) -> ApiResult<StatusCode> {
+    self_or_admin(auth, id)?;
+    let u = user(s, id).await?;
     if let Some(name) = b["Name"].as_str().map(str::trim).filter(|n| !n.is_empty())
         && name != u.name
     {
@@ -134,7 +154,7 @@ pub(crate) async fn update_user(
     if let Some(c) = b.get("Configuration").filter(|c| c.is_object()) {
         s.db.set_user_configuration(id, c).await?;
     }
-    user_event(&s, jf_webhook::NotificationType::UserUpdated, &u).await;
+    user_event(s, jf_webhook::NotificationType::UserUpdated, &u).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
