@@ -169,9 +169,31 @@ fn video_type(item: &Item) -> &'static str {
 
 /// The parsed probe result of an item, if any.
 pub fn media_info(item: &Item) -> Option<MediaInfo> {
-    item.media_info
+    let mut info: MediaInfo = item
+        .media_info
         .as_ref()
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .and_then(|v| serde_json::from_value(v.clone()).ok())?;
+    if info.bitrate.is_none() {
+        info.bitrate = estimated_bitrate(&info, item.size);
+    }
+    Some(info)
+}
+
+/// The file's overall bitrate when the probe (or the old server's
+/// database) didn't record one: its size over its length, else the sum of
+/// its streams'. Without it, playback would never be held to the client's
+/// bitrate limit.
+fn estimated_bitrate(info: &MediaInfo, size: Option<i64>) -> Option<i64> {
+    let ticks = info.run_time_ticks.filter(|t| *t > 0);
+    if let (Some(size), Some(ticks)) = (size.filter(|s| *s > 0), ticks) {
+        let bits = i128::from(size) * 8 * 10_000_000 / i128::from(ticks);
+        return i64::try_from(bits).ok();
+    }
+    let streams: i64 = info.streams.iter().filter_map(|s| s.bit_rate).sum();
+    info.streams
+        .iter()
+        .any(|s| s.kind == "Video" && s.bit_rate.is_some())
+        .then_some(streams)
 }
 
 /// One `MediaSourceInfo` for a video item (or one of its versions).
@@ -796,4 +818,35 @@ fn external_urls(item: &Item) -> Vec<Value> {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod bitrate_tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_bitrate_is_estimated() {
+        let stream = |kind: &str, b: Option<i64>| MediaStream {
+            kind: kind.into(),
+            bit_rate: b,
+            ..MediaStream::default()
+        };
+        let info = MediaInfo {
+            run_time_ticks: Some(100 * 10_000_000),
+            streams: vec![
+                stream("Video", Some(20_000_000)),
+                stream("Audio", Some(1_000_000)),
+            ],
+            ..MediaInfo::default()
+        };
+        // No size: the streams' sum.
+        assert_eq!(estimated_bitrate(&info, None), Some(21_000_000));
+        // 300 MB over 100 s: 24 Mbps.
+        assert_eq!(
+            estimated_bitrate(&info, Some(300_000_000)),
+            Some(24_000_000)
+        );
+        // Nothing to go on.
+        assert_eq!(estimated_bitrate(&MediaInfo::default(), None), None);
+    }
 }
