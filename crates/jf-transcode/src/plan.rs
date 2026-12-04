@@ -416,6 +416,12 @@ pub fn levels(t: &Target, info: &MediaInfo, max_levels: usize) -> Vec<Level> {
                 height: h,
                 fps: fps(info).unwrap_or(24.0),
                 bitrate: info.bitrate,
+                complexity: ladder::complexity(
+                    h,
+                    fps(info).unwrap_or(24.0),
+                    source_video_bitrate(info),
+                    source_efficiency(v.and_then(|v| v.codec.as_deref())),
+                ),
             },
             *codec,
             *hdr,
@@ -425,6 +431,32 @@ pub fn levels(t: &Target, info: &MediaInfo, max_levels: usize) -> Vec<Level> {
             *max_height,
             max_levels,
         ),
+    }
+}
+
+/// The main video's bitrate: its own, else the file's less its audio.
+fn source_video_bitrate(info: &MediaInfo) -> Option<i64> {
+    let v = main_video(info)?;
+    v.bit_rate.or_else(|| {
+        let audio: i64 = info
+            .streams
+            .iter()
+            .filter(|s| s.kind == "Audio")
+            .map(|s| s.bit_rate.unwrap_or(0))
+            .sum();
+        info.bitrate.map(|b| b - audio).filter(|b| *b > 0)
+    })
+}
+
+/// Bits a source codec needs relative to H.264 for the same picture.
+fn source_efficiency(codec: Option<&str>) -> f64 {
+    match codec.map(normalize_codec).as_deref() {
+        Some("hevc") => VideoCodec::Hevc.efficiency(),
+        Some("av1") => VideoCodec::Av1.efficiency(),
+        Some("vp9") => 0.7,
+        Some("mpeg2video") => 2.0,
+        Some("vc1" | "mpeg4" | "msmpeg4v3") => 1.4,
+        _ => 1.0,
     }
 }
 

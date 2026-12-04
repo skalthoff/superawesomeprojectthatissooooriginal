@@ -9,6 +9,7 @@
 //! - [`manager`]: running encodes, seek-restarts and the segment cache.
 
 pub mod audio;
+pub mod avsync;
 pub mod cache;
 pub mod command;
 pub mod conditions;

@@ -83,6 +83,9 @@ pub struct Options {
     /// The time zone the old servers ran in. Playback Reporting stores
     /// local times; UTC when not given (the official image's default).
     pub timezone: Option<chrono_tz::Tz>,
+    /// Where trickplay tiles go (`<data_dir>/trickplay`); `None` leaves the
+    /// old server's tiles behind.
+    pub trickplay_dir: Option<PathBuf>,
     /// Signed-in devices not used for this many days aren't carried over
     /// (test and dev clients pile up). `None` keeps them all.
     pub session_max_age_days: Option<u32>,
@@ -134,6 +137,10 @@ pub struct Report {
     /// items whose file changed since it probed them (probed again).
     pub media_info: usize,
     pub media_info_stale: usize,
+    /// Videos whose trickplay tiles were copied, and tile sets whose
+    /// folder was missing or incomplete (made again by the generator).
+    pub trickplay: usize,
+    pub trickplay_missing: usize,
 }
 
 /// Import every source, in order. The first source's users keep their ids;
@@ -779,6 +786,46 @@ async fn import_one(
         r.segments += 1;
     }
 
+    // Trickplay tiles, so seek previews needn't be made again.
+    if let Some(dest) = &opts.trickplay_dir {
+        let media: HashMap<JfId, &str> = old_items
+            .iter()
+            .filter_map(|i| Some((i.id, i.path.as_deref()?)))
+            .collect();
+        let old_root = src.config_dir.join("data").join("trickplay");
+        let mut sets: HashMap<JfId, Vec<jf_db::TrickplayInfo>> = HashMap::new();
+        for t in old.trickplay().await? {
+            let Some(&item) = id_map.get(&t.item) else {
+                continue;
+            };
+            let i = t.info;
+            let name = jf_trickplay::set_name(i.width, i.tile_width, i.tile_height);
+            let candidates = [
+                Some(jf_trickplay::item_dir(&old_root, t.item).join(&name)),
+                media
+                    .get(&t.item)
+                    .map(|p| Path::new(p).with_extension("trickplay").join(&name)),
+            ];
+            let to = jf_trickplay::set_dir(dest, item, i.width, i.tile_width, i.tile_height);
+            let mut copied = false;
+            for from in candidates.into_iter().flatten() {
+                if copy_tiles(&from, &to, jf_trickplay::tile_count(&i)).await {
+                    copied = true;
+                    break;
+                }
+            }
+            if copied {
+                sets.entry(item).or_default().push(i);
+            } else {
+                r.trickplay_missing += 1;
+            }
+        }
+        for (item, list) in &sets {
+            db.save_trickplay(*item, list).await?;
+        }
+        r.trickplay += sets.len();
+    }
+
     // Playback Reporting's log, if the plugin was installed.
     for p in old
         .playback_reporting(&src.config_dir, opts.timezone.unwrap_or(chrono_tz::UTC))
@@ -810,6 +857,30 @@ async fn import_one(
         r.play_events += 1;
     }
     Ok(r)
+}
+
+/// Copy a tile folder holding tiles `0..tiles`; false if it hasn't them
+/// all (nothing is left behind then).
+async fn copy_tiles(from: &Path, to: &Path, tiles: i64) -> bool {
+    if tiles <= 0 || !(0..tiles).all(|n| from.join(format!("{n}.jpg")).is_file()) {
+        return false;
+    }
+    let copy = async {
+        tokio::fs::create_dir_all(to).await?;
+        for n in 0..tiles {
+            let f = format!("{n}.jpg");
+            tokio::fs::copy(from.join(&f), to.join(&f)).await?;
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    match copy.await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(from = %from.display(), error = %e, "copying trickplay tiles");
+            let _ = tokio::fs::remove_dir_all(to).await;
+            false
+        }
+    }
 }
 
 /// Take over the first server's id and name, so its clients see the same

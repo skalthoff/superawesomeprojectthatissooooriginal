@@ -76,7 +76,8 @@ async fn playback_info(
         "{:x}",
         Md5::digest(format!("{id}{token}{}", chrono::Utc::now()).as_bytes())
     );
-    let ask = crate::routes::hls::PlaybackAsk::parse(&body, &q);
+    let mut ask = crate::routes::hls::PlaybackAsk::parse(&body, &q);
+    ask.request.max_height = max_streaming_height(&auth);
     if !is_audio && let Some(p) = &ask.profile {
         // What this phone plays, for its downloads later.
         s.downloads.remember(&crate::downloads::client_of(&auth), p);
@@ -395,4 +396,14 @@ async fn download(
     };
     let path = source_path(&s, &v, id, &q).await?;
     serve_file(path, req, true).await
+}
+
+/// The caller's "Max resolution" (Dashboard, Streaming resolution).
+fn max_streaming_height(auth: &Authed) -> Option<i32> {
+    auth.user
+        .as_ref()
+        .and_then(|(u, _)| u.configuration.get("MaxStreamingHeight"))
+        .and_then(Value::as_i64)
+        .and_then(|h| i32::try_from(h).ok())
+        .filter(|h| *h > 0)
 }

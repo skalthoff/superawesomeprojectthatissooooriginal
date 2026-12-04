@@ -39,6 +39,12 @@ pub struct AppState {
     pub quick_connect: crate::routes::quickconnect::Requests,
     /// Notifications to Discord, Slack and other webhooks.
     pub webhooks: jf_webhook::Webhooks,
+    /// Seek-bar thumbnails: made in the background, served from disk.
+    pub trickplay: jf_trickplay::Worker,
+    /// Database backups.
+    pub backups: crate::backup::Backups,
+    /// Notified to stop the server (a restore waiting for the restart).
+    pub shutdown: Arc<tokio::sync::Notify>,
 }
 
 impl AppState {
@@ -88,6 +94,16 @@ impl AppState {
         for note in &hw.notes {
             tracing::info!(target: "transcode", "{note}");
         }
+        let trickplay = jf_trickplay::Worker::new(
+            db.clone(),
+            jf_trickplay::Generator::new(
+                config.ffmpeg.clone(),
+                config.trickplay_dir(),
+                config.trickplay.clone(),
+                &hw,
+            ),
+            config.trickplay.enabled,
+        );
         let transcoder = jf_transcode::Transcoder::new(
             config.ffmpeg.clone(),
             config.cache_dir.join("transcode"),
@@ -107,6 +123,9 @@ impl AppState {
             });
         let webhooks = jf_webhook::Webhooks::new(load_webhooks(&db).await);
         let state = Self {
+            trickplay,
+            backups: crate::backup::Backups::new(&config),
+            shutdown: Arc::default(),
             webhooks,
             lrclib,
             quick_connect: crate::routes::quickconnect::Requests::default(),

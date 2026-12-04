@@ -10,6 +10,7 @@ jf-core.workspace = true
 jf-db.workspace = true
 jf-service.workspace = true
 jf-webhook.workspace = true
+jf-trickplay.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 tempfile = "3"

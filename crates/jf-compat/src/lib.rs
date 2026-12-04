@@ -9,6 +9,7 @@
 //! The same scenarios run against real Jellyfin 12.4 in CI to prove the
 //! scenarios themselves are right, and against jellyfin-rs to find gaps.
 
+pub mod behaviors;
 pub mod fixtures;
 pub mod openapi;
 pub mod report;
