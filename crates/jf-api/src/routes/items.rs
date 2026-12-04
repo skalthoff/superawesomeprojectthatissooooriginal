@@ -1024,7 +1024,11 @@ async fn next_up(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult
             .collect()
     } else {
         let series: Vec<JfId> = match asked {
-            Some(s) => vec![s],
+            Some(s) => visible_series(&state, &v, parent, vec![(s, ())])
+                .await?
+                .into_iter()
+                .map(|(s, ())| s)
+                .collect(),
             None => visible_watched_series(&state, &v, user, parent, cutoff)
                 .await?
                 .into_iter()
@@ -1084,13 +1088,28 @@ async fn visible_watched_series(
     parent: Option<JfId>,
     cutoff: Option<chrono::DateTime<chrono::Utc>>,
 ) -> ApiResult<Vec<(JfId, chrono::DateTime<chrono::Utc>)>> {
-    let mut series: Vec<(JfId, chrono::DateTime<chrono::Utc>)> = state
+    let series: Vec<(JfId, chrono::DateTime<chrono::Utc>)> = state
         .db
         .watched_series(user)
         .await?
         .into_iter()
         .filter(|(_, t)| cutoff.is_none_or(|c| *t >= c))
         .collect();
+    visible_series(state, v, parent, series).await
+}
+
+/// `series` without the ones the user can't see or that sit outside
+/// `parent`.
+async fn visible_series<T>(
+    state: &AppState,
+    v: &Viewer,
+    parent: Option<JfId>,
+    mut series: Vec<(JfId, T)>,
+) -> ApiResult<Vec<(JfId, T)>> {
+    // An empty id list would mean "every item".
+    if series.is_empty() {
+        return Ok(series);
+    }
     // Drop series the user can't see or that sit outside the asked-for
     // parent before paging, so they don't use up the limit.
     let (visible, _) = state

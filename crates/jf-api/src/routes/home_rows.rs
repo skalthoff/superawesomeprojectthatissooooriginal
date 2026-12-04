@@ -154,6 +154,10 @@ impl Ctx {
         state: &AppState,
         next: &[(JfId, JfId, DateTime<Utc>)],
     ) -> ApiResult<Vec<Ranked>> {
+        // An empty id list would mean "every item".
+        if next.is_empty() {
+            return Ok(Vec::new());
+        }
         let (eps, _) = state
             .db
             .query_items(&ItemQuery {
@@ -165,6 +169,7 @@ impl Ctx {
             eps.iter().map(|e| (e.id, e.created_at)).collect();
         let series: Vec<JfId> = next.iter().map(|n| n.0).collect();
         let favs = state.db.user_data(self.user, &series).await?;
+        let watched = state.db.played_episode_counts(self.user).await?;
         let cands: Vec<NextUpCandidate> = next
             .iter()
             .map(|&(s, e, t)| NextUpCandidate {
@@ -173,6 +178,7 @@ impl Ctx {
                 last_watched: t,
                 episode_added: added.get(&e).copied(),
                 series_added: added.get(&s).copied(),
+                episodes_watched: watched.get(&s).copied().unwrap_or(0),
                 favorite: favs.get(&s).is_some_and(|d| d.is_favorite),
             })
             .collect();
@@ -185,6 +191,21 @@ impl Ctx {
             &self.params,
         ))
     }
+}
+
+/// Items by id; none for no ids (an empty id list would mean "every item").
+async fn by_ids(state: &AppState, ids: Vec<JfId>) -> ApiResult<Vec<Item>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(state
+        .db
+        .query_items(&ItemQuery {
+            ids,
+            ..ItemQuery::default()
+        })
+        .await?
+        .0)
 }
 
 fn explained(r: &[Ranked], names: &HashMap<JfId, String>) -> Value {
@@ -227,25 +248,13 @@ async fn explain(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult
         crate::routes::items::next_up_candidates(&state, &v, user, None, None, false).await?;
     let next_up = ctx.next_up(&state, &next).await?;
     let ids: Vec<JfId> = next_up.iter().map(|r| r.id).collect();
-    let (eps, _) = state
-        .db
-        .query_items(&ItemQuery {
-            ids,
-            ..ItemQuery::default()
-        })
-        .await?;
+    let eps = by_ids(&state, ids).await?;
     let series_ids: Vec<JfId> = eps
         .iter()
         .chain(resume_items.iter())
         .filter_map(|e| e.series_id)
         .collect();
-    let (series, _) = state
-        .db
-        .query_items(&ItemQuery {
-            ids: series_ids,
-            ..ItemQuery::default()
-        })
-        .await?;
+    let series = by_ids(&state, series_ids).await?;
     let series_name: HashMap<JfId, &str> = series.iter().map(|s| (s.id, s.name.as_str())).collect();
     let label = |i: &Item| match i.series_id.and_then(|s| series_name.get(&s)) {
         Some(s) => format!(
