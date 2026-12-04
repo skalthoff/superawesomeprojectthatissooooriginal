@@ -582,7 +582,9 @@ async fn import_one(
         let Some((size, modified)) = facts.get(id) else {
             continue;
         };
-        if m.size.is_none() || *size != m.size {
+        // Stale, or numbered in a way that would point at wrong streams:
+        // the file is probed again instead.
+        if m.size.is_none() || *size != m.size || !m.info.stream_indexes_ok() {
             r.media_info_stale += 1;
             continue;
         }
