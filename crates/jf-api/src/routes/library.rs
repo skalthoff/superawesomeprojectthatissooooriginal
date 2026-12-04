@@ -355,9 +355,8 @@ async fn refresh_item(
     let metadata_mode = mode_of("MetadataRefreshMode");
     let image_mode = mode_of("ImageRefreshMode");
     let passive = |m: &str| m == "none" || m == "validationonly";
-    let regenerate_trickplay = q.bool("RegenerateTrickplay").unwrap_or(false);
     // Neither asks for anything new.
-    if passive(&metadata_mode) && passive(&image_mode) && !regenerate_trickplay {
+    if passive(&metadata_mode) && passive(&image_mode) {
         return Ok(StatusCode::NO_CONTENT);
     }
     let mode = if passive(&metadata_mode) {
@@ -384,24 +383,6 @@ async fn refresh_item(
             })
             .await?;
         ids.extend(inside.into_iter().map(|i| i.id));
-    }
-    if regenerate_trickplay {
-        // Drop the tiles (the generator would otherwise reuse them) and
-        // queue the videos again.
-        s.db.forget_trickplay(&ids).await?;
-        let root = s.config.trickplay_dir();
-        for id in &ids {
-            let dir = jf_trickplay::item_dir(&root, *id);
-            if let Err(e) = tokio::fs::remove_dir_all(&dir).await
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(dir = %dir.display(), error = %e, "removing trickplay tiles");
-            }
-        }
-        s.trickplay.trigger();
-    }
-    if passive(&metadata_mode) && passive(&image_mode) {
-        return Ok(StatusCode::NO_CONTENT);
     }
     let (r, hub, lib) = (s.refresher.clone(), s.hub.clone(), item.library_id);
     tokio::spawn(async move {
