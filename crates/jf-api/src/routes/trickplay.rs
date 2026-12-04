@@ -22,14 +22,14 @@ pub fn router() -> Router<AppState> {
 
 /// The item the request is about: `MediaSourceId` (an alternate version)
 /// when given, as upstream.
-async fn source(s: &AppState, auth: &Authed, id: JfId, q: &Q) -> ApiResult<JfId> {
+async fn source(s: &AppState, auth: &Authed, id: JfId, q: &Q) -> ApiResult<(JfId, Option<String>)> {
     let id = match q.str("MediaSourceId") {
         Some(m) => m.parse().map_err(|_| ApiError::NotFound)?,
         None => id,
     };
     let v = viewer(auth, None)?;
-    visible_item(s, &v, id).await?;
-    Ok(id)
+    let item = visible_item(s, &v, id).await?;
+    Ok((id, item.path))
 }
 
 async fn playlist(
@@ -38,7 +38,7 @@ async fn playlist(
     Path((id, width)): Path<(JfId, i64)>,
     q: Q,
 ) -> ApiResult<Response> {
-    let id = source(&s, &auth, id, &q).await?;
+    let (id, _) = source(&s, &auth, id, &q).await?;
     let info =
         s.db.trickplay_info(id, width)
             .await?
@@ -65,7 +65,7 @@ async fn tile(
         .strip_suffix(".jpg")
         .and_then(|n| n.parse().ok())
         .ok_or(ApiError::NotFound)?;
-    let id = source(&s, &auth, id, &q).await?;
+    let (id, media) = source(&s, &auth, id, &q).await?;
     let info =
         s.db.trickplay_info(id, width)
             .await?
@@ -73,7 +73,16 @@ async fn tile(
     if i64::from(index) >= jf_trickplay::tile_count(&info) {
         return Err(ApiError::NotFound);
     }
-    let path = jf_trickplay::tile_path(&s.config.trickplay_dir(), id, &info, index);
+    // In the data folder, or beside the media for a library that keeps
+    // tiles there.
+    let path = jf_trickplay::find_tile(
+        &s.config.trickplay_dir(),
+        id,
+        media.as_deref(),
+        &info,
+        index,
+    )
+    .ok_or(ApiError::NotFound)?;
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|_| ApiError::NotFound)?;

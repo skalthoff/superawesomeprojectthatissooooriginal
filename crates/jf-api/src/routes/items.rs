@@ -267,7 +267,7 @@ fn item_query(q: &Q, v: &Viewer) -> ApiResult<ItemQuery> {
         include_hidden: false,
         exclude_virtual: exclude_virtual_location
             || (q.bool("IsMissing") != Some(true) && !only_virtual),
-        artist_ids: q.ids("ArtistIds"),
+        artist_ids: artist_filter(q),
         album_artist_ids: q.ids("AlbumArtistIds"),
         contributing_artist_ids: q.ids("ContributingArtistIds"),
         album_ids: q.ids("AlbumIds"),
@@ -501,6 +501,21 @@ async fn list(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Value>> {
     Ok(result(dtos, total, query.start_index))
 }
 
+/// `ArtistIds`, or `Artists` by name, which replaces them as upstream's
+/// `ItemsController` does. Names resolve to the by-name artist's id, as
+/// `LibraryManager.GetArtist`; an empty result means no artist filter.
+fn artist_filter(q: &Q) -> Vec<JfId> {
+    let names = q.pipe_list("Artists");
+    if names.is_empty() {
+        q.ids("ArtistIds")
+    } else {
+        names
+            .iter()
+            .map(|n| jf_db::name_id(ItemKind::MusicArtist, n))
+            .collect()
+    }
+}
+
 /// `AdjacentTo`: the item and its neighbours in the listing, as upstream's
 /// `FilterForAdjacency` (previous, the item, next).
 async fn adjacent(
@@ -533,6 +548,7 @@ pub(crate) fn neighbours(all: Vec<Item>, target: JfId) -> Vec<Item> {
 
 async fn items(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult<Json<Value>> {
     let v = viewer(&auth, q.id("UserId")?)?;
+    crate::downloads::prequeue(&state, &auth, &v, &q);
     list(&state, &v, &q).await
 }
 
@@ -912,8 +928,8 @@ async fn resume_items(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Val
         exclude_ids,
         library_ids: v.libraries.clone(),
         user_id: v.user,
+        // Played items being rewatched resume too, as upstream.
         is_resumable: true,
-        is_played: Some(false),
         search_term: q.str("SearchTerm").map(str::to_owned),
         sort: vec![(ItemSort::DatePlayed, true)],
         start_index: q.int("StartIndex").unwrap_or(0),
@@ -959,6 +975,7 @@ async fn next_up(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|t| t.with_timezone(&chrono::Utc));
     let asked = q.id("SeriesId")?;
+    let enable_resumable = q.bool("EnableResumable").unwrap_or(true);
     let mut series: Vec<JfId> = match asked {
         Some(s) => vec![s],
         None => state
@@ -988,7 +1005,6 @@ async fn next_up(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult
         .map(|i| i.id)
         .collect();
     series.retain(|s| allowed.contains(s));
-    let resumable = q.bool("EnableResumable").unwrap_or(true);
     let rewatching = q.bool("EnableRewatching").unwrap_or(false);
     let mut next = Vec::new();
     for s in series {
@@ -1007,10 +1023,10 @@ async fn next_up(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult
             }
             None => None,
         };
-        // Without EnableResumable, an episode already started is left
-        // to Continue Watching.
+        // The home screen asks without half-watched episodes: those are
+        // in Continue Watching already.
         let ep = match ep {
-            Some(e) if !resumable => {
+            Some(e) if !enable_resumable => {
                 let d = state.db.user_data(user, &[e]).await?;
                 d.get(&e)
                     .is_none_or(|d| d.playback_position_ticks == 0)

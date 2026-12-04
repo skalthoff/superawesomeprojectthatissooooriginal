@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use jf_core::media::Chapter;
 
 use crate::compare::{Params, best_match};
-use crate::fingerprint::{Fingerprinter, Window};
+use crate::fingerprint::{FingerprintError, Fingerprinter, Window};
 use crate::{Segment, SegmentKind, seconds, ticks};
 
 /// One episode to analyse.
@@ -51,8 +51,10 @@ impl Default for Settings {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EpisodeResult {
     pub segments: Vec<Segment>,
-    /// False when fingerprinting the episode failed (unreadable file, a
-    /// missing mount, a timeout), so it should be tried again later.
+    /// False when fingerprinting the episode failed for a reason that may
+    /// pass (a missing mount, a timeout), so it should be tried again
+    /// later. A file ffmpeg can't read is complete: it is tried again only
+    /// once the file changes.
     pub complete: bool,
 }
 
@@ -66,6 +68,9 @@ pub async fn analyze_season(
     settings: &Settings,
 ) -> Vec<EpisodeResult> {
     let mut complete = vec![true; episodes.len()];
+    // Episodes whose fingerprinting failed: not tried again for the
+    // credits after failing for the intro.
+    let mut failed = vec![false; episodes.len()];
     let mut out: Vec<Vec<Segment>> = episodes
         .iter()
         .map(|e| crate::chapters::segments(&e.chapters, e.runtime_ticks))
@@ -101,16 +106,23 @@ pub async fn analyze_season(
             .collect();
         let mut prints: Vec<Option<Vec<u32>>> = Vec::with_capacity(episodes.len());
         for (i, (e, w)) in episodes.iter().zip(&windows).enumerate() {
-            let Some(w) = w else {
+            let Some(w) = w.filter(|_| !failed[i]) else {
                 prints.push(None);
                 continue;
             };
-            match fp.fingerprint(&e.path, *w).await {
+            match fp.fingerprint(&e.path, w).await {
                 Ok(p) if !p.is_empty() => prints.push(Some(p)),
                 Ok(_) => prints.push(None),
                 Err(err) => {
-                    tracing::warn!(path = %e.path.display(), error = %err, "fingerprint failed");
-                    complete[i] = false;
+                    let passing = !matches!(err, FingerprintError::Ffmpeg(_))
+                        || !tokio::fs::try_exists(&e.path).await.unwrap_or(false);
+                    if passing {
+                        tracing::warn!(path = %e.path.display(), error = %err, "fingerprint failed; will retry");
+                    } else {
+                        tracing::warn!(path = %e.path.display(), error = %err, "fingerprint failed; skipped until the file changes");
+                    }
+                    complete[i] = !passing;
+                    failed[i] = true;
                     prints.push(None);
                 }
             }
@@ -235,5 +247,30 @@ mod tests {
             assert!((seconds(outro.start) - 555.0).abs() < 3.0, "{segs:?}");
             assert_eq!(outro.end, 600 * TICKS_PER_SECOND);
         }
+    }
+
+    #[tokio::test]
+    async fn unreadable_files_wait_for_a_change_missing_ones_retry() {
+        if !have_ffmpeg() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("broken.mkv");
+        std::fs::write(&broken, b"not a video").unwrap();
+        let eps: Vec<Episode> = [broken, dir.path().join("gone.mkv")]
+            .into_iter()
+            .map(|path| Episode {
+                path,
+                runtime_ticks: 600 * TICKS_PER_SECOND,
+                chapters: Vec::new(),
+            })
+            .collect();
+        let fp = Fingerprinter::new("ffmpeg", None);
+        let got = analyze_season(&fp, &eps, &Settings::default()).await;
+        assert!(
+            got[0].complete,
+            "ffmpeg can't read it: done until it changes"
+        );
+        assert!(!got[1].complete, "missing: maybe a mount, try again");
     }
 }

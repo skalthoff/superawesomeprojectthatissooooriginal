@@ -64,6 +64,21 @@ impl Q {
             .collect()
     }
 
+    /// Every value of `name`, splitting only on `|`: for names that may
+    /// hold commas, such as artists ("Crosby, Stills & Nash").
+    #[must_use]
+    pub fn pipe_list(&self, name: &str) -> Vec<String> {
+        self.0
+            .get(&name.to_ascii_lowercase())
+            .into_iter()
+            .flatten()
+            .flat_map(|v| v.split('|'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
     #[must_use]
     pub fn bool(&self, name: &str) -> Option<bool> {
         self.str(name)
@@ -124,5 +139,7 @@ mod tests {
         assert_eq!(q.int::<u32>("limit"), Some(5));
         assert_eq!(q.str("x"), None);
         assert!(q.id("ParentId").is_err());
+        let q = Q::parse("Artists=Crosby%2C%20Stills%20%26%20Nash%7CABBA");
+        assert_eq!(q.pipe_list("artists"), ["Crosby, Stills & Nash", "ABBA"]);
     }
 }

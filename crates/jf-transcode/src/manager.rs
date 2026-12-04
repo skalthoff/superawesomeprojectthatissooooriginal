@@ -37,6 +37,9 @@ const MAX_AHEAD: u32 = 30;
 const JOIN_WINDOW: u32 = 4;
 /// Encodes nobody has asked anything of for this long are stopped.
 const IDLE: Duration = Duration::from_secs(45);
+/// A GPU encode nobody has asked anything of for this long (players ask
+/// every few seconds) gives its slot to a new viewer.
+const STALE: Duration = Duration::from_secs(12);
 /// Music transcodes at once.
 const AUDIO_JOBS: usize = 4;
 /// Longest a request waits for its segment.
@@ -169,6 +172,12 @@ struct State {
     no_gpu_decode: HashSet<PathBuf>,
     /// Files no GPU tier could handle at all.
     no_gpu: HashSet<PathBuf>,
+    /// Each device's current play session: a new one replaces the last
+    /// (the player moved on to another item or stream).
+    devices: HashMap<String, String>,
+    /// Play sessions a newer one on the same device replaced, and when:
+    /// their pending requests give up instead of starting encodes.
+    superseded: HashMap<String, Instant>,
 }
 
 struct Inner {
@@ -225,6 +234,26 @@ impl Transcoder {
     #[must_use]
     pub fn hardware(&self) -> &Hardware {
         &self.inner.hw
+    }
+
+    pub(crate) fn ffmpeg(&self) -> &Path {
+        &self.inner.ffmpeg
+    }
+
+    /// The best tier for a whole-file encode of `spec`, ignoring load.
+    pub(crate) fn tier_for(&self, spec: &EncodeSpec) -> Tier {
+        let st = self.inner.state.lock().unwrap();
+        self.preferred_tier(spec, &st)
+    }
+
+    /// Free GPU slots right now.
+    pub(crate) fn gpu_free(&self) -> usize {
+        self.inner.gpu.available_permits()
+    }
+
+    /// A GPU or CPU slot for `tier`, shared with streaming encodes.
+    pub(crate) async fn slot(&self, tier: Tier) -> Option<OwnedSemaphorePermit> {
+        self.acquire(tier).await
     }
 
     /// Music for `/Audio/{id}/universal`: transcoded from `start` seconds,
@@ -376,8 +405,14 @@ impl Transcoder {
             (preferred.encoder_family(), preferred)
         } else if self.segment_path(stream, "cpu", n).exists() {
             ("cpu", Tier::Cpu)
-        } else if preferred.uses_gpu() && self.inner.gpu.available_permits() == 0 {
-            // The GPU is full: start this stream on the CPU.
+        } else if preferred.uses_gpu()
+            && self.inner.gpu.available_permits() == 0
+            && !Self::reclaim_gpu(&st)
+            && cpu_keeps_up(&stream.spec)
+        {
+            // The GPU is full of encodes people are watching: start this
+            // one on the CPU, where H.264 keeps up. HEVC and AV1 would not,
+            // so those wait for a GPU slot instead.
             tracing::info!(input = %stream.spec.input.display(), "GPU busy, transcoding on the CPU");
             ("cpu", Tier::Cpu)
         } else {
@@ -385,6 +420,63 @@ impl Transcoder {
         };
         st.families.insert(k, family);
         (family, tier)
+    }
+
+    /// Stop the GPU encode that has gone longest without a request, if
+    /// nobody has asked anything of it for [`STALE`]: its player paused,
+    /// or left without saying so. True if one was stopped.
+    fn reclaim_gpu(st: &State) -> bool {
+        let stale = st
+            .jobs
+            .iter()
+            .filter(|j| j.tier.uses_gpu() && !j.finished() && !j.stop.load(Ordering::Relaxed))
+            .map(|j| (j.last_demand.lock().unwrap().elapsed(), j))
+            .filter(|(idle, _)| *idle > STALE)
+            .max_by_key(|(idle, _)| *idle);
+        if let Some((idle, j)) = stale {
+            tracing::info!(
+                job = j.id,
+                idle_secs = idle.as_secs(),
+                "GPU full: stopping an encode nobody is fetching"
+            );
+            j.kill();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Note which device `owner` (a play session) plays on. When a device
+    /// starts a new play session (the next episode, another file), the
+    /// encodes of its previous one stop: players don't always say they
+    /// left, and skipping through a season would otherwise leave an
+    /// encode running for every episode.
+    pub fn claim(&self, device: &str, owner: &Owner) {
+        let mut st = self.inner.state.lock().unwrap();
+        // A late request from a replaced session doesn't take the device
+        // back.
+        if st.superseded.contains_key(owner) {
+            return;
+        }
+        st.superseded
+            .retain(|_, at| at.elapsed() < Duration::from_secs(3600));
+        let previous = st.devices.insert(device.to_owned(), owner.to_owned());
+        if let Some(prev) = previous.filter(|p| p != owner) {
+            let mut stopped = 0;
+            for j in st.jobs.iter().filter(|j| j.owner == prev) {
+                j.kill();
+                stopped += 1;
+            }
+            if stopped > 0 {
+                tracing::info!(
+                    device,
+                    stopped,
+                    "player moved on: stopping its previous encodes"
+                );
+            }
+            st.families.retain(|(_, o), _| *o != prev);
+            st.superseded.insert(prev, Instant::now());
+        }
     }
 
     /// The init segment of an fMP4 stream. `hint` is the segment the
@@ -474,6 +566,7 @@ impl Transcoder {
         let deadline = Instant::now() + WAIT;
         let mut attempts = 0;
         loop {
+            self.check_current(owner)?;
             let (family, tier) = self.family_for(stream, owner, n);
             let path = self.segment_path(stream, family, n);
             let dir = self.dir(stream, family);
@@ -512,6 +605,22 @@ impl Transcoder {
                 return Err(TranscodeError::Timeout(n));
             }
         }
+    }
+
+    /// An error if `owner` was replaced by a newer play session on its
+    /// device.
+    fn check_current(&self, owner: &Owner) -> Result<(), TranscodeError> {
+        if self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .superseded
+            .contains_key(owner)
+        {
+            return Err(TranscodeError::Failed("play session replaced".into()));
+        }
+        Ok(())
     }
 
     /// Record that `owner` is watching around `n`, so encodes for it keep
@@ -616,6 +725,8 @@ impl Transcoder {
         } else {
             self.acquire(tier).await
         };
+        // The device may have moved on while this waited for a slot.
+        self.check_current(owner)?;
         // Someone else may have started what we need meanwhile.
         if let Some(j) = self.joinable(&dir, n) {
             return Ok(j);
@@ -861,13 +972,22 @@ impl Transcoder {
         }
     }
 
-    /// Stop everything a play session is running.
+    /// Stop everything a play session (or, by its id, a device) is
+    /// running.
     pub fn stop_owner(&self, owner: &Owner) {
         let mut st = self.inner.state.lock().unwrap();
-        for j in st.jobs.iter().filter(|j| j.owner == owner) {
+        let session = st.devices.get(owner).cloned();
+        let owners = [Some(owner.to_owned()), session];
+        for j in st
+            .jobs
+            .iter()
+            .filter(|j| owners.contains(&Some(j.owner.clone())))
+        {
             j.kill();
         }
-        st.families.retain(|(_, o), _| o != owner);
+        st.families
+            .retain(|(_, o), _| !owners.contains(&Some(o.clone())));
+        st.devices.retain(|d, o| d != owner && o != owner);
     }
 
     /// Running encodes.
@@ -925,4 +1045,13 @@ impl Transcoder {
 enum WaitEnd {
     Timeout,
     Exited(Result<(), String>),
+}
+
+/// Whether a CPU encode of `spec` keeps up with playback: H.264 does;
+/// HEVC and AV1 at video sizes don't on a home server's CPU.
+fn cpu_keeps_up(spec: &EncodeSpec) -> bool {
+    match &spec.video_out {
+        VideoOut::Copy => true,
+        VideoOut::Encode { codec, .. } => *codec == crate::types::VideoCodec::H264,
+    }
 }

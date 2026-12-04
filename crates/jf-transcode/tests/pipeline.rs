@@ -736,3 +736,54 @@ async fn fmp4_encodes_need_no_edit_list() {
     assert!(marks > 4, "{marks} marks");
     assert!(worst < 0.045, "A/V offset {worst} s");
 }
+
+/// Skipping to the next episode and back: the skipped-from encode stops
+/// as soon as the device starts another play session, and what it made
+/// stays cached for coming back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_moving_on_stops_its_previous_encodes() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let input = clip(tmp.path());
+    let next = tmp.path().join("next.mkv");
+    std::fs::copy(&input, &next).unwrap();
+    let hw = jf_transcode::detect(Path::new("ffmpeg"), &cpu_config()).await;
+    let tc = Transcoder::new("ffmpeg".into(), tmp.path().join("cache"), hw, cpu_config());
+    let ep1 = Stream::new(spec(input, SegmentContainer::Ts));
+    let ep2 = Stream::new(spec(next, SegmentContainer::Ts));
+
+    tc.claim("phone", "play-1");
+    let s0 = tc.segment(&ep1, "play-1", 0).await.unwrap();
+    assert!(tc.jobs().iter().any(|j| j.owner == "play-1"));
+    // On to the next episode.
+    tc.claim("phone", "play-2");
+    tc.segment(&ep2, "play-2", 0).await.unwrap();
+    for _ in 0..50 {
+        if tc.jobs().iter().all(|j| j.owner != "play-1") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(tc.jobs().iter().all(|j| j.owner != "play-1"));
+    // A late request from the replaced session starts nothing, and
+    // doesn't take the device back.
+    tc.claim("phone", "play-1");
+    assert!(tc.segment(&ep1, "play-1", 5).await.is_err());
+    assert!(tc.jobs().iter().all(|j| j.owner != "play-1"));
+    // And back: a new play session, served from the cache.
+    tc.claim("phone", "play-3");
+    let t = Instant::now();
+    assert_eq!(tc.segment(&ep1, "play-3", 0).await.unwrap(), s0);
+    assert!(t.elapsed().as_millis() < 200);
+    // Stopping by device id stops its current session.
+    tc.stop_owner("phone");
+    for _ in 0..50 {
+        if tc.jobs().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(tc.jobs().is_empty());
+}

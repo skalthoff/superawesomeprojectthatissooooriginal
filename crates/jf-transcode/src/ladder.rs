@@ -65,7 +65,13 @@ const H264_TABLE: &[(i32, i64)] = &[
     (720, 4_500_000),
     (480, 2_000_000),
     (360, 1_000_000),
+    // Only for thin connections (see `build`).
+    (240, 550_000),
 ];
+
+/// Below this the top level only goes for very low budgets, and lower
+/// levels stop here.
+const SMALLEST_USUAL: i32 = 360;
 
 fn base_bitrate(height: i32) -> i64 {
     // Interpolate between table rows for odd heights.
@@ -81,7 +87,8 @@ fn base_bitrate(height: i32) -> i64 {
         }
         above = (h, b);
     }
-    H264_TABLE[H264_TABLE.len() - 1].1 * i64::from(height) / 360
+    let (h, b) = H264_TABLE[H264_TABLE.len() - 1];
+    b * i64::from(height) / i64::from(h)
 }
 
 /// Even dimensions scaled to `height`, keeping the aspect ratio.
@@ -110,7 +117,8 @@ pub fn build(
     let fps_factor = if src.fps > 31.0 { 1.4 } else { 1.0 };
     let hdr_factor = if hdr == HdrHandling::Keep { 1.2 } else { 1.0 };
     let factor = codec.efficiency() * fps_factor * hdr_factor;
-    let budget = (max_total - audio_bitrate).max(300_000);
+    // A thin connection is honoured down to this, rather than stalling.
+    let budget = (max_total - audio_bitrate).max(100_000);
     // Never spend more than the source used (plus headroom for the
     // generation loss of re-encoding).
     let source_cap = src.bitrate.map(|b| (b as f64 * 1.1) as i64);
@@ -123,23 +131,25 @@ pub fn build(
         let h_for_w = (f64::from(mw) * f64::from(src.height) / f64::from(src.width.max(1))) as i32;
         top_height = top_height.min(h_for_w);
     }
-    // Lower the top level until its natural bitrate fits the budget, but
-    // not below 360p: there the bitrate is squeezed instead.
+    // Lower the top level until its natural bitrate fits the budget, down
+    // to 240p for the thinnest connections; there the bitrate is squeezed
+    // instead. AV1 keeps 360p down to about 300 kbps, H.264 needs 500.
     // The bits each size needs for this codec and this picture: an easy
     // source keeps its full size at budgets that would shrink a hard one.
     let natural = |h: i32| (base_bitrate(h) as f64 * factor * src.complexity) as i64;
     let rungs: Vec<i32> = H264_TABLE.iter().map(|(h, _)| *h).collect();
-    while top_height > 360 && natural(top_height) / 2 > budget {
+    let smallest = rungs[rungs.len() - 1];
+    while top_height > smallest && natural(top_height) / 2 > budget {
         top_height = rungs
             .iter()
             .copied()
             .find(|h| *h < top_height)
-            .unwrap_or(360);
+            .unwrap_or(smallest);
     }
 
     let cap = |b: i64| {
         let b = b.min(budget);
-        source_cap.map_or(b, |c| b.min(c)).max(200_000)
+        source_cap.map_or(b, |c| b.min(c)).max(100_000)
     };
     let (w, h) = scaled(src, top_height);
     let mut levels = vec![Level {
@@ -147,7 +157,10 @@ pub fn build(
         height: h,
         video_bitrate: cap(natural(top_height)),
     }];
-    for rung in rungs.into_iter().filter(|r| *r < top_height) {
+    for rung in rungs
+        .into_iter()
+        .filter(|r| *r < top_height && (*r >= SMALLEST_USUAL || top_height <= SMALLEST_USUAL))
+    {
         if levels.len() >= max_levels.max(1) {
             break;
         }
@@ -258,6 +271,45 @@ mod tests {
         assert_eq!(l[0].height, 800);
         assert_eq!(l[0].video_bitrate, 3_300_000);
         assert!(l.iter().all(|x| x.width % 2 == 0 && x.height % 2 == 0));
+    }
+
+    #[test]
+    fn thin_connections_with_av1() {
+        let film = Source {
+            width: 1920,
+            height: 1080,
+            fps: 23.976,
+            bitrate: Some(10_000_000),
+            complexity: 1.0,
+        };
+        let top = |codec, total, audio| {
+            build(film, codec, HdrHandling::Sdr, total, audio, None, None, 3)[0]
+        };
+        // Jellyfin's quality menu: 1.5 Mbps, 720 kbps, 420 kbps.
+        let l = top(VideoCodec::Av1, 1_500_000, 96_000);
+        assert_eq!((l.height, l.video_bitrate), (720, 1_404_000));
+        let l = top(VideoCodec::Av1, 720_000, 48_000);
+        assert_eq!((l.height, l.video_bitrate), (480, 672_000));
+        let l = top(VideoCodec::Av1, 420_000, 48_000);
+        assert_eq!((l.height, l.video_bitrate), (360, 372_000));
+        // H.264 at 420 kbps drops to 240p instead of smearing 360p.
+        let l = top(VideoCodec::H264, 420_000, 96_000);
+        assert_eq!((l.height, l.video_bitrate), (240, 324_000));
+        // Never over the budget, however thin.
+        let l = top(VideoCodec::Av1, 200_000, 48_000);
+        assert_eq!((l.height, l.video_bitrate), (240, 152_000));
+        // Ordinary ladders don't grow a 240p level.
+        let l = build(
+            film,
+            VideoCodec::H264,
+            HdrHandling::Sdr,
+            120_000_000,
+            192_000,
+            None,
+            None,
+            4,
+        );
+        assert_eq!(l.last().unwrap().height, 360);
     }
 
     #[test]

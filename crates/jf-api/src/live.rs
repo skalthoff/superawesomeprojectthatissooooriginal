@@ -72,9 +72,27 @@ impl LiveSessions {
         }
     }
 
-    pub async fn started(&self, auth: &Authed, item: JfId, r: &PlaybackReport) {
-        self.update(auth, |s| s.playing = Some(Self::now_playing(item, r)))
-            .await;
+    /// A playback started. Returns what the session was playing before if
+    /// that is another item or play session the player never stopped: the
+    /// caller closes it, as upstream does when a device moves on.
+    pub async fn started(
+        &self,
+        auth: &Authed,
+        item: JfId,
+        r: &PlaybackReport,
+    ) -> Option<(String, JfId, NowPlaying)> {
+        let mut previous = None;
+        self.update(auth, |s| {
+            let new = Self::now_playing(item, r);
+            if let Some(old) = s.playing.take()
+                && (old.item_id != item || old.play_session_id != new.play_session_id)
+            {
+                previous = Some((s.token.clone(), s.user_id, old));
+            }
+            s.playing = Some(new);
+        })
+        .await;
+        previous
     }
 
     pub async fn progress(&self, auth: &Authed, item: JfId, r: &PlaybackReport) {

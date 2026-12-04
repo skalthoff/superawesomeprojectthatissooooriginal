@@ -119,6 +119,18 @@ fn playlist(body: String) -> Response {
 }
 
 /// Who a request belongs to, for stopping its encodes on a seek.
+/// Tell the transcoder which device the play session is on, so the
+/// device's previous play session (the episode it skipped past) stops.
+fn claim(s: &AppState, q: &Q, auth: &Authed) -> String {
+    let who = owner(q, auth);
+    if let Some(device) = q.str("DeviceId").or(auth.client.device_id.as_deref())
+        && device != who
+    {
+        s.transcoder.claim(device, &who);
+    }
+    who
+}
+
 fn owner(q: &Q, auth: &Authed) -> String {
     q.str("PlaySessionId")
         .or_else(|| q.str("DeviceId"))
@@ -135,6 +147,7 @@ async fn master(
     q: Q,
 ) -> ApiResult<Response> {
     let src = source(&s, &auth, id, &q).await?;
+    claim(&s, &q, &auth);
     let raw = raw.unwrap_or_default();
     let levels = plan::levels(&src.target, &src.info, s.config.transcoding.max_levels);
     let variants = plan::variants(&src.target, &src.info, &levels, |i| {
@@ -173,7 +186,24 @@ async fn master(
             });
         }
     }
-    Ok(playlist(segments::master_playlist(&variants, &subs)))
+    let mut body = segments::master_playlist(&variants, &subs);
+    // Trickplay tile playlists, for players that show them from the
+    // stream (Apple's), as upstream does unless EnableTrickplay=false.
+    if q.bool("EnableTrickplay").unwrap_or(true) {
+        let token = auth.client.token.clone().unwrap_or_default();
+        let sets = s.db.trickplay_infos(&[src.id]).await?;
+        for t in sets.get(&src.id).into_iter().flatten() {
+            body.push_str(&format!(
+                "#EXT-X-IMAGE-STREAM-INF:BANDWIDTH={},RESOLUTION={}x{},CODECS=\"jpeg\",URI=\"Trickplay/{}/tiles.m3u8?MediaSourceId={}&ApiKey={token}\"\n",
+                t.bandwidth,
+                t.width,
+                t.height,
+                t.width,
+                src.id.to_n(),
+            ));
+        }
+    }
+    Ok(playlist(body))
 }
 
 /// The playlist of one level, with segment URLs relative to `prefix`.
@@ -243,7 +273,7 @@ async fn level_file(
     let stream = tokio::task::spawn_blocking(move || Stream::new(spec))
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let who = owner(&q, &auth);
+    let who = claim(&s, &q, &auth);
     let ext = src.target.container.extension();
 
     let path = if file.eq_ignore_ascii_case("init.mp4") {
@@ -296,6 +326,7 @@ async fn stop_encodings(State(s): State<AppState>, auth: Authed, q: Q) -> ApiRes
 /// The request part of `PlaybackInfo`: the client's `DeviceProfile` and
 /// its switches, read from the JSON body (as the apps send them) or the
 /// query string.
+#[derive(Clone)]
 pub struct PlaybackAsk {
     pub profile: Option<jf_transcode::DeviceProfile>,
     pub request: jf_transcode::PlaybackRequest,
@@ -356,7 +387,6 @@ impl PlaybackAsk {
 
 /// What `PlaybackInfo` says about one media source.
 pub struct SourcePlan {
-    pub direct_stream: bool,
     /// `None` when the source is played directly.
     pub transcoding_url: Option<String>,
     pub container: &'static str,
@@ -386,7 +416,6 @@ pub fn plan_source(
         .filter(|p| !p.direct_play_profiles.is_empty() || !p.transcoding_profiles.is_empty())
     else {
         return SourcePlan {
-            direct_stream: true,
             transcoding_url: None,
             container: "",
             reasons: Vec::new(),
@@ -397,7 +426,6 @@ pub fn plan_source(
     let reasons: Vec<&'static str> = d.reasons.iter().map(|r| r.as_str()).collect();
     let Some(target) = d.target.filter(|_| d.method != PlayMethod::DirectPlay) else {
         return SourcePlan {
-            direct_stream: true,
             transcoding_url: None,
             container: "",
             reasons,
@@ -406,7 +434,6 @@ pub fn plan_source(
     let params = StreamParams::from_target(&target, info);
     // What the segment requests will actually do with these parameters.
     let effective = params.target(info, encoders, remuxable);
-    let copied = matches!(effective.video, jf_transcode::decision::VideoTarget::Copy);
     let subtitle_hls = d.subtitle == Some(SubtitleDelivery::Hls);
     let mut url = format!(
         "/videos/{source_id}/master.m3u8?MediaSourceId={source_id}&PlaySessionId={play_session}&api_key={token}&{}",
@@ -427,7 +454,6 @@ pub fn plan_source(
         url.push_str(&reasons.join(","));
     }
     SourcePlan {
-        direct_stream: copied,
         transcoding_url: Some(url),
         container: effective.container.extension(),
         reasons,

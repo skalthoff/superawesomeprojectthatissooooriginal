@@ -67,6 +67,8 @@ pub struct Config {
     pub detect_segments: bool,
     /// How video is transcoded: GPU, quality ladder, segment cache.
     pub transcoding: Transcoding,
+    /// Small copies for phone downloads.
+    pub downloads: Downloads,
     /// Seek-bar preview thumbnails.
     pub trickplay: TrickplayConfig,
     /// Database backups (the dashboard's Backups page, and nightly ones).
@@ -213,6 +215,36 @@ impl Default for Transcoding {
     }
 }
 
+/// The `[downloads]` table: what phone apps get when they download a film
+/// or episode.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Downloads {
+    /// Phone apps (Jellyfin for Android, Findroid) get a small copy
+    /// encoded on the GPU (AV1 where the phone plays it, else HEVC)
+    /// instead of the original file. Off: always the original.
+    pub phone_copies: bool,
+    /// Tallest picture in a copy.
+    pub max_height: i32,
+    /// AV1 video bitrate at `max_height`, kbit/s. HEVC copies get about
+    /// 1.2x, H.264 about 1.8x. 1000 makes a two-hour film about 1 GB.
+    pub av1_kbps: i64,
+    /// Size budget for kept copies, GB; the least recently downloaded
+    /// go first.
+    pub cache_max_gb: u64,
+}
+
+impl Default for Downloads {
+    fn default() -> Self {
+        Self {
+            phone_copies: true,
+            max_height: 720,
+            av1_kbps: 1000,
+            cache_max_gb: 30,
+        }
+    }
+}
+
 /// A credential: kept out of `Debug` output and logs.
 #[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
@@ -310,6 +342,7 @@ impl Default for Config {
             opensubtitles: OpenSubtitlesConfig::default(),
             detect_segments: true,
             transcoding: Transcoding::default(),
+            downloads: Downloads::default(),
             trickplay: TrickplayConfig::default(),
             backup: BackupConfig::default(),
         }

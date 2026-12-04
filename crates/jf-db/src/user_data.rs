@@ -16,6 +16,11 @@ const TICKS_PER_SECOND: i64 = 10_000_000;
 /// before 5% starts over, after 90% counts as watched, and items shorter
 /// than five minutes never keep a resume point.
 pub const MIN_RESUME_PCT: f64 = 5.0;
+
+/// SQL for "a resume point (at least [`MIN_RESUME_PCT`] in) is saved,
+/// and this progress report (`?2` item) is before that threshold".
+const BRIEF: &str = "user_item_data.playback_position_ticks * 100 >= 5 * (SELECT run_time_ticks FROM items WHERE id = ?2) \
+     AND excluded.playback_position_ticks * 100 < 5 * (SELECT run_time_ticks FROM items WHERE id = ?2)";
 pub const MAX_RESUME_PCT: f64 = 90.0;
 pub const MIN_RESUME_DURATION_SECONDS: i64 = 300;
 
@@ -284,17 +289,71 @@ impl Db {
 
     /// Save a resume position while playing.
     pub async fn set_progress(&self, user: JfId, item: JfId, position_ticks: i64) -> Result<()> {
-        sqlx::query(
+        // A play that hasn't got past the start (skipping through a season
+        // on the way to another episode) leaves a saved position alone.
+        sqlx::query(&format!(
             "INSERT INTO user_item_data (user_id, item_id, playback_position_ticks, last_played_at)
-             VALUES (?, ?, ?, ?)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(user_id, item_id) DO UPDATE SET
-                playback_position_ticks = excluded.playback_position_ticks,
-                last_played_at = excluded.last_played_at",
-        )
+                playback_position_ticks = CASE WHEN {BRIEF} THEN playback_position_ticks
+                    ELSE excluded.playback_position_ticks END,
+                last_played_at = CASE WHEN {BRIEF} THEN last_played_at
+                    ELSE excluded.last_played_at END"
+        ))
         .bind(user.to_n())
         .bind(item.to_n())
         .bind(position_ticks.max(0))
         .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// A playback started: count it, as upstream does on every start.
+    pub async fn playback_started(&self, user: JfId, item: JfId) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO user_item_data (user_id, item_id, play_count, last_played_at)
+             VALUES (?, ?, 1, ?)
+             ON CONFLICT(user_id, item_id) DO UPDATE SET
+                play_count = play_count + 1,
+                last_played_at = excluded.last_played_at",
+        )
+        .bind(user.to_n())
+        .bind(item.to_n())
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Remember the audio and subtitle tracks a user is playing an item
+    /// with (`None` leaves a pick as it is, `Some(None)` forgets it), as
+    /// upstream does on every progress report.
+    pub async fn set_track_picks(
+        &self,
+        user: JfId,
+        item: JfId,
+        audio: Option<Option<i32>>,
+        subtitle: Option<Option<i32>>,
+    ) -> Result<()> {
+        if audio.is_none() && subtitle.is_none() {
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO user_item_data (user_id, item_id, audio_stream_index, subtitle_stream_index)
+             VALUES (?1, ?2, ?4, ?6)
+             ON CONFLICT(user_id, item_id) DO UPDATE SET
+                audio_stream_index = CASE WHEN ?3 THEN ?4 ELSE audio_stream_index END,
+                subtitle_stream_index = CASE WHEN ?5 THEN ?6 ELSE subtitle_stream_index END
+             WHERE (?3 AND audio_stream_index IS NOT ?4)
+                OR (?5 AND subtitle_stream_index IS NOT ?6)",
+        )
+        .bind(user.to_n())
+        .bind(item.to_n())
+        .bind(audio.is_some())
+        .bind(audio.flatten())
+        .bind(subtitle.is_some())
+        .bind(subtitle.flatten())
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -312,7 +371,12 @@ impl Db {
         let played = match (s.position_ticks, s.run_time_ticks) {
             (Some(pos), Some(rt)) if rt > 0 => {
                 let pct = pos as f64 * 100.0 / rt as f64;
-                if pct < MIN_RESUME_PCT {
+                let saved_pct = current.playback_position_ticks as f64 * 100.0 / rt as f64;
+                if pct < MIN_RESUME_PCT && saved_pct >= MIN_RESUME_PCT {
+                    // Started and left before getting anywhere (skipping
+                    // past it): keep where they were.
+                    return Ok(false);
+                } else if pct < MIN_RESUME_PCT {
                     d.playback_position_ticks = 0;
                     false
                 } else if pct > MAX_RESUME_PCT
@@ -333,9 +397,10 @@ impl Db {
                 true
             }
         };
+        // The play itself was counted when it started.
         if played {
             d.played = true;
-            d.play_count += 1;
+            d.play_count = d.play_count.max(1);
         }
         d.last_played_at = Some(Utc::now());
         self.put_user_data(user, item, &d).await?;
@@ -575,8 +640,9 @@ mod tests {
         let id = JfId::new_random();
         sqlx::query(
             "INSERT INTO items (id, kind, name, sort_name, series_id, parent_index_number,
-                                index_number, is_folder, is_virtual, created_at, updated_at)
-             VALUES (?, 'Episode', ?, ?, ?, ?, ?, 0, 0, '', '')",
+                                index_number, is_folder, is_virtual, run_time_ticks,
+                                created_at, updated_at)
+             VALUES (?, 'Episode', ?, ?, ?, ?, ?, 0, 0, 36000000000, '', '')",
         )
         .bind(id.to_n())
         .bind(format!("E{ep}"))
@@ -632,6 +698,22 @@ mod tests {
         assert_eq!(
             db.user_data(u, &[e1]).await.unwrap()[&e1].playback_position_ticks,
             hour / 2
+        );
+        // Skipping through it later (a progress report and a stop 1% in)
+        // keeps that position.
+        db.set_progress(u, e1, hour / 100).await.unwrap();
+        assert!(!db.playback_stopped(u, e1, stop(hour / 100)).await.unwrap());
+        assert_eq!(
+            db.user_data(u, &[e1]).await.unwrap()[&e1].playback_position_ticks,
+            hour / 2
+        );
+        // Starting an unwatched one and leaving 1% in doesn't make a
+        // resume point.
+        db.set_progress(u, e2, hour / 100).await.unwrap();
+        assert!(!db.playback_stopped(u, e2, stop(hour / 50)).await.unwrap());
+        assert_eq!(
+            db.user_data(u, &[e2]).await.unwrap()[&e2].playback_position_ticks,
+            0
         );
         // 95%: played.
         assert!(

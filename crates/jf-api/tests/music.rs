@@ -262,6 +262,11 @@ async fn music_browse() {
         ))
         .await;
     assert_eq!(names(&guest), ["Second Song", "Test Album"]);
+    // By name, as Finamp and Jellyfin Web's artist links ask.
+    let by_name = h
+        .get("/Items?Artists=GUEST|Nobody&IncludeItemTypes=Audio&Recursive=true")
+        .await;
+    assert_eq!(names(&by_name), ["Second Song"]);
     let none = h
         .get(&format!(
             "/Items?ContributingArtistIds={artist_id}&IncludeItemTypes=MusicAlbum&Recursive=true"

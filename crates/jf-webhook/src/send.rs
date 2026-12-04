@@ -1,7 +1,9 @@
 //! Delivering one event to each destination that wants it, as the
 //! plugin's clients do.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use jf_core::item::ItemKind;
 
@@ -112,17 +114,110 @@ struct Post {
     req: reqwest::RequestBuilder,
 }
 
-async fn deliver(p: Post) {
-    match p.req.send().await {
-        Ok(r) if r.status().is_success() => {
-            tracing::debug!(webhook = ?p.name, "webhook sent");
+/// Destinations that couldn't be reached, by URL: sends to them pause
+/// for a while (doubling, up to ten minutes) rather than failing, and
+/// logging, on every event.
+#[derive(Default)]
+pub(crate) struct Health(Mutex<HashMap<String, Down>>);
+
+struct Down {
+    until: Instant,
+    delay: Duration,
+    skipped: u32,
+}
+
+const FIRST_PAUSE: Duration = Duration::from_secs(30);
+const LONGEST_PAUSE: Duration = Duration::from_secs(600);
+
+impl Health {
+    /// False while `url` is paused (and counts the skipped event).
+    fn may_send(&self, url: &str) -> bool {
+        let mut m = self.0.lock().unwrap();
+        match m.get_mut(url) {
+            Some(d) if Instant::now() < d.until => {
+                d.skipped += 1;
+                false
+            }
+            _ => true,
         }
+    }
+
+    /// Returns the pause, and whether this is a new outage (to log once).
+    fn failed(&self, url: &str) -> (Duration, bool) {
+        let mut m = self.0.lock().unwrap();
+        let now = Instant::now();
+        match m.get_mut(url) {
+            Some(d) => {
+                d.delay = (d.delay * 2).min(LONGEST_PAUSE);
+                d.until = now + d.delay;
+                (d.delay, false)
+            }
+            None => {
+                m.insert(
+                    url.to_owned(),
+                    Down {
+                        until: now + FIRST_PAUSE,
+                        delay: FIRST_PAUSE,
+                        skipped: 0,
+                    },
+                );
+                (FIRST_PAUSE, true)
+            }
+        }
+    }
+
+    /// Events skipped while it was down, if it was.
+    fn recovered(&self, url: &str) -> Option<u32> {
+        self.0.lock().unwrap().remove(url).map(|d| d.skipped)
+    }
+}
+
+/// The error and its causes ("connection refused", "timed out"), which
+/// reqwest's own message leaves out.
+fn chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        out.push_str(": ");
+        out.push_str(&c.to_string());
+        cur = c.source();
+    }
+    out
+}
+
+async fn deliver(http: &reqwest::Client, health: &Health, p: Post) {
+    let req = match p.req.build() {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(webhook = ?p.name, error = %chain(&e), "webhook not sent");
+            return;
+        }
+    };
+    let url = req.url().to_string();
+    if !health.may_send(&url) {
+        return;
+    }
+    match http.execute(req).await {
         Ok(r) => {
-            let status = r.status();
-            let text = r.text().await.unwrap_or_default();
-            tracing::warn!(webhook = ?p.name, %status, body = %text.chars().take(300).collect::<String>(), "webhook refused");
+            if let Some(skipped) = health.recovered(&url) {
+                tracing::info!(webhook = ?p.name, skipped, "webhook reachable again");
+            }
+            if r.status().is_success() {
+                tracing::debug!(webhook = ?p.name, "webhook sent");
+            } else {
+                let status = r.status();
+                let text = r.text().await.unwrap_or_default();
+                tracing::warn!(webhook = ?p.name, %status, body = %text.chars().take(300).collect::<String>(), "webhook refused");
+            }
         }
-        Err(e) => tracing::warn!(webhook = ?p.name, error = %e, "webhook failed"),
+        Err(e) => {
+            let (pause, new) = health.failed(&url);
+            if new {
+                tracing::warn!(webhook = ?p.name, %url, error = %chain(&e), pause_secs = pause.as_secs(), "webhook unreachable; pausing it");
+            } else {
+                tracing::debug!(webhook = ?p.name, error = %chain(&e), pause_secs = pause.as_secs(), "webhook still unreachable");
+            }
+        }
     }
 }
 
@@ -134,7 +229,7 @@ fn uri(o: &BaseOption) -> Option<&str> {
 }
 
 /// Send to every destination that wants this event.
-pub(crate) async fn all(http: &reqwest::Client, c: &WebhookConfig, data: &Data) {
+pub(crate) async fn all(http: &reqwest::Client, health: &Health, c: &WebhookConfig, data: &Data) {
     let mut posts = Vec::new();
     let json = "application/json";
 
@@ -307,6 +402,33 @@ pub(crate) async fn all(http: &reqwest::Client, c: &WebhookConfig, data: &Data) 
     }
 
     for p in posts {
-        deliver(p).await;
+        deliver(http, health, p).await;
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_unreachable_destination_pauses_and_says_so_once() {
+        // A port nothing listens on.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("http://127.0.0.1:{port}/jellyfin");
+        let http = reqwest::Client::new();
+        let health = Health::default();
+        let post = || Post {
+            name: Some("ntfy".into()),
+            req: http.post(&url).body("x"),
+        };
+        deliver(&http, &health, post()).await;
+        assert!(!health.may_send(&url), "paused after the first failure");
+        deliver(&http, &health, post()).await;
+        assert_eq!(health.recovered(&url), Some(2));
+        assert!(health.may_send(&url));
     }
 }
