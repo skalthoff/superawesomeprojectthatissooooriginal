@@ -313,7 +313,8 @@ impl Db {
 
     /// Replace an item's images from one source, leaving images from other
     /// sources alone. Each type is numbered from 0; local images come first
-    /// so a poster next to the media wins over a downloaded one.
+    /// so a poster next to the media wins over a downloaded one (and an
+    /// uploaded one over both).
     pub async fn replace_images(
         &self,
         id: JfId,
@@ -344,8 +345,13 @@ impl Db {
             source: source.to_owned(),
         });
         let mut all: Vec<StoredImage> = mine.chain(others).collect();
-        // Stable: within a source, keep the given order.
-        all.sort_by_key(|i| i.source != "local");
+        // Stable: within a source, keep the given order. Images a person
+        // chose come first, then those next to the media.
+        all.sort_by_key(|i| match i.source.as_str() {
+            "user" => 0,
+            "local" => 1,
+            _ => 2,
+        });
         let mut next: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
         for img in &all {
             let idx = next.entry(img.image_type.clone()).or_insert(0);
