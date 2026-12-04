@@ -226,6 +226,20 @@ async fn mix(state: &AppState, v: &Viewer, q: &Q, seed: Option<MixSeed>) -> ApiR
     Ok(result(render(state, v, q, &ids).await?, 0))
 }
 
+/// The ids of an instant mix seeded by `id`, for a remote "instant mix"
+/// play command.
+pub(crate) async fn instant_mix_ids(
+    state: &AppState,
+    v: &Viewer,
+    id: JfId,
+) -> ApiResult<Vec<JfId>> {
+    let m = model(state).await?;
+    Ok(match seed_for(&m, id) {
+        Some(seed) => m.instant_mix(&seed, &scope(v), 200, nonce()),
+        None => Vec::new(),
+    })
+}
+
 /// `/Songs/{id}/InstantMix`, `/Albums/…`, `/Artists/…`, `/Playlists/…`,
 /// `/Items/…`.
 async fn item_mix(

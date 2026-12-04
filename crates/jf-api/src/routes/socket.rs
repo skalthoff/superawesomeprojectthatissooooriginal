@@ -11,6 +11,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
+use jf_core::id::JfId;
+use jf_core::item::ItemKind;
+use jf_db::{ItemQuery, ItemSort};
+
 use crate::auth::Authed;
 use crate::error::{ApiError, ApiResult};
 use crate::hub::{message, session_id};
@@ -32,6 +36,7 @@ pub fn router() -> Router<AppState> {
         .route("/sessions/{id}/command/{command}", post(named_command))
         .route("/sessions/{id}/system/{command}", post(named_command))
         .route("/sessions/{id}/message", post(display_message))
+        .route("/sessions/{id}/viewing", post(display_content))
 }
 
 async fn socket(
@@ -180,7 +185,7 @@ async fn run(
                 }
             }
             () = sessions_tick => {
-                let list = session_list(&s, &auth, 15 * 60, None).await.unwrap_or_default();
+                let list = session_list(&s, &auth, 15 * 60, None, None).await.unwrap_or_default();
                 let msg = message("Sessions", Value::Array(list));
                 if socket.send(Message::Text(msg.into())).await.is_err() {
                     break;
@@ -241,10 +246,23 @@ async fn play(
     if ids.is_empty() {
         return Err(ApiError::BadRequest("ItemIds is required".into()));
     }
+    let start_ticks = q.int::<i64>("StartPositionTicks");
+    let start_index = q.int::<i32>("StartIndex");
+    let media_source = q.str("MediaSourceId");
+    let audio = q.int::<i32>("AudioStreamIndex");
+    let subtitle = q.int::<i32>("SubtitleStreamIndex");
+    let command = q.str("PlayCommand").unwrap_or("PlayNow");
     // Only offer items the caller can see.
     let v = viewer(&auth, None)?;
     for i in &ids {
-        crate::routes::items::visible_item(&s, &v, *i).await?;
+        if s.db.item(*i).await?.is_some() {
+            crate::routes::items::visible_item(&s, &v, *i).await?;
+        }
+    }
+    let target_user = s.hub.session_user(&id).await.flatten();
+    let (ids, command) = expand_play(&s, &v, &ids, command, target_user).await?;
+    if ids.is_empty() {
+        return Err(ApiError::NotFound);
     }
     send(
         &s,
@@ -252,16 +270,175 @@ async fn play(
         "Play",
         json!({
             "ItemIds": ids,
-            "StartPositionTicks": q.int::<i64>("StartPositionTicks"),
-            "PlayCommand": q.str("PlayCommand").unwrap_or("PlayNow"),
-            "MediaSourceId": q.str("MediaSourceId"),
-            "AudioStreamIndex": q.int::<i32>("AudioStreamIndex"),
-            "SubtitleStreamIndex": q.int::<i32>("SubtitleStreamIndex"),
-            "StartIndex": q.int::<i32>("StartIndex"),
+            "StartPositionTicks": start_ticks,
+            "PlayCommand": command,
+            "MediaSourceId": media_source,
+            "AudioStreamIndex": audio,
+            "SubtitleStreamIndex": subtitle,
+            "StartIndex": start_index,
             "ControllingUserId": controller(&auth),
         }),
     )
     .await
+}
+
+/// What a play command plays, as upstream's `SendPlayCommand`: folders,
+/// albums, series, playlists, collections and artists play their contents,
+/// an instant mix plays a mix and a shuffle is shuffled here (both then go
+/// out as `PlayNow`), and a single episode plays on through its series when
+/// the receiving user lets episodes auto-play.
+async fn expand_play(
+    s: &AppState,
+    v: &crate::routes::items::Viewer,
+    ids: &[JfId],
+    command: &str,
+    target_user: Option<JfId>,
+) -> ApiResult<(Vec<JfId>, String)> {
+    let mut out = Vec::new();
+    let mut command = command.to_owned();
+    if command.eq_ignore_ascii_case("PlayInstantMix") {
+        for id in ids {
+            out.extend(crate::routes::recommend::instant_mix_ids(s, v, *id).await?);
+        }
+        return Ok((out, "PlayNow".into()));
+    }
+    for id in ids {
+        out.extend(playable(s, v, *id).await?);
+    }
+    if command.eq_ignore_ascii_case("PlayShuffle") {
+        // Random ids make a fair shuffle without another dependency.
+        out.sort_by_cached_key(|_| JfId::new_random().to_n());
+        command = "PlayNow".into();
+    }
+    if let [one] = out.as_slice()
+        && let Some(item) = s.db.item(*one).await?
+        && item.kind == ItemKind::Episode
+        && let Some(series) = item.series_id
+        && auto_play_next(s, target_user.or(v.user)).await?
+    {
+        let episodes = series_episodes(s, v, series).await?;
+        if let Some(pos) = episodes.iter().position(|e| e == one) {
+            out = episodes[pos..].to_vec();
+        }
+    }
+    Ok((out, command))
+}
+
+async fn auto_play_next(s: &AppState, user: Option<JfId>) -> ApiResult<bool> {
+    let Some(user) = user else { return Ok(false) };
+    Ok(s.db
+        .user_by_id(user)
+        .await?
+        .and_then(|u| u.configuration.get("EnableNextEpisodeAutoPlay")?.as_bool())
+        .unwrap_or(true))
+}
+
+fn scoped(v: &crate::routes::items::Viewer) -> ItemQuery {
+    ItemQuery {
+        library_ids: v.libraries.clone(),
+        user_id: v.user,
+        ..ItemQuery::default()
+    }
+}
+
+async fn series_episodes(
+    s: &AppState,
+    v: &crate::routes::items::Viewer,
+    series: JfId,
+) -> ApiResult<Vec<JfId>> {
+    let q = ItemQuery {
+        series_id: Some(series),
+        include_kinds: vec![ItemKind::Episode],
+        sort: vec![
+            (ItemSort::ParentIndexNumber, false),
+            (ItemSort::IndexNumber, false),
+        ],
+        ..scoped(v)
+    };
+    Ok(s.db.query_items(&q).await?.0.iter().map(|i| i.id).collect())
+}
+
+/// The playable items behind one id.
+async fn playable(
+    s: &AppState,
+    v: &crate::routes::items::Viewer,
+    id: JfId,
+) -> ApiResult<Vec<JfId>> {
+    let track_order = vec![
+        (ItemSort::ParentIndexNumber, false),
+        (ItemSort::IndexNumber, false),
+    ];
+    let Some(item) = s.db.item(id).await? else {
+        // Artists and genres exist only as names: play an artist's tracks.
+        let q = ItemQuery {
+            artist_ids: vec![id],
+            include_kinds: vec![ItemKind::Audio],
+            sort: [vec![(ItemSort::Album, false)], track_order].concat(),
+            ..scoped(v)
+        };
+        return Ok(s.db.query_items(&q).await?.0.iter().map(|i| i.id).collect());
+    };
+    let q = match item.kind {
+        ItemKind::Playlist => {
+            let entries = s.db.playlist_entries(id).await?;
+            return visible(s, v, entries.into_iter().map(|(_, i)| i)).await;
+        }
+        ItemKind::BoxSet => {
+            // Members play their own contents; a collection inside a
+            // collection isn't followed, so cycles can't loop.
+            let members = s.db.collection_members(id).await?;
+            let mut out = Vec::new();
+            for m in visible(s, v, members.into_iter()).await? {
+                match s.db.item(m).await? {
+                    Some(i) if i.kind == ItemKind::BoxSet => {}
+                    Some(i) if i.kind.is_folder() || i.kind == ItemKind::Playlist => {
+                        out.extend(Box::pin(playable(s, v, m)).await?);
+                    }
+                    _ => out.push(m),
+                }
+            }
+            return Ok(out);
+        }
+        ItemKind::Series => return series_episodes(s, v, id).await,
+        ItemKind::MusicAlbum => ItemQuery {
+            album_ids: vec![id],
+            include_kinds: vec![ItemKind::Audio],
+            sort: track_order,
+            ..scoped(v)
+        },
+        ItemKind::MusicArtist => ItemQuery {
+            artist_ids: vec![id],
+            include_kinds: vec![ItemKind::Audio],
+            sort: [vec![(ItemSort::Album, false)], track_order].concat(),
+            ..scoped(v)
+        },
+        k if k.is_folder() => ItemQuery {
+            parent_id: Some(id),
+            recursive: true,
+            is_folder: Some(false),
+            sort: [track_order, vec![(ItemSort::SortName, false)]].concat(),
+            ..scoped(v)
+        },
+        _ => return Ok(vec![id]),
+    };
+    Ok(s.db.query_items(&q).await?.0.iter().map(|i| i.id).collect())
+}
+
+/// The ids, in order, that the viewer may see.
+async fn visible(
+    s: &AppState,
+    v: &crate::routes::items::Viewer,
+    ids: impl Iterator<Item = JfId>,
+) -> ApiResult<Vec<JfId>> {
+    let mut out = Vec::new();
+    for id in ids {
+        match crate::routes::items::visible_item(s, v, id).await {
+            Ok(_) => out.push(id),
+            Err(ApiError::NotFound | ApiError::Forbidden) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
 }
 
 async fn playstate(
@@ -284,14 +461,20 @@ async fn playstate(
         "playpause" => "PlayPause",
         _ => return Err(ApiError::BadRequest(format!("unknown command {command}"))),
     };
+    let seek = q.int::<i64>("SeekPositionTicks");
+    // Upstream names the caller's user; an API key may name one.
+    let controlling = match auth.user_id() {
+        Some(u) => json!(u),
+        None => q.str("ControllingUserId").map_or(Value::Null, |u| json!(u)),
+    };
     send(
         &s,
         &id,
         "Playstate",
         json!({
             "Command": command,
-            "SeekPositionTicks": q.int::<i64>("SeekPositionTicks"),
-            "ControllingUserId": controller(&auth),
+            "SeekPositionTicks": seek,
+            "ControllingUserId": controlling,
         }),
     )
     .await
@@ -405,6 +588,33 @@ async fn display_message(
         &id,
         "GeneralCommand",
         json!({ "Name": "DisplayMessage", "Arguments": args, "ControllingUserId": controller(&auth) }),
+    )
+    .await
+}
+
+/// `POST /Sessions/{id}/Viewing?itemType=&itemId=&itemName=`: tell a
+/// device to show an item's page.
+async fn display_content(
+    State(s): State<AppState>,
+    auth: Authed,
+    Path(id): Path<String>,
+    q: Q,
+) -> ApiResult<StatusCode> {
+    target(&s, &auth, &id).await?;
+    let item_id = q
+        .str("ItemId")
+        .ok_or_else(|| ApiError::BadRequest("ItemId is required".into()))?;
+    let item_type = q.str("ItemType").unwrap_or_default();
+    let item_name = q.str("ItemName").unwrap_or_default();
+    send(
+        &s,
+        &id,
+        "GeneralCommand",
+        json!({
+            "Name": "DisplayContent",
+            "Arguments": { "ItemId": item_id, "ItemName": item_name, "ItemType": item_type },
+            "ControllingUserId": controller(&auth),
+        }),
     )
     .await
 }

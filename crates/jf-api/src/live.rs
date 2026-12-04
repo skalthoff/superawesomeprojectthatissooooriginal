@@ -23,6 +23,11 @@ pub struct NowPlaying {
     pub subtitle_stream_index: Option<i32>,
     /// As the client reports it: DirectPlay, DirectStream or Transcode.
     pub play_method: Option<String>,
+    pub is_muted: bool,
+    pub volume_level: Option<i32>,
+    pub can_seek: bool,
+    pub repeat_mode: Option<String>,
+    pub playback_order: Option<String>,
     pub updated: DateTime<Utc>,
 }
 
@@ -32,6 +37,24 @@ pub struct LiveSession {
     pub user_id: JfId,
     pub playing: Option<NowPlaying>,
     pub capabilities: serde_json::Value,
+    /// The item the device's user is looking at (`POST /Sessions/Viewing`).
+    pub now_viewing: Option<JfId>,
+    /// Other users watching on this device, as (id, name): their played
+    /// state follows the session's playback too.
+    pub additional_users: Vec<(JfId, String)>,
+}
+
+impl LiveSession {
+    fn new(token: &str, user_id: JfId) -> Self {
+        Self {
+            token: token.to_owned(),
+            user_id,
+            playing: None,
+            capabilities: serde_json::Value::Null,
+            now_viewing: None,
+            additional_users: Vec::new(),
+        }
+    }
 }
 
 /// Live state per session token. Cheap to clone.
@@ -48,14 +71,21 @@ impl LiveSessions {
         let Some((token, user_id)) = Self::key(auth) else {
             return;
         };
+        self.update_token(&token, user_id, f).await;
+    }
+
+    /// Change the live state of the session with `token`, owned by `user_id`.
+    pub async fn update_token<T>(
+        &self,
+        token: &str,
+        user_id: JfId,
+        f: impl FnOnce(&mut LiveSession) -> T,
+    ) -> T {
         let mut map = self.0.write().await;
-        let s = map.entry(token.clone()).or_insert_with(|| LiveSession {
-            token,
-            user_id,
-            playing: None,
-            capabilities: serde_json::Value::Null,
-        });
-        f(s);
+        let s = map
+            .entry(token.to_owned())
+            .or_insert_with(|| LiveSession::new(token, user_id));
+        f(s)
     }
 
     fn now_playing(item: JfId, r: &PlaybackReport) -> NowPlaying {
@@ -68,6 +98,11 @@ impl LiveSessions {
             audio_stream_index: r.audio_stream_index,
             subtitle_stream_index: r.subtitle_stream_index,
             play_method: r.play_method.clone(),
+            is_muted: r.is_muted,
+            volume_level: r.volume_level,
+            can_seek: r.can_seek.unwrap_or(true),
+            repeat_mode: r.repeat_mode.clone(),
+            playback_order: r.playback_order.clone(),
             updated: Utc::now(),
         }
     }
@@ -104,8 +139,11 @@ impl LiveSessions {
         self.update(auth, |s| s.playing = None).await;
     }
 
-    pub async fn set_capabilities(&self, auth: &Authed, caps: serde_json::Value) {
-        self.update(auth, |s| s.capabilities = caps).await;
+    /// Drop a deleted user from every session they had joined.
+    pub async fn remove_user(&self, user: JfId) {
+        for s in self.0.write().await.values_mut() {
+            s.additional_users.retain(|(u, _)| *u != user);
+        }
     }
 
     /// Playbacks whose player hasn't reported for `quiet`: the player went
@@ -166,6 +204,11 @@ mod tests {
             audio_stream_index: None,
             subtitle_stream_index: None,
             play_method: None,
+            is_muted: false,
+            volume_level: None,
+            can_seek: true,
+            repeat_mode: None,
+            playback_order: None,
             updated: Utc::now() - chrono::Duration::minutes(mins),
         };
         {
@@ -174,10 +217,8 @@ mod tests {
                 map.insert(
                     token.into(),
                     LiveSession {
-                        token: token.into(),
-                        user_id: user,
                         playing: Some(playing(mins)),
-                        capabilities: serde_json::Value::Null,
+                        ..LiveSession::new(token, user)
                     },
                 );
             }
