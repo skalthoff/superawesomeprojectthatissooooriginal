@@ -409,6 +409,17 @@ pub async fn item_dtos(
     if !seasons.is_empty() {
         counts.extend(state.db.episode_counts(counts_user, &seasons, true).await?);
     }
+    // Alternate versions per primary item, for MediaSourceCount.
+    let versions = if opts.has("MediaSourceCount") {
+        let primaries: Vec<JfId> = items
+            .iter()
+            .filter(|i| i.kind.media_type() == Some("Video"))
+            .map(|i| i.primary_version_id.unwrap_or(i.id))
+            .collect();
+        state.db.version_counts(&primaries).await?
+    } else {
+        HashMap::new()
+    };
     let music_ids: Vec<JfId> = items
         .iter()
         .filter(|i| is_music(i.kind))
@@ -478,6 +489,11 @@ pub async fn item_dtos(
             && let Some(s) = lookup(sid)
         {
             v["SeriesName"] = s.name.clone().into();
+            if opts.has("SeriesStudio")
+                && let Some(studio) = strings(&s.metadata, "Studios").into_iter().next()
+            {
+                v["SeriesStudio"] = studio.into();
+            }
             v["SeriesId"] = json!(sid);
             let simg = images.get(&sid);
             if let Some(t) = first_tag(simg, "Primary") {
@@ -626,14 +642,52 @@ pub async fn item_dtos(
         } else if item.kind.media_type() == Some("Video") && opts.has("Trickplay") {
             v["Trickplay"] = trickplay_dto(&trickplay, std::iter::once(item.id));
         }
+        if opts.has("MediaSourceCount")
+            && item.kind.media_type() == Some("Video")
+            && let Some(&n) = versions.get(&item.primary_version_id.unwrap_or(item.id))
+        {
+            // Only told when there's more than one, as upstream.
+            v["MediaSourceCount"] = (n + 1).into();
+        }
+        if opts.has("ItemCounts")
+            && matches!(item.kind, ItemKind::MusicArtist | ItemKind::MusicGenre)
+        {
+            let link = if item.kind == ItemKind::MusicArtist {
+                ItemQuery {
+                    artist_ids: vec![item.id],
+                    ..ItemQuery::default()
+                }
+            } else {
+                ItemQuery {
+                    genre_item_ids: vec![item.id],
+                    ..ItemQuery::default()
+                }
+            };
+            for (kind, key) in [
+                (ItemKind::MusicAlbum, "AlbumCount"),
+                (ItemKind::Audio, "SongCount"),
+            ] {
+                let (_, n) = state
+                    .db
+                    .query_items(&ItemQuery {
+                        recursive: true,
+                        include_kinds: vec![kind],
+                        user_id: user,
+                        limit: Some(0),
+                        ..link.clone()
+                    })
+                    .await?;
+                v[key] = n.into();
+            }
+        }
         if opts.all {
             let extras = state.db.extras(item.id).await?;
-            let trailers = extras
-                .iter()
-                .filter(|e| e.extra_type.as_deref() == Some("Trailer"))
-                .count();
-            v["LocalTrailerCount"] = trailers.into();
-            v["SpecialFeatureCount"] = (extras.len() - trailers).into();
+            let count = |f: &dyn Fn(Option<&str>) -> bool| {
+                extras.iter().filter(|e| f(e.extra_type.as_deref())).count()
+            };
+            v["LocalTrailerCount"] = count(&|t| t == Some("Trailer")).into();
+            v["SpecialFeatureCount"] =
+                count(&|t| !matches!(t, Some("Trailer" | "ThemeSong" | "ThemeVideo"))).into();
         }
         out.push(v);
     }
@@ -852,6 +906,42 @@ fn base(item: &Item, server_id: JfId, opts: &DtoOptions) -> Value {
     }
     if opts.has("DateLastMediaAdded") && item.is_folder {
         v["DateLastMediaAdded"] = jf_date(item.updated_at).into();
+    }
+    if item.kind == ItemKind::Series
+        && let Some(t) = meta.get("AirTime").filter(|t| t.is_string())
+    {
+        v["AirTime"] = t.clone();
+    }
+    if opts.has("CustomRating") {
+        set(
+            &mut v,
+            "CustomRating",
+            meta.get("CustomRating").cloned().unwrap_or_default(),
+        );
+    }
+    if opts.has("RemoteTrailers") {
+        v["RemoteTrailers"] = meta.get("RemoteTrailers").cloned().unwrap_or(json!([]));
+    }
+    if opts.has("EnableMediaSourceDisplay") {
+        v["EnableMediaSourceDisplay"] = true.into();
+    }
+    if opts.has("DisplayPreferencesId") {
+        v["DisplayPreferencesId"] = item.id.to_n().into();
+    }
+    if opts.has("CumulativeRunTimeTicks") && item.is_folder {
+        set(&mut v, "CumulativeRunTimeTicks", json!(item.run_time_ticks));
+    }
+    if opts.has("Settings") {
+        set(&mut v, "ForcedSortName", json!(item.forced_sort_name));
+    }
+    if opts.has("SpecialEpisodeNumbers") && item.kind == ItemKind::Episode {
+        for k in [
+            "AirsAfterSeasonNumber",
+            "AirsBeforeEpisodeNumber",
+            "AirsBeforeSeasonNumber",
+        ] {
+            set(&mut v, k, meta.get(k).cloned().unwrap_or_default());
+        }
     }
     v
 }

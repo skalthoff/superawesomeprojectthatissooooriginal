@@ -124,14 +124,27 @@ fn kinds(q: &Q, name: &str) -> Vec<ItemKind> {
 
 async fn list_names(s: &AppState, auth: &Authed, q: &Q, kind: ItemKind) -> ApiResult<Json<Value>> {
     let v = viewer(auth, q.id("UserId")?)?;
+    let favourite = if q
+        .list("Filters")
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case("IsFavorite"))
+    {
+        Some(true)
+    } else {
+        q.bool("IsFavorite")
+    };
     let nq = NameQuery {
-        search: q
-            .str("SearchTerm")
-            .or_else(|| q.str("NameStartsWith"))
-            .map(str::to_owned),
+        search: q.str("SearchTerm").map(str::to_owned),
+        starts_with: q.str("NameStartsWith").map(str::to_owned),
+        less_than: q.str("NameLessThan").map(str::to_owned),
+        starts_with_or_greater: q.str("NameStartsWithOrGreater").map(str::to_owned),
         library_ids: v.libraries.clone(),
         item_kinds: kinds(q, "IncludeItemTypes"),
+        exclude_item_kinds: kinds(q, "ExcludeItemTypes"),
         person_types: q.list("PersonTypes"),
+        exclude_person_types: q.list("ExcludePersonTypes"),
+        appears_in: q.id("AppearsInItemId")?,
+        favorite: v.user.zip(favourite),
         start_index: q.int("StartIndex").unwrap_or(0),
         limit: q.int("Limit"),
     };
@@ -223,6 +236,46 @@ async fn search_hints(State(s): State<AppState>, auth: Authed, q: Q) -> ApiResul
         limit: Some(start + limit),
         ..ItemQuery::default()
     };
+    // Media types narrow the kinds, as on /Items.
+    for m in q.list("MediaTypes") {
+        if m.eq_ignore_ascii_case("video") {
+            query.include_kinds.extend([
+                ItemKind::Movie,
+                ItemKind::Episode,
+                ItemKind::Video,
+                ItemKind::Trailer,
+            ]);
+        } else if m.eq_ignore_ascii_case("audio") {
+            query.include_kinds.push(ItemKind::Audio);
+        }
+    }
+    // Live TV's flags: kids, news and sports are tags, movies are movies;
+    // nothing here is a Live TV series.
+    for (flag, tag) in [
+        (q.bool("IsKids"), "Kids"),
+        (q.bool("IsNews"), "News"),
+        (q.bool("IsSports"), "Sports"),
+    ] {
+        match flag {
+            Some(true) => query.tags.push(tag.to_owned()),
+            Some(false) => query.exclude_tags.push(tag.to_owned()),
+            None => {}
+        }
+    }
+    query.is_movie = q.bool("IsMovie");
+    query.none = q.bool("IsSeries") == Some(true);
+    let media = q.bool("IncludeMedia").unwrap_or(true);
+    let artists = q.bool("IncludeArtists").unwrap_or(true);
+    if !artists {
+        query.exclude_kinds.push(ItemKind::MusicArtist);
+    }
+    if !media {
+        // Only the by-name kinds: artists, if wanted.
+        query.include_kinds = vec![ItemKind::MusicArtist];
+        if !artists {
+            query.none = true;
+        }
+    }
     if query.include_kinds.is_empty() && !include.is_empty() {
         // Only name kinds were asked for.
         query.limit = Some(0);
@@ -278,6 +331,30 @@ async fn search_hints(State(s): State<AppState>, auth: Authed, q: Q) -> ApiResul
         hints.extend(people.iter().map(|p| {
             let id = name_id(ItemKind::Person, p);
             json!({ "ItemId": id, "Id": id, "Name": p, "Type": "Person", "IsFolder": false })
+        }));
+    }
+    for (kind, wanted) in [
+        (ItemKind::Genre, q.bool("IncludeGenres").unwrap_or(true)),
+        (ItemKind::Studio, q.bool("IncludeStudios").unwrap_or(true)),
+    ] {
+        if !wanted || !want(kind) {
+            continue;
+        }
+        let (found, n) =
+            s.db.names(
+                kind,
+                &NameQuery {
+                    search: Some(term.to_owned()),
+                    library_ids: v.libraries.clone(),
+                    limit: Some(limit),
+                    ..NameQuery::default()
+                },
+            )
+            .await?;
+        total += n;
+        hints.extend(found.iter().map(|g| {
+            let id = name_id(kind, g);
+            json!({ "ItemId": id, "Id": id, "Name": g, "Type": kind.as_str(), "IsFolder": true })
         }));
     }
     let hints: Vec<Value> = hints

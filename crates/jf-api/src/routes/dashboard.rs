@@ -219,7 +219,9 @@ async fn grouping(s: &AppState) -> ApiResult<Json<Value>> {
     Ok(Json(json!(items)))
 }
 
-async fn grouping_options(State(s): State<AppState>, _: Authed) -> ApiResult<Json<Value>> {
+async fn grouping_options(State(s): State<AppState>, auth: Authed, q: Q) -> ApiResult<Json<Value>> {
+    // Another user's options only for admins, as with every userId.
+    viewer(&auth, q.id("UserId")?)?;
     grouping(&s).await
 }
 

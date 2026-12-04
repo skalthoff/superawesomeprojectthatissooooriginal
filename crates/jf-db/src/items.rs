@@ -339,6 +339,8 @@ pub struct ItemQuery {
     pub limit: Option<u32>,
     /// Leave these out.
     pub exclude_ids: Vec<JfId>,
+    /// Items linked to any of these music genre items.
+    pub genre_item_ids: Vec<JfId>,
     /// With `people`: only people credited in these roles.
     pub person_types: Vec<String>,
     /// Leave out items with any of these as an artist or album artist.
@@ -818,6 +820,15 @@ impl ItemQuery {
             q.push("i.id NOT IN ");
             push_ids(q, &self.exclude_ids);
         }
+        if !self.genre_item_ids.is_empty() {
+            w(q);
+            q.push(
+                "EXISTS (SELECT 1 FROM item_links gl WHERE gl.item_id = i.id \
+                 AND gl.link_type = 'Genre' AND gl.target_id IN ",
+            );
+            push_ids(q, &self.genre_item_ids);
+            q.push(")");
+        }
         if !self.exclude_artist_ids.is_empty() {
             w(q);
             q.push(
@@ -969,6 +980,10 @@ impl ItemQuery {
             // Upstream: HD from 1200 wide, 4K from 3800 wide or 2100 tall.
             let uhd = format!("({VIDEO_WIDTH} >= 3800 OR {VIDEO_HEIGHT} >= 2100)");
             let mut picks = Vec::new();
+            if self.is_hd.is_none() && self.is_4k == Some(false) {
+                // Only "not 4K": SD and HD.
+                picks.push(format!("NOT {uhd}"));
+            }
             if self.is_hd == Some(false) {
                 picks.push(format!("{VIDEO_WIDTH} < 1200"));
             }
@@ -1127,7 +1142,14 @@ impl ItemQuery {
         parent: Option<&'a Item>,
         cols: &str,
     ) {
-        if self.collapse_box_sets {
+        // Collections live in their own library; a user who can't see it
+        // keeps the movies themselves.
+        let collapse = self.collapse_box_sets
+            && self
+                .library_ids
+                .as_ref()
+                .is_none_or(|l| l.contains(&crate::collections_folder_id()));
+        if collapse {
             q.push("WITH m AS (SELECT i.id AS id, i.kind AS kind");
             push_from(q, self.user_id);
             self.build(q, parent);
@@ -1262,6 +1284,27 @@ impl Db {
         Ok(rows
             .into_iter()
             .filter_map(|(y,)| i32::try_from(y).ok())
+            .collect())
+    }
+
+    /// How many alternate versions each of these primary items has (only
+    /// those with any).
+    pub async fn version_counts(
+        &self,
+        primaries: &[JfId],
+    ) -> Result<std::collections::HashMap<JfId, u64>> {
+        if primaries.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let mut q = QueryBuilder::<Sqlite>::new(
+            "SELECT primary_version_id, COUNT(*) FROM items WHERE primary_version_id IN ",
+        );
+        push_ids(&mut q, primaries);
+        q.push(" GROUP BY primary_version_id");
+        let rows: Vec<(String, i64)> = q.build_query_as().fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, n)| Some((id.parse().ok()?, u64::try_from(n).ok()?)))
             .collect())
     }
 

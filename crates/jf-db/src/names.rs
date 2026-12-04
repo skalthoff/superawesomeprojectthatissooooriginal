@@ -107,6 +107,19 @@ pub struct NameQuery {
     pub item_kinds: Vec<ItemKind>,
     /// Only people of these types (Actor, Director, ...).
     pub person_types: Vec<String>,
+    /// Leave out people credited only in these roles.
+    pub exclude_person_types: Vec<String>,
+    /// Leave out names that appear only on items of these kinds.
+    pub exclude_item_kinds: Vec<ItemKind>,
+    /// Only names on this item (its cast, genres or studios).
+    pub appears_in: Option<JfId>,
+    /// Names starting with this, before it, or from it on (the alphabet
+    /// picker), case-insensitive.
+    pub starts_with: Option<String>,
+    pub less_than: Option<String>,
+    pub starts_with_or_greater: Option<String>,
+    /// Only names this user has (or hasn't) marked as a favourite.
+    pub favorite: Option<(JfId, bool)>,
     pub start_index: u32,
     pub limit: Option<u32>,
 }
@@ -150,10 +163,51 @@ impl Db {
             }
             q.push(")");
         }
+        if kind == ItemKind::Person && !nq.exclude_person_types.is_empty() {
+            q.push(" AND COALESCE(n.person_type, '') NOT IN (");
+            let mut sep = q.separated(", ");
+            for t in &nq.exclude_person_types {
+                sep.push_bind(t.as_str());
+            }
+            q.push(")");
+        }
+        if !nq.exclude_item_kinds.is_empty() {
+            q.push(" AND i.kind NOT IN (");
+            let mut sep = q.separated(", ");
+            for k in &nq.exclude_item_kinds {
+                sep.push_bind(k.as_str());
+            }
+            q.push(")");
+        }
+        if let Some(item) = nq.appears_in {
+            q.push(" AND n.item_id = ").push_bind(item.to_n());
+        }
         if let Some(s) = &nq.search {
             q.push(" AND instr(n.lname, ")
                 .push_bind(s.to_lowercase())
                 .push(") > 0");
+        }
+        if let Some(s) = &nq.starts_with {
+            q.push(" AND substr(n.lname, 1, ")
+                .push_bind(i64::try_from(s.chars().count()).unwrap_or(i64::MAX))
+                .push(") = ")
+                .push_bind(s.to_lowercase());
+        }
+        if let Some(s) = &nq.less_than {
+            q.push(" AND n.lname < ").push_bind(s.to_lowercase());
+        }
+        if let Some(s) = &nq.starts_with_or_greater {
+            q.push(" AND n.lname >= ").push_bind(s.to_lowercase());
+        }
+        if let Some((user, want)) = nq.favorite {
+            q.push(if want { " AND " } else { " AND NOT " });
+            q.push(
+                "EXISTS (SELECT 1 FROM user_item_data u JOIN names nm ON nm.id = u.item_id \
+                 WHERE nm.kind = n.kind AND lower(nm.name) = n.lname AND u.is_favorite = 1 \
+                 AND u.user_id = ",
+            )
+            .push_bind(user.to_n())
+            .push(")");
         }
         q.push(" GROUP BY n.lname)");
         q.push(" SELECT name, (SELECT COUNT(*) FROM found) FROM found ORDER BY k LIMIT ");

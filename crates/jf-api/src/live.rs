@@ -102,6 +102,20 @@ impl LiveSessions {
             .collect()
     }
 
+    /// What a user is playing now, across their sessions.
+    pub async fn playing_items(&self, user: JfId) -> Vec<JfId> {
+        let now = Utc::now();
+        self.0
+            .read()
+            .await
+            .values()
+            .filter(|s| s.user_id == user)
+            .filter_map(|s| s.playing.as_ref())
+            .filter(|p| now - p.updated <= chrono::Duration::minutes(10))
+            .map(|p| p.item_id)
+            .collect()
+    }
+
     /// The live state of a session, if any.
     pub async fn get(&self, token: &str) -> Option<LiveSession> {
         let mut s = self.0.read().await.get(token).cloned()?;

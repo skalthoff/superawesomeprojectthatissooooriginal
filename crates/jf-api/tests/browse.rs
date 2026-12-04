@@ -1545,3 +1545,268 @@ async fn item_filters_sorts_and_years() {
     let trailers = h.get("/Trailers").await;
     assert_eq!(trailers["TotalRecordCount"], 0);
 }
+
+#[tokio::test]
+async fn home_screen_follows_user_settings() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    touch(m, "movies/Alien (1979)/Alien (1979).mkv");
+    touch(m, "movies/Alien (1979)/theme.mp3");
+    std::fs::write(
+        m.join("movies/Alien (1979)/movie.nfo"),
+        "<movie><title>Alien</title><genre>Horror</genre><tag>Classic</tag>\
+         <studio>Brandywine</studio><actor><name>Sigourney Weaver</name></actor>\
+         <director>Ridley Scott</director></movie>",
+    )
+    .unwrap();
+    touch(m, "movies/Heat (1995)/Heat (1995).mkv");
+    for e in 1..=4 {
+        touch(m, &format!("tv/Show/Season 1/Show S01E0{e}.mkv"));
+    }
+    let h = Harness::new().await;
+    let mut libs = Vec::new();
+    for (name, ty, dir) in [("Movies", "movies", "movies"), ("Shows", "tvshows", "tv")] {
+        let path = m.join(dir).to_string_lossy().replace('/', "%2F");
+        let (st, _) = h
+            .call(
+                "POST",
+                &format!("/Library/VirtualFolders?collectionType={ty}&name={name}&paths={path}"),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+    }
+    for f in h.get("/Library/VirtualFolders").await.as_array().unwrap() {
+        let id = f["ItemId"].as_str().unwrap().to_owned();
+        h.state
+            .refresher
+            .refresh_library(id.parse().unwrap())
+            .await
+            .unwrap();
+        libs.push(id);
+    }
+    let (movies_lib, tv_lib) = (libs[0].clone(), libs[1].clone());
+    let user: jf_core::id::JfId = h.user.parse().unwrap();
+    let eps = h
+        .get("/Items?Recursive=true&IncludeItemTypes=Episode&SortBy=IndexNumber")
+        .await;
+    let ep = |i: usize| -> jf_core::id::JfId {
+        eps["Items"][i]["Id"].as_str().unwrap().parse().unwrap()
+    };
+    let series = eps["Items"][0]["SeriesId"].as_str().unwrap().to_owned();
+    let movies = h.get("/Items?Recursive=true&IncludeItemTypes=Movie").await;
+    let alien = movies["Items"][0]["Id"].as_str().unwrap().to_owned();
+    let heat = movies["Items"][1]["Id"].as_str().unwrap().to_owned();
+
+    // Views: hidden ones go, unless asked for; the user's order wins.
+    let config = |c: Value| {
+        let h = &h;
+        async move {
+            let (st, v) = h
+                .call("POST", &format!("/Users/{}/Configuration", h.user), Some(c))
+                .await;
+            assert_eq!(st, StatusCode::NO_CONTENT, "{v}");
+        }
+    };
+    config(json!({"OrderedViews": [tv_lib], "MyMediaExcludes": []})).await;
+    assert_eq!(names(&h.get("/UserViews").await), ["Shows", "Movies"]);
+    config(json!({"MyMediaExcludes": [movies_lib]})).await;
+    assert_eq!(names(&h.get("/UserViews").await), ["Shows"]);
+    assert_eq!(
+        names(&h.get("/UserViews?IncludeHidden=true").await),
+        ["Movies", "Shows"]
+    );
+    // Library management still lists everything.
+    assert_eq!(
+        names(&h.get("/Library/MediaFolders").await),
+        ["Movies", "Shows"]
+    );
+
+    // Latest: played items hidden by default, shown when the user says so;
+    // excluded libraries stay out.
+    h.state
+        .db
+        .set_played(user, heat.parse().unwrap(), true, None)
+        .await
+        .unwrap();
+    let latest = h.get("/Items/Latest?IncludeItemTypes=Movie").await;
+    let latest_names = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["Name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(latest_names(&latest), ["Alien"]);
+    config(json!({"HidePlayedInLatest": false})).await;
+    let latest = h.get("/Items/Latest?IncludeItemTypes=Movie").await;
+    assert_eq!(latest_names(&latest).len(), 2);
+    let latest = h
+        .get("/Items/Latest?IncludeItemTypes=Movie&IsPlayed=false")
+        .await;
+    assert_eq!(latest_names(&latest), ["Alien"]);
+    config(json!({"LatestItemsExcludes": [movies_lib]})).await;
+    let latest = h.get("/Items/Latest").await;
+    assert!(
+        latest_names(&latest)
+            .iter()
+            .all(|n| n != "Alien" && n != "Heat"),
+        "{latest}"
+    );
+
+    // Next up: episode 2 after watching 1; a started episode 2 is left to
+    // Continue Watching without EnableResumable.
+    h.state
+        .db
+        .set_played(user, ep(0), true, None)
+        .await
+        .unwrap();
+    let next = h.get(&format!("/Shows/NextUp?SeriesId={series}")).await;
+    assert_eq!(next["Items"][0]["Id"], eps["Items"][1]["Id"]);
+    h.state
+        .db
+        .set_progress(user, ep(1), 5_000_000)
+        .await
+        .unwrap();
+    let next = h
+        .get(&format!(
+            "/Shows/NextUp?SeriesId={series}&EnableResumable=false"
+        ))
+        .await;
+    assert_eq!(next["TotalRecordCount"], 0);
+    // Rewatching: after a full watch, the next played episode after the
+    // one watched last.
+    for i in 1..4 {
+        h.state
+            .db
+            .set_played(user, ep(i), true, None)
+            .await
+            .unwrap();
+    }
+    h.state
+        .db
+        .set_played(
+            user,
+            ep(0),
+            true,
+            Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
+        )
+        .await
+        .unwrap();
+    let next = h.get("/Shows/NextUp").await;
+    assert_eq!(next["TotalRecordCount"], 0);
+    let next = h.get("/Shows/NextUp?EnableRewatching=true").await;
+    assert_eq!(next["Items"][0]["Id"], eps["Items"][1]["Id"]);
+
+    // Resume leaves out excluded kinds.
+    h.state
+        .db
+        .set_played(user, ep(1), false, None)
+        .await
+        .unwrap();
+    h.state
+        .db
+        .set_progress(user, ep(1), 5_000_000)
+        .await
+        .unwrap();
+    let resume = h.get("/UserItems/Resume").await;
+    assert_eq!(resume["TotalRecordCount"], 1);
+    let resume = h.get("/UserItems/Resume?ExcludeItemTypes=Episode").await;
+    assert_eq!(resume["TotalRecordCount"], 0);
+
+    // Episodes: neighbours of one.
+    let adj = h
+        .get(&format!(
+            "/Shows/{series}/Episodes?AdjacentTo={}",
+            eps["Items"][2]["Id"].as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(adj["TotalRecordCount"], 3);
+    assert_eq!(adj["Items"][0]["Id"], eps["Items"][1]["Id"]);
+    let seasons = h
+        .get(&format!("/Shows/{series}/Seasons?IsSpecialSeason=true"))
+        .await;
+    assert_eq!(seasons["TotalRecordCount"], 0);
+
+    // Theme songs: the movie's own, and an episode inherits nothing here.
+    let themes = h.get(&format!("/Items/{alien}/ThemeSongs")).await;
+    assert_eq!(themes["TotalRecordCount"], 1);
+    assert_eq!(themes["OwnerId"], alien.as_str());
+    let media = h.get(&format!("/Items/{alien}/ThemeMedia")).await;
+    assert_eq!(media["ThemeSongsResult"]["TotalRecordCount"], 1);
+    assert_eq!(media["ThemeVideosResult"]["TotalRecordCount"], 0);
+    // A theme song isn't a special feature.
+    let extras = h.get(&format!("/Items/{alien}/SpecialFeatures")).await;
+    assert_eq!(extras.as_array().unwrap().len(), 0);
+
+    // Collections an item is in; deleting several at once.
+    let (_, c) = h
+        .call("POST", &format!("/Collections?Name=Set&Ids={alien}"), None)
+        .await;
+    let c = c["Id"].as_str().unwrap().to_owned();
+    let of = h.get(&format!("/Items/{alien}/Collections")).await;
+    assert_eq!(names(&of), ["Set"]);
+    // A movie can't be deleted, so nothing is.
+    let (st, _) = h
+        .call("DELETE", &format!("/Items?Ids={c},{heat}"), None)
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        h.get(&format!("/Items/{alien}/Collections")).await["TotalRecordCount"],
+        1
+    );
+    let (st, _) = h.call("DELETE", &format!("/Items?Ids={c}"), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    assert_eq!(
+        h.get(&format!("/Items/{alien}/Collections")).await["TotalRecordCount"],
+        0
+    );
+
+    // People and studios: alphabet picker, roles, the item they're on.
+    assert_eq!(
+        names(&h.get("/Persons?NameStartsWith=s").await),
+        ["Sigourney Weaver"]
+    );
+    assert_eq!(
+        names(&h.get("/Persons?ExcludePersonTypes=Director").await),
+        ["Sigourney Weaver"]
+    );
+    assert_eq!(
+        names(&h.get("/Persons?NameLessThan=s").await),
+        ["Ridley Scott"]
+    );
+    assert_eq!(
+        h.get(&format!("/Persons?AppearsInItemId={heat}")).await["TotalRecordCount"],
+        0
+    );
+    assert_eq!(
+        names(&h.get("/Studios?ExcludeItemTypes=Movie").await),
+        Vec::<String>::new()
+    );
+
+    // Search finds genres too; tags are filters.
+    let hints = h.get("/Search/Hints?SearchTerm=horr").await;
+    assert_eq!(hints["SearchHints"][0]["Type"], "Genre");
+    let hints = h
+        .get("/Search/Hints?SearchTerm=horr&IncludeGenres=false")
+        .await;
+    assert_eq!(hints["SearchHints"].as_array().unwrap().len(), 0);
+    let f = h
+        .get(&format!("/Items/Filters?ParentId={movies_lib}"))
+        .await;
+    assert_eq!(f["Tags"], json!(["Classic"]));
+
+    // Counts of favourites.
+    h.state
+        .db
+        .set_favorite(user, alien.parse().unwrap(), true)
+        .await
+        .unwrap();
+    let counts = h.get("/Items/Counts?IsFavorite=true").await;
+    assert_eq!(counts["MovieCount"], 1);
+    assert_eq!(counts["EpisodeCount"], 0);
+
+    // Nothing airs in the future here.
+    let upcoming = h.get("/Shows/Upcoming").await;
+    assert_eq!(upcoming["TotalRecordCount"], 0);
+}
