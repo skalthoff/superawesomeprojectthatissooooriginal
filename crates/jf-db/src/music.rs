@@ -257,7 +257,7 @@ impl Db {
     /// not be read are marked so they are tried again only when the file
     /// changes; the probe pass then runs ffprobe on them.
     pub async fn apply_track_tags(&self, batch: &[TrackTagResult]) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         let ts = now();
         for r in batch {
             let id = r.id.to_n();
@@ -428,7 +428,7 @@ impl Db {
         u: &AlbumUpdate,
         fingerprint: &str,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         let id = album_id.to_n();
         let row: Option<(Option<String>, Option<String>)> =
             sqlx::query_as("SELECT metadata, locked_fields FROM items WHERE id = ?")
@@ -519,7 +519,7 @@ impl Db {
         folders: &HashMap<String, JfId>,
         by_name: impl Fn(&str) -> JfId,
     ) -> Result<u64> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         let mut moved = 0;
         for (key, folder) in folders {
             let r = sqlx::query(
@@ -597,7 +597,7 @@ impl Db {
 
     /// Record lyrics files found (or gone).
     pub async fn set_lyric_paths(&self, changes: &[(JfId, Option<String>)]) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         for (id, path) in changes {
             sqlx::query("UPDATE items SET lyric_path = ? WHERE id = ?")
                 .bind(path)
@@ -649,6 +649,21 @@ impl Db {
              WHERE a.library_id = ? AND e.source = 'embedded' AND e.image_type = 'Primary'
                AND EXISTS (SELECT 1 FROM item_images l WHERE l.item_id = e.item_id
                            AND l.image_type = 'Primary' AND l.source = 'local')",
+        )
+        .bind(library_id.to_n())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, p)| Some((id.parse().ok()?, p)))
+            .collect())
+    }
+
+    /// Every album's art taken from a track, with its file.
+    pub async fn embedded_art(&self, library_id: JfId) -> Result<Vec<(JfId, String)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT e.item_id, e.path FROM item_images e JOIN items a ON a.id = e.item_id
+             WHERE a.library_id = ? AND e.source = 'embedded'",
         )
         .bind(library_id.to_n())
         .fetch_all(&self.pool)

@@ -96,19 +96,25 @@ async fn universal(
             Ok(resp)
         }
         AudioStream::Live(rx) => {
-            // Fused: the body is polled again after it ends (behind the
-            // compression layer), and a bare `unfold` panics on that.
-            let body = Body::from_stream(futures_util::StreamExt::fuse(
+            use futures_util::StreamExt;
+            // Fused: the compression layer can poll again after the end.
+            let body = Body::from_stream(
                 futures_util::stream::unfold(rx, |mut rx| async move {
                     rx.recv().await.map(|chunk| (chunk, rx))
-                }),
-            ));
+                })
+                .fuse(),
+            );
             let mut resp = Response::new(body);
             let h = resp.headers_mut();
             h.insert(header::CONTENT_TYPE, mime);
             // Byte ranges come once the transcode is cached.
             h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("none"));
             h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            // Encoded audio doesn't compress.
+            h.insert(
+                header::CONTENT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
             Ok(resp)
         }
     }

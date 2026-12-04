@@ -113,6 +113,10 @@ struct Job {
     owner: String,
     dir: PathBuf,
     tier: Tier,
+    /// The video stream is copied, not encoded.
+    video_copy: bool,
+    /// The audio stream is copied (or absent), not encoded.
+    audio_copy: bool,
     start: u32,
     started: SystemTime,
     /// The next segment not yet on disk.
@@ -151,6 +155,8 @@ pub struct JobInfo {
     pub start_segment: u32,
     pub next_segment: u32,
     pub input: PathBuf,
+    pub video_direct: bool,
+    pub audio_direct: bool,
 }
 
 #[derive(Default)]
@@ -660,6 +666,11 @@ impl Transcoder {
             .kill_on_drop(true);
         let child = cmd.spawn().map_err(TranscodeError::Spawn)?;
         let job = Arc::new(Job {
+            video_copy: matches!(stream.spec.video_out, VideoOut::Copy),
+            audio_copy: !matches!(
+                stream.spec.audio_out,
+                Some(crate::decision::AudioTarget::Encode { .. })
+            ),
             id: self.inner.ids.fetch_add(1, Ordering::Relaxed),
             owner: owner.to_owned(),
             dir: dir.clone(),
@@ -871,6 +882,8 @@ impl Transcoder {
                 start_segment: j.start,
                 next_segment: j.next.load(Ordering::Relaxed),
                 input: j.dir.clone(),
+                video_direct: j.video_copy,
+                audio_direct: j.audio_copy,
             })
             .collect()
     }

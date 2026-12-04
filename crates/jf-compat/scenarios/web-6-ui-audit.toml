@@ -1,0 +1,143 @@
+# Requests found by driving the real Jellyfin Web client (10.11.5, the build
+# the jellyfin-rs image serves) through every screen against jellyfin-rs and
+# against real Jellyfin, and diffing what the page asked for. Each step here
+# broke something visible in the browser.
+client = "jellyfin-web"
+title = "Jellyfin Web UI audit regressions"
+source = "jellyfin-web 10.11.5 driven headlessly (Playwright) through home, libraries, details, playback, dashboard"
+identity = 'MediaBrowser Client="Jellyfin Web", Device="Chrome", DeviceId="TW96aWxsYS81LjAgYXVkaXQ", Version="10.11.5"'
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+
+[[step]]
+name = "home: on now row"
+req = "GET /LiveTv/Programs/Recommended?userId=${user_id}&IsAiring=true&limit=1&ImageTypeLimit=1&EnableImageTypes=Primary,Thumb,Backdrop&EnableTotalRecordCount=false&Fields=ChannelInfo,PrimaryImageAspectRatio"
+why = "the home page asks for this before drawing any row; a 404 left only My Media"
+expect = { present = ["Items"] }
+
+[[step]]
+name = "series: upcoming airings"
+req = "GET /LiveTv/Programs?UserId=${user_id}&HasAired=false&Limit=50&SortBy=StartDate&EnableTotalRecordCount=false&EnableUserData=false&ImageTypeLimit=1&Fields=ChannelInfo,ChannelImage&LibrarySeriesId=${series_id}"
+why = "series details page; a 404 threw a page error"
+expect = { present = ["Items"] }
+
+[[step]]
+name = "dashboard: channels for user editor"
+req = "GET /Channels?SupportsMediaDeletion=true"
+why = "dashboard user profile and new-user pages fail to load without it"
+expect = { present = ["Items"] }
+
+[[step]]
+name = "speed test with compression"
+req = "GET /Playback/BitrateTest?Size=500000"
+headers = { Accept-Encoding = "gzip, deflate, br" }
+why = "browsers send Accept-Encoding; the compressed body was cut off, so every page load threw and Auto quality never resolved"
+expect = { min_bytes = 500000 }
+
+[[step]]
+name = "album play queue"
+req = "GET /Users/${user_id}/Items?ParentId=${album_id}&Filters=IsNotFolder&Recursive=true&SortBy=SortName&MediaTypes=Audio,Video&ExcludeLocationTypes=Virtual&CollapseBoxSetItems=false&Fields=Chapters,Trickplay&Limit=300&EnableTotalRecordCount=false"
+why = "pressing Play on an album; MediaTypes=Audio,Video came back empty, so nothing played"
+expect = { min_items = { Items = 2 } }
+
+[[step]]
+name = "metadata editor"
+req = "GET /Items/${movie_id}/MetadataEditor"
+why = "Edit metadata dialog"
+expect = { present = ["ParentalRatingOptions", "Countries", "Cultures", "ExternalIdInfos"], min_items = { ParentalRatingOptions = 5 } }
+
+[[step]]
+name = "parental ratings"
+req = "GET /Localization/ParentalRatings"
+why = "rating dropdowns in the metadata editor and parental control"
+expect = { min_items = { "" = 5 } }
+
+[[step]]
+name = "external id infos"
+req = "GET /Items/${movie_id}/ExternalIdInfos"
+why = "Identify dialog"
+
+[[step]]
+name = "remote image providers"
+req = "GET /Items/${movie_id}/RemoteImages/Providers"
+why = "Edit images dialog"
+
+[[step]]
+name = "theme songs"
+req = "GET /Items/${movie_id}/ThemeSongs"
+why = "details pages in Android TV and Swiftfin"
+expect = { present = ["Items", "OwnerId"] }
+
+[[step]]
+name = "upcoming episodes"
+req = "GET /Shows/Upcoming?UserId=${user_id}&Limit=48&Fields=AirTime&ParentId=${tv_view}&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Banner,Thumb&EnableTotalRecordCount=false"
+why = "TV library's Upcoming tab"
+expect = { present = ["Items"] }
+
+[[step]]
+name = "home screen grouping options"
+req = "GET /Users/${user_id}/GroupingOptions"
+why = "Settings > Home screen threw without it"
+
+[[step]]
+name = "dashboard storage"
+req = "GET /System/Info/Storage"
+why = "dashboard's storage card"
+expect = { present = ["ProgramDataFolder.Path", "CacheFolder.Path"] }
+
+[[step]]
+name = "auth providers"
+req = "GET /Auth/Providers"
+why = "dashboard user profile page"
+expect = { min_items = { "" = 1 } }
+
+[[step]]
+name = "password reset providers"
+req = "GET /Auth/PasswordResetProviders"
+why = "dashboard user profile page"
+expect = { min_items = { "" = 1 } }
+
+[[step]]
+name = "library dialog options"
+req = "GET /Libraries/AvailableOptions?LibraryContentType=movies&IsNewLibrary=true"
+why = "Add/Manage library dialog"
+expect = { present = ["MetadataReaders", "TypeOptions"] }
+
+[[step]]
+name = "network settings"
+req = "GET /System/Configuration/network"
+why = "dashboard Networking page showed 'undefined' in every field"
+expect = { present = ["InternalHttpPort", "KnownProxies", "EnableRemoteAccess"], no_schema = true }
+# The OpenAPI document types named configurations as a string.
+
+[[step]]
+name = "music library genres are music genres"
+req = "GET /Genres?SortBy=SortName&SortOrder=Ascending&Recursive=true&Fields=PrimaryImageAspectRatio,ItemCounts&StartIndex=0&ParentId=${music_view}&userId=${user_id}"
+why = "music library's Genres tab; plain genres opened an empty list of movies and shows"
+expect = { min_items = { Items = 1 }, equals = { "Items.0.Type" = "MusicGenre" } }
+
+[[step]]
+name = "new playlist from an album"
+req = "POST /Playlists"
+json = { Name = "Audit album playlist", Ids = ["${album_id}"], UserId = "${user_id}", IsPublic = false }
+why = "Add to playlist on an album; the playlist got the album instead of its tracks"
+save = { album_playlist = "Id" }
+
+[[step]]
+name = "album playlist holds the tracks"
+req = "GET /Playlists/${album_playlist}/Items?UserId=${user_id}&Fields=PrimaryImageAspectRatio"
+expect = { min_items = { Items = 2 }, equals = { "Items.0.Type" = "Audio" } }
+
+[[step]]
+name = "owner may edit the playlist"
+req = "GET /Playlists/${album_playlist}/Users/${user_id}"
+why = "Jellyfin Web asks before showing playlist editing"
+expect = { equals = { CanEdit = true } }
+
+[[step]]
+name = "delete album playlist"
+req = "DELETE /Items/${album_playlist}"
+

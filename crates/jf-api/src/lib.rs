@@ -39,7 +39,7 @@ pub use state::AppState;
 /// Pass the result to [`service`] before serving.
 pub fn app(state: AppState) -> Router {
     let api = routes::router()
-        .layer(CompressionLayer::new())
+        .layer(CompressionLayer::new().compress_when(compressible()))
         .layer(CorsLayer::permissive())
         .with_state(state.clone());
 
@@ -61,6 +61,32 @@ pub fn app(state: AppState) -> Router {
     } else {
         Router::new().nest(&base, inner)
     }
+}
+
+/// Compress text responses only (JSON, XML, playlists, subtitles). Media,
+/// images and the bitrate test's random bytes never shrink, and compressing
+/// a streamed body broke the bitrate test and live audio transcodes mid-way
+/// (the encoder polled the finished stream again and the task panicked).
+fn compressible() -> impl tower_http::compression::Predicate {
+    use tower_http::compression::Predicate;
+    use tower_http::compression::predicate::SizeAbove;
+    SizeAbove::new(256).and(
+        |_: axum::http::StatusCode,
+         _: axum::http::Version,
+         h: &axum::http::HeaderMap,
+         _: &axum::http::Extensions| {
+            let ct = h
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            ct.starts_with("text/")
+                || ct.contains("json")
+                || ct.contains("xml")
+                || ct.contains("mpegurl")
+                || ct.contains("javascript")
+        },
+    )
 }
 
 /// Serve a jellyfin-web build at `/web`, falling back to `index.html`.

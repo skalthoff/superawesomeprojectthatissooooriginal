@@ -21,6 +21,8 @@ pub struct NowPlaying {
     pub media_source_id: Option<String>,
     pub audio_stream_index: Option<i32>,
     pub subtitle_stream_index: Option<i32>,
+    /// As the client reports it: DirectPlay, DirectStream or Transcode.
+    pub play_method: Option<String>,
     pub updated: DateTime<Utc>,
 }
 
@@ -65,6 +67,7 @@ impl LiveSessions {
             media_source_id: r.media_source_id.clone(),
             audio_stream_index: r.audio_stream_index,
             subtitle_stream_index: r.subtitle_stream_index,
+            play_method: r.play_method.clone(),
             updated: Utc::now(),
         }
     }
@@ -87,6 +90,18 @@ impl LiveSessions {
         self.update(auth, |s| s.capabilities = caps).await;
     }
 
+    /// Playbacks whose player hasn't reported for `quiet`: the player went
+    /// away without saying it stopped. They are cleared and returned, as
+    /// (token, user, what was playing).
+    pub async fn take_stale(&self, quiet: chrono::Duration) -> Vec<(String, JfId, NowPlaying)> {
+        let now = Utc::now();
+        let mut map = self.0.write().await;
+        map.values_mut()
+            .filter(|s| s.playing.as_ref().is_some_and(|p| now - p.updated > quiet))
+            .filter_map(|s| Some((s.token.clone(), s.user_id, s.playing.take()?)))
+            .collect()
+    }
+
     /// The live state of a session, if any.
     pub async fn get(&self, token: &str) -> Option<LiveSession> {
         let mut s = self.0.read().await.get(token).cloned()?;
@@ -98,5 +113,53 @@ impl LiveSessions {
             s.playing = None;
         }
         Some(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_playbacks_are_taken_once() {
+        let live = LiveSessions::default();
+        let user = JfId::new_random();
+        let item = JfId::new_random();
+        let playing = |mins: i64| NowPlaying {
+            item_id: item,
+            position_ticks: 5,
+            is_paused: false,
+            play_session_id: None,
+            media_source_id: None,
+            audio_stream_index: None,
+            subtitle_stream_index: None,
+            play_method: None,
+            updated: Utc::now() - chrono::Duration::minutes(mins),
+        };
+        {
+            let mut map = live.0.write().await;
+            for (token, mins) in [("old", 15), ("new", 1)] {
+                map.insert(
+                    token.into(),
+                    LiveSession {
+                        token: token.into(),
+                        user_id: user,
+                        playing: Some(playing(mins)),
+                        capabilities: serde_json::Value::Null,
+                    },
+                );
+            }
+        }
+        let stale = live.take_stale(chrono::Duration::minutes(10)).await;
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].0, "old");
+        assert_eq!(stale[0].2.position_ticks, 5);
+        assert!(live.get("old").await.unwrap().playing.is_none());
+        assert!(live.get("new").await.unwrap().playing.is_some());
+        assert!(
+            live.take_stale(chrono::Duration::minutes(10))
+                .await
+                .is_empty()
+        );
     }
 }

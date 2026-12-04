@@ -131,7 +131,7 @@ impl Db {
         {
             return Err(DbError::DuplicateName);
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         let ts = now();
         sqlx::query(
             "INSERT INTO items (id, kind, name, sort_name, is_folder, created_at, updated_at)
@@ -210,7 +210,7 @@ impl Db {
 
     /// Delete a library and every item in it.
     pub async fn delete_library(&self, id: JfId) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         sqlx::query("DELETE FROM items WHERE library_id = ?")
             .bind(id.to_n())
             .execute(&mut *tx)
@@ -229,7 +229,7 @@ impl Db {
     /// Names and years that metadata has filled in are kept; the scan only
     /// sets them on items that have not had a metadata refresh.
     pub async fn apply_scan(&self, library_id: JfId, items: &[ScannedItem]) -> Result<ScanStats> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         // Parents may come after children in scan order; check foreign keys
         // at commit.
         sqlx::query("PRAGMA defer_foreign_keys = ON")

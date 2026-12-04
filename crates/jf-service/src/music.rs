@@ -322,6 +322,14 @@ pub(crate) async fn music_pass(
         db.set_embedded_art_from(album, "").await?;
         let _ = std::fs::remove_file(path);
     }
+    // Art whose file is gone (older builds kept it in a temporary folder):
+    // take it from the track again.
+    for (album, path) in db.embedded_art(record.id).await? {
+        if !Path::new(&path).is_file() {
+            db.replace_images(album, "embedded", &[]).await?;
+            db.set_embedded_art_from(album, "").await?;
+        }
+    }
     let targets = db.embedded_art_targets(record.id).await?;
     if !targets.is_empty() {
         std::fs::create_dir_all(&opts.art_dir)

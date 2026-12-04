@@ -83,7 +83,7 @@ impl Db {
 
     /// Add items to the end of a collection; ones already in it stay put.
     pub async fn add_to_collection(&self, collection: JfId, items: &[JfId]) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         let (mut next,): (i64,) = sqlx::query_as(
             "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM collection_items
              WHERE collection_id = ?",
@@ -114,7 +114,7 @@ impl Db {
 
     /// Take items out of a collection.
     pub async fn remove_from_collection(&self, collection: JfId, items: &[JfId]) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         for item in items {
             sqlx::query("DELETE FROM collection_items WHERE collection_id = ? AND item_id = ?")
                 .bind(collection.to_n())

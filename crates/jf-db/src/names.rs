@@ -103,22 +103,18 @@ pub struct NameQuery {
 
 impl Db {
     /// Names of one kind on visible items, sorted, with the total count.
+    /// Reads `item_names`, which triggers keep in step with the items'
+    /// metadata.
     pub async fn names(&self, kind: ItemKind, nq: &NameQuery) -> Result<(Vec<String>, u64)> {
-        let Some((path, objects)) = source(kind) else {
+        if source(kind).is_none() {
             return Ok((Vec::new(), 0));
-        };
-        let value = if objects {
-            "json_extract(n.value, '$.Name')"
-        } else {
-            "n.value"
-        };
-        let mut q = QueryBuilder::new("WITH found AS (SELECT ");
-        q.push(value).push(" AS name, min(lower(").push(value);
-        q.push(")) AS k FROM items i, json_each(i.metadata, ")
-            .push_bind(path)
-            .push(") n WHERE i.owner_id IS NULL AND ")
-            .push(value)
-            .push(" IS NOT NULL");
+        }
+        let mut q = QueryBuilder::new(
+            "WITH found AS (SELECT min(n.name) AS name, n.lname AS k
+             FROM item_names n JOIN items i ON i.id = n.item_id
+             WHERE n.kind = ",
+        );
+        q.push_bind(kind.as_str()).push(" AND i.owner_id IS NULL");
         if let Some(libs) = &nq.library_ids {
             q.push(" AND i.library_id IN (");
             let mut sep = q.separated(", ");
@@ -136,8 +132,8 @@ impl Db {
             }
             q.push(")");
         }
-        if objects && !nq.person_types.is_empty() {
-            q.push(" AND json_extract(n.value, '$.Type') IN (");
+        if kind == ItemKind::Person && !nq.person_types.is_empty() {
+            q.push(" AND n.person_type IN (");
             let mut sep = q.separated(", ");
             for t in &nq.person_types {
                 sep.push_bind(t.as_str());
@@ -145,13 +141,11 @@ impl Db {
             q.push(")");
         }
         if let Some(s) = &nq.search {
-            q.push(" AND instr(lower(")
-                .push(value)
-                .push("), ")
+            q.push(" AND instr(n.lname, ")
                 .push_bind(s.to_lowercase())
                 .push(") > 0");
         }
-        q.push(" GROUP BY lower(").push(value).push("))");
+        q.push(" GROUP BY n.lname)");
         q.push(" SELECT name, (SELECT COUNT(*) FROM found) FROM found ORDER BY k LIMIT ");
         q.push_bind(nq.limit.map_or(-1, i64::from));
         q.push(" OFFSET ").push_bind(i64::from(nq.start_index));
@@ -165,7 +159,7 @@ impl Db {
     pub async fn sync_names(&self) -> Result<()> {
         for kind in [ItemKind::Person, ItemKind::Genre, ItemKind::Studio] {
             let (all, _) = self.names(kind, &NameQuery::default()).await?;
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.write_tx().await?;
             for name in all {
                 sqlx::query(
                     "INSERT INTO names (id, kind, name) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
@@ -226,5 +220,71 @@ mod tests {
             "metadata\\People\\W\\'Weird Al' Yankovic"
         );
         assert_eq!(by_name_key(ItemKind::Person, "???"), "metadata\\People");
+    }
+
+    #[tokio::test]
+    async fn name_lists_follow_metadata() {
+        let db = Db::open_in_memory().await.unwrap();
+        let id = JfId::new_random();
+        sqlx::query(
+            "INSERT INTO items (id, kind, name, sort_name, metadata, created_at, updated_at)
+             VALUES (?, 'Movie', 'Alien', 'alien', ?, '', '')",
+        )
+        .bind(id.to_n())
+        .bind(
+            serde_json::json!({
+                "People": [{"Name": "Sigourney Weaver", "Type": "Actor"}, {"Name": "Ridley Scott", "Type": "Director"}],
+                "Genres": ["Horror", "horror", "Science Fiction"],
+                "Studios": "not a list"
+            })
+            .to_string(),
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let genres = db
+            .names(ItemKind::Genre, &NameQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(genres.1, 2);
+        let directors = NameQuery {
+            person_types: vec!["Director".into()],
+            ..NameQuery::default()
+        };
+        assert_eq!(
+            db.names(ItemKind::Person, &directors).await.unwrap().0,
+            ["Ridley Scott"]
+        );
+        sqlx::query("UPDATE items SET metadata = ? WHERE id = ?")
+            .bind(serde_json::json!({"Genres": ["Drama"]}).to_string())
+            .bind(id.to_n())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.names(ItemKind::Genre, &NameQuery::default())
+                .await
+                .unwrap()
+                .0,
+            ["Drama"]
+        );
+        assert_eq!(
+            db.names(ItemKind::Person, &NameQuery::default())
+                .await
+                .unwrap()
+                .1,
+            0
+        );
+        sqlx::query("DELETE FROM items")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.names(ItemKind::Genre, &NameQuery::default())
+                .await
+                .unwrap()
+                .1,
+            0
+        );
     }
 }

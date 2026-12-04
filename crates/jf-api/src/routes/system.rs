@@ -55,6 +55,7 @@ async fn bitrate_test(_auth: Authed, q: crate::query::Q) -> axum::response::Resp
     const MAX: u64 = 100 * 1024 * 1024;
     const CHUNK: u64 = 64 * 1024;
     let size = q.int::<u64>("Size").unwrap_or(102_400).min(MAX);
+    use futures_util::StreamExt;
     // xorshift: cheap bytes that no proxy can compress.
     let chunks = futures_util::stream::unfold(
         (size, 0x9E37_79B9_7F4A_7C15u64),
@@ -73,10 +74,11 @@ async fn bitrate_test(_auth: Authed, q: crate::query::Q) -> axum::response::Resp
             buf.truncate(n);
             Some((Ok::<_, std::io::Error>(buf), (left - n as u64, x)))
         },
-    );
-    let mut resp = axum::response::Response::new(axum::body::Body::from_stream(
-        futures_util::StreamExt::fuse(chunks),
-    ));
+    )
+    // The compression layer can poll a body again after it ended; an
+    // unfused `unfold` panics when it is.
+    .fuse();
+    let mut resp = axum::response::Response::new(axum::body::Body::from_stream(chunks));
     let h = resp.headers_mut();
     h.insert(
         axum::http::header::CONTENT_TYPE,
@@ -89,6 +91,11 @@ async fn bitrate_test(_auth: Authed, q: crate::query::Q) -> axum::response::Resp
     h.insert(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
+    );
+    // Random bytes don't compress; don't spend the CPU trying.
+    h.insert(
+        axum::http::header::CONTENT_ENCODING,
+        axum::http::HeaderValue::from_static("identity"),
     );
     resp
 }

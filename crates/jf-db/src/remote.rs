@@ -249,7 +249,7 @@ impl Db {
     /// leave them alone. Items already looked up keep their state.
     pub async fn mark_remote_imported(&self, ids: &[JfId]) -> Result<()> {
         let at = now();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         for id in ids {
             sqlx::query(
                 "INSERT INTO item_remote_state (item_id, status, fetched_at)
@@ -284,7 +284,7 @@ impl Db {
         mode: RemoteMode,
     ) -> Result<()> {
         let replace = mode == RemoteMode::ReplaceAll;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
             "SELECT metadata, locked_fields, metadata_refreshed_at FROM items WHERE id = ?",
         )

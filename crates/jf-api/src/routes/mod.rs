@@ -1,11 +1,13 @@
-mod admin;
+pub(crate) mod admin;
 mod audio;
 mod branding;
 mod collections;
+mod dashboard;
 mod hls;
 mod images;
 pub(crate) mod items;
 mod library;
+mod livetv;
 mod localization;
 mod lyrics;
 mod media_segments;
@@ -25,6 +27,7 @@ mod socket;
 mod startup;
 pub(crate) mod subtitles;
 mod system;
+mod usage_stats;
 mod user_admin;
 pub(crate) mod users;
 
@@ -45,6 +48,8 @@ pub fn router() -> Router<AppState> {
         .merge(items::router())
         .merge(recommend::router())
         .merge(library::router())
+        .merge(livetv::router())
+        .merge(dashboard::router())
         .merge(playstate::router())
         .merge(sessions::router())
         .merge(images::router())
@@ -61,5 +66,7 @@ pub fn router() -> Router<AppState> {
         .merge(playlists::router())
         .merge(admin::router())
         .merge(quickconnect::router())
+        .merge(usage_stats::router())
+        .merge(usage_stats::web_router())
         .fallback(|| async { StatusCode::NOT_FOUND })
 }

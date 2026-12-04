@@ -24,7 +24,7 @@ pub const USER_AGENT: &str = concat!(
 );
 
 /// Retries after a 429/503 or a connection error, before giving up.
-const MAX_RETRIES: u32 = 3;
+const MAX_RETRIES: u32 = 5;
 /// Longest `Retry-After` delay honoured; longer asks fail the request.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 

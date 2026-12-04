@@ -85,7 +85,7 @@ impl Db {
     /// Create a playlist with a given id.
     pub async fn create_playlist_with_id(&self, p: &NewPlaylist) -> Result<()> {
         let folder = self.ensure_playlists_folder().await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         let created = p.created_at.clone().unwrap_or_else(now);
         sqlx::query(
             "INSERT INTO items (id, kind, parent_id, name, sort_name, is_folder, created_at,
@@ -133,7 +133,7 @@ impl Db {
         playlist_id: JfId,
         entries: &[NewPlaylistEntry],
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         let (next,): (i64,) = sqlx::query_as(
             "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_items WHERE playlist_id = ?",
         )
@@ -230,7 +230,7 @@ impl Db {
         is_public: Option<bool>,
         shares: Option<&[(JfId, bool)]>,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         let ts = now();
         if let Some(n) = name {
             sqlx::query("UPDATE items SET name = ?, sort_name = ?, updated_at = ? WHERE id = ?")
@@ -285,7 +285,7 @@ impl Db {
 
     /// Remove entries by id.
     pub async fn remove_playlist_entries(&self, playlist_id: JfId, entries: &[JfId]) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         for e in entries {
             sqlx::query("DELETE FROM playlist_items WHERE playlist_id = ? AND entry_id = ?")
                 .bind(playlist_id.to_n())
@@ -318,7 +318,7 @@ impl Db {
                 .map(|(e, _)| *e)
                 .filter(|e| !order.contains(e)),
         );
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.write_tx().await?;
         for (i, e) in all.iter().enumerate() {
             sqlx::query(
                 "UPDATE playlist_items SET position = ? WHERE playlist_id = ? AND entry_id = ?",

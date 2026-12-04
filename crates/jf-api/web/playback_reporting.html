@@ -1,0 +1,108 @@
+<div id="playbackReportingPage" data-role="page" class="page type-interior pluginConfigurationPage playbackReportingPage" data-controller="__plugin/playback_reporting.js">
+    <style>
+        .playbackReportingPage .pr-controls { display: flex; flex-wrap: wrap; gap: 1em 1.5em; align-items: flex-end; margin-bottom: 1.5em; }
+        .playbackReportingPage .pr-controls label { display: flex; flex-direction: column; gap: .3em; font-size: .9em; opacity: .85; }
+        .playbackReportingPage .pr-controls select, .playbackReportingPage .pr-controls input[type=date] { background: rgba(127,127,127,.15); color: inherit; border: 1px solid rgba(127,127,127,.35); border-radius: 4px; padding: .45em .6em; font: inherit; }
+        .playbackReportingPage .pr-types { display: flex; flex-wrap: wrap; gap: .4em .9em; }
+        .playbackReportingPage .pr-types label { flex-direction: row; align-items: center; opacity: 1; }
+        .playbackReportingPage .pr-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(10em, 1fr)); gap: 1em; margin-bottom: 2em; }
+        .playbackReportingPage .pr-tile { background: rgba(127,127,127,.12); border-radius: 6px; padding: .9em 1em; }
+        .playbackReportingPage .pr-tile b { display: block; font-size: 1.6em; font-weight: 500; }
+        .playbackReportingPage .pr-tile span { opacity: .75; font-size: .9em; }
+        .playbackReportingPage section { margin-bottom: 2.5em; }
+        .playbackReportingPage h2 { font-weight: 500; margin: 0 0 .7em; }
+        .playbackReportingPage .pr-hint { opacity: .65; font-size: .85em; margin: -.4em 0 .8em; }
+        .playbackReportingPage table { width: 100%; border-collapse: collapse; font-size: .92em; }
+        .playbackReportingPage th { text-align: left; font-weight: 500; opacity: .7; padding: .4em .5em; border-bottom: 1px solid rgba(127,127,127,.35); }
+        .playbackReportingPage td { padding: .45em .5em; border-bottom: 1px solid rgba(127,127,127,.15); vertical-align: top; }
+        .playbackReportingPage td.num, .playbackReportingPage th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+        .playbackReportingPage .pr-scroll { overflow-x: auto; }
+        .playbackReportingPage .pr-days { display: flex; align-items: flex-end; gap: 2px; height: 14em; padding-top: .5em; }
+        .playbackReportingPage .pr-day { flex: 1 1 0; min-width: 3px; display: flex; flex-direction: column-reverse; height: 100%; }
+        .playbackReportingPage .pr-day > div { cursor: pointer; }
+        .playbackReportingPage .pr-day > div:hover { filter: brightness(1.3); }
+        .playbackReportingPage .pr-axis { display: flex; justify-content: space-between; font-size: .8em; opacity: .65; margin-top: .3em; }
+        .playbackReportingPage .pr-legend { display: flex; flex-wrap: wrap; gap: .4em 1.2em; font-size: .88em; margin-top: .7em; }
+        .playbackReportingPage .pr-legend i { display: inline-block; width: .8em; height: .8em; border-radius: 2px; margin-right: .35em; vertical-align: -.05em; }
+        .playbackReportingPage .pr-heat { display: grid; grid-template-columns: 2.6em repeat(24, minmax(1.1em, 1fr)); gap: 2px; font-size: .75em; min-width: 32em; }
+        .playbackReportingPage .pr-heat div { height: 1.7em; border-radius: 2px; }
+        .playbackReportingPage .pr-heat .lbl { opacity: .7; display: flex; align-items: center; height: auto; }
+        .playbackReportingPage .pr-breakdowns { display: grid; grid-template-columns: repeat(auto-fit, minmax(17em, 1fr)); gap: 1.5em 2em; }
+        .playbackReportingPage .pr-bars h3 { font-weight: 500; font-size: 1em; margin: 0 0 .5em; opacity: .85; }
+        .playbackReportingPage .pr-bar { margin-bottom: .45em; font-size: .88em; }
+        .playbackReportingPage .pr-bar .row { display: flex; justify-content: space-between; gap: 1em; }
+        .playbackReportingPage .pr-bar .row span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .playbackReportingPage .pr-bar .track { height: .4em; background: rgba(127,127,127,.15); border-radius: 2px; margin-top: .2em; }
+        .playbackReportingPage .pr-bar .fill { height: 100%; background: #00a4dc; border-radius: 2px; }
+        .playbackReportingPage .pr-tops { display: grid; grid-template-columns: repeat(auto-fit, minmax(20em, 1fr)); gap: 1.5em 2em; }
+        .playbackReportingPage .pr-empty { opacity: .65; font-style: italic; }
+    </style>
+    <div data-role="content">
+        <div class="content-primary">
+            <div class="verticalSection">
+                <div class="sectionTitleContainer flex align-items-center">
+                    <h2 class="sectionTitle">Playback Reporting</h2>
+                </div>
+            </div>
+
+            <div class="pr-controls">
+                <label>Period
+                    <select id="prDays">
+                        <option value="7">Last 7 days</option>
+                        <option value="14">Last 14 days</option>
+                        <option value="30" selected>Last 30 days</option>
+                        <option value="90">Last 90 days</option>
+                        <option value="365">Last year</option>
+                        <option value="3650">Everything</option>
+                    </select>
+                </label>
+                <label>Ending
+                    <input type="date" id="prEnd">
+                </label>
+                <label>Measure
+                    <select id="prMeasure">
+                        <option value="count">Plays</option>
+                        <option value="time">Time played</option>
+                    </select>
+                </label>
+                <label>Types
+                    <span class="pr-types" id="prTypes"></span>
+                </label>
+            </div>
+
+            <div class="pr-tiles" id="prTiles"></div>
+
+            <section>
+                <h2>Users</h2>
+                <div class="pr-scroll"><table id="prUsers"></table></div>
+            </section>
+
+            <section>
+                <h2>Daily activity</h2>
+                <p class="pr-hint">Select a bar to list what that person played that day.</p>
+                <div class="pr-days" id="prDaysChart"></div>
+                <div class="pr-axis" id="prDaysAxis"></div>
+                <div class="pr-legend" id="prLegend"></div>
+                <div id="prDayDetail" style="margin-top:1.2em"></div>
+            </section>
+
+            <section>
+                <h2>When people watch</h2>
+                <p class="pr-hint">Time played in each hour of the week, in your time zone.</p>
+                <div class="pr-scroll"><div class="pr-heat" id="prHeat"></div></div>
+            </section>
+
+            <section>
+                <h2>Breakdown</h2>
+                <div class="pr-breakdowns" id="prBreakdowns"></div>
+            </section>
+
+            <section>
+                <div class="pr-tops">
+                    <div><h2>TV shows</h2><table id="prShows"></table></div>
+                    <div><h2>Movies</h2><table id="prMovies"></table></div>
+                </div>
+            </section>
+        </div>
+    </div>
+</div>
