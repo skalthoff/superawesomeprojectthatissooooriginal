@@ -261,14 +261,12 @@ impl StreamParams {
         let video_target = if copy {
             VideoTarget::Copy
         } else {
-            let codec = wanted
-                .iter()
-                .filter_map(|c| VideoCodec::parse(c))
-                .find(|c| match c {
-                    VideoCodec::H264 => true,
-                    VideoCodec::Hevc => enc.hevc,
-                    VideoCodec::Av1 => enc.av1,
-                })
+            let client: Vec<VideoCodec> =
+                wanted.iter().filter_map(|c| VideoCodec::parse(c)).collect();
+            let codec = enc
+                .order(&client)
+                .first()
+                .copied()
                 .unwrap_or(VideoCodec::H264);
             if codec != VideoCodec::H264 {
                 container = SegmentContainer::Mp4;
@@ -276,7 +274,7 @@ impl StreamParams {
             let src_hdr = is_hdr(video.and_then(|v| v.video_range_type.as_deref()));
             let hdr = if !src_hdr {
                 HdrHandling::Sdr
-            } else if self.keep_hdr && codec != VideoCodec::H264 && enc.ten_bit {
+            } else if self.keep_hdr && enc.ten_bit_for(codec) {
                 HdrHandling::Keep
             } else {
                 HdrHandling::Tonemap

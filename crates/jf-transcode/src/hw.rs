@@ -313,7 +313,12 @@ pub async fn detect(ffmpeg: &Path, cfg: &Transcoding) -> Hardware {
         let hevc = format!("hevc_{suffix}");
         let av1 = format!("av1_{suffix}");
         let mut sup = EncoderSupport::CPU;
-        for (name, ten, slot) in [(&hevc, false, 0), (&hevc, true, 2), (&av1, false, 1)] {
+        for (name, ten, slot) in [
+            (&hevc, false, 0),
+            (&hevc, true, 2),
+            (&av1, false, 1),
+            (&av1, true, 3),
+        ] {
             if !encoders.contains(name.as_str()) {
                 continue;
             }
@@ -327,8 +332,14 @@ pub async fn detect(ffmpeg: &Path, cfg: &Transcoding) -> Hardware {
             match slot {
                 0 => sup.hevc = ok,
                 1 => sup.av1 = ok,
-                _ => sup.ten_bit = ok,
+                2 => sup.ten_bit = ok,
+                _ => sup.av1_ten_bit = ok,
             }
+        }
+        sup.prefer_av1 = cfg.prefer_av1;
+        if sup.prefer_av1 && sup.av1 {
+            hw.notes
+                .push("AV1 is preferred for clients that play it, then HEVC, then H.264".into());
         }
         hw.encoders = sup;
         break;

@@ -259,7 +259,9 @@ pub async fn run(ffmpeg: &Path, ffprobe: &Path, hw: &Hardware, work: &Path) -> R
                     .filter(|c| hw.toolbox.vaapi_sdr.has(*c))
                     .collect()
             }
-            Tier::Gpu(_) => {
+            // Every codec the GPU encodes, wherever the frames come from:
+            // CPU decode is what most transcodes on kenmore use.
+            Tier::Gpu(_) | Tier::CpuDecode(_) => {
                 let mut v = vec![VideoCodec::H264];
                 if hw.encoders.hevc {
                     v.push(VideoCodec::Hevc);

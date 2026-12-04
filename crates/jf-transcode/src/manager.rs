@@ -303,7 +303,7 @@ impl Transcoder {
             crate::types::VideoCodec::H264 => true,
             crate::types::VideoCodec::Hevc => enc.hevc,
             crate::types::VideoCodec::Av1 => enc.av1,
-        } && (*hdr != HdrHandling::Keep || enc.ten_bit);
+        } && (*hdr != HdrHandling::Keep || enc.ten_bit_for(*codec));
         if !can_encode || st.no_gpu.contains(&spec.input) {
             return Tier::Cpu;
         }

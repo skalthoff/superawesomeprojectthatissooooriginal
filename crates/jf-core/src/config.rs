@@ -116,6 +116,10 @@ pub struct Transcoding {
     pub cache_max_gb: u64,
     /// Highest number of quality levels offered to adaptive players.
     pub max_levels: usize,
+    /// Transcode to AV1, then HEVC, before H.264 when the client plays
+    /// them and the GPU encodes them: better picture at the same bitrate.
+    /// Off: the client's own order (upstream's behaviour).
+    pub prefer_av1: bool,
 }
 
 impl Default for Transcoding {
@@ -129,6 +133,7 @@ impl Default for Transcoding {
             segment_seconds: 3.0,
             cache_max_gb: 100,
             max_levels: 4,
+            prefer_av1: true,
         }
     }
 }
