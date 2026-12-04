@@ -115,6 +115,62 @@ async fn items_by_id(
     Ok(found.into_iter().map(|i| (i.id, i)).collect())
 }
 
+/// Folders (an album, an artist, a series or season, a collection) stand
+/// for their playable items in order, as in Jellyfin: "Add to playlist" on
+/// an album adds its tracks, not the album.
+async fn expand_folders(s: &AppState, items: &[JfId]) -> ApiResult<Vec<JfId>> {
+    use jf_core::item::ItemKind;
+    use jf_db::ItemSort;
+    let found = items_by_id(s, items.to_vec(), None).await?;
+    let mut out = Vec::new();
+    for id in items {
+        let Some(item) = found.get(id) else {
+            out.push(*id);
+            continue;
+        };
+        if !item.is_folder {
+            out.push(*id);
+            continue;
+        }
+        let mut q = ItemQuery {
+            is_folder: Some(false),
+            exclude_virtual: true,
+            ..ItemQuery::default()
+        };
+        match item.kind {
+            ItemKind::MusicAlbum => {
+                q.album_ids = vec![*id];
+                q.sort = vec![
+                    (ItemSort::ParentIndexNumber, false),
+                    (ItemSort::IndexNumber, false),
+                    (ItemSort::SortName, false),
+                ];
+            }
+            ItemKind::MusicArtist => {
+                q.artist_ids = vec![*id];
+                q.include_kinds = vec![ItemKind::Audio];
+                q.sort = vec![
+                    (ItemSort::Album, false),
+                    (ItemSort::ParentIndexNumber, false),
+                    (ItemSort::IndexNumber, false),
+                ];
+            }
+            _ => {
+                q.parent_id = Some(*id);
+                q.recursive = true;
+                q.sort = vec![
+                    (ItemSort::ParentIndexNumber, false),
+                    (ItemSort::IndexNumber, false),
+                    (ItemSort::SortName, false),
+                ];
+            }
+        }
+        let (children, _) = s.db.query_items(&q).await?;
+        out.extend(children.into_iter().map(|c| c.id));
+    }
+    Ok(out)
+}
+
 /// Entries for `items`: the item's own id unless it is already in the
 /// playlist (or earlier in `items`), then a random one.
 async fn new_entries(
@@ -126,6 +182,8 @@ async fn new_entries(
     if items.is_empty() {
         return Ok(Vec::new());
     }
+    let expanded = expand_folders(s, items).await?;
+    let items = expanded.as_slice();
     let existing = s.db.playlist_entries(playlist).await?;
     let mut used: std::collections::HashSet<JfId> = existing.iter().map(|(e, _)| *e).collect();
     let present: std::collections::HashSet<JfId> = existing.iter().map(|(_, i)| *i).collect();

@@ -98,11 +98,34 @@ pub(crate) async fn session_list(
                     "MediaSourceId": p.media_source_id,
                     "AudioStreamIndex": p.audio_stream_index,
                     "SubtitleStreamIndex": p.subtitle_stream_index,
-                    "PlayMethod": "DirectPlay",
+                    "PlayMethod": p.play_method.as_deref().unwrap_or("DirectPlay"),
                     "RepeatMode": "RepeatNone",
                     "PlaybackOrder": "Default",
                     "PlaySessionId": p.play_session_id,
                 });
+                // The dashboard's device cards and the player's "Playback
+                // Info" show this; without it every stream looked direct.
+                if p.play_method.as_deref() == Some("Transcode") {
+                    let job = p
+                        .play_session_id
+                        .as_deref()
+                        .and_then(|ps| s.transcoder.jobs().into_iter().find(|j| j.owner == ps));
+                    let accel = job.as_ref().map(|j| {
+                        if j.tier.contains("qsv") {
+                            "QSV"
+                        } else if j.tier.contains("vaapi") {
+                            "VAAPI"
+                        } else {
+                            "none"
+                        }
+                    });
+                    v["TranscodingInfo"] = json!({
+                        "IsVideoDirect": job.as_ref().is_some_and(|j| j.video_direct),
+                        "IsAudioDirect": job.as_ref().is_some_and(|j| j.audio_direct),
+                        "HardwareAccelerationType": accel,
+                        "TranscodeReasons": [],
+                    });
+                }
             }
         }
         out.push(v);

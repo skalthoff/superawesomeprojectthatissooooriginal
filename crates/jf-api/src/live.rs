@@ -21,6 +21,8 @@ pub struct NowPlaying {
     pub media_source_id: Option<String>,
     pub audio_stream_index: Option<i32>,
     pub subtitle_stream_index: Option<i32>,
+    /// As the client reports it: DirectPlay, DirectStream or Transcode.
+    pub play_method: Option<String>,
     pub updated: DateTime<Utc>,
 }
 
@@ -65,6 +67,7 @@ impl LiveSessions {
             media_source_id: r.media_source_id.clone(),
             audio_stream_index: r.audio_stream_index,
             subtitle_stream_index: r.subtitle_stream_index,
+            play_method: r.play_method.clone(),
             updated: Utc::now(),
         }
     }
@@ -130,6 +133,7 @@ mod tests {
             media_source_id: None,
             audio_stream_index: None,
             subtitle_stream_index: None,
+            play_method: None,
             updated: Utc::now() - chrono::Duration::minutes(mins),
         };
         {

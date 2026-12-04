@@ -112,3 +112,32 @@ req = "GET /System/Configuration/network"
 why = "dashboard Networking page showed 'undefined' in every field"
 expect = { present = ["InternalHttpPort", "KnownProxies", "EnableRemoteAccess"], no_schema = true }
 # The OpenAPI document types named configurations as a string.
+
+[[step]]
+name = "music library genres are music genres"
+req = "GET /Genres?SortBy=SortName&SortOrder=Ascending&Recursive=true&Fields=PrimaryImageAspectRatio,ItemCounts&StartIndex=0&ParentId=${music_view}&userId=${user_id}"
+why = "music library's Genres tab; plain genres opened an empty list of movies and shows"
+expect = { min_items = { Items = 1 }, equals = { "Items.0.Type" = "MusicGenre" } }
+
+[[step]]
+name = "new playlist from an album"
+req = "POST /Playlists"
+json = { Name = "Audit album playlist", Ids = ["${album_id}"], UserId = "${user_id}", IsPublic = false }
+why = "Add to playlist on an album; the playlist got the album instead of its tracks"
+save = { album_playlist = "Id" }
+
+[[step]]
+name = "album playlist holds the tracks"
+req = "GET /Playlists/${album_playlist}/Items?UserId=${user_id}&Fields=PrimaryImageAspectRatio"
+expect = { min_items = { Items = 2 }, equals = { "Items.0.Type" = "Audio" } }
+
+[[step]]
+name = "owner may edit the playlist"
+req = "GET /Playlists/${album_playlist}/Users/${user_id}"
+why = "Jellyfin Web asks before showing playlist editing"
+expect = { equals = { CanEdit = true } }
+
+[[step]]
+name = "delete album playlist"
+req = "DELETE /Items/${album_playlist}"
+

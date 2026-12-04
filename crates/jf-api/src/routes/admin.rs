@@ -391,7 +391,7 @@ fn scan_task_id() -> &'static str {
     ID.get_or_init(|| JfId::for_item("", "RefreshMediaLibraryTask", false).to_n())
 }
 
-fn task_dto(s: &AppState) -> Value {
+pub(crate) fn task_dto(s: &AppState) -> Value {
     let running = s.refresher.any_running();
     json!({
         "Name": "Scan Media Library",
