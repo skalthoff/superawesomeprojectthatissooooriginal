@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spotify and Tidal</title>
+<style>
+    :root { color-scheme: dark light; --bg: #101010; --fg: #eee; --card: #1c1c1c; --muted: #9a9a9a; --accent: #00a4dc; }
+    @media (prefers-color-scheme: light) { :root { --bg: #f4f4f4; --fg: #111; --card: #fff; --muted: #666; } }
+    body { margin: 0; font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+    main { max-width: 34em; margin: 0 auto; padding: 2em 1.2em; }
+    h1 { font-size: 1.5em; margin: 0 0 .3em; }
+    p.lead { color: var(--muted); margin-top: 0; }
+    .card { background: var(--card); border-radius: 10px; padding: 1em 1.2em; margin: 1em 0; display: flex; align-items: center; gap: 1em; }
+    .card .who { flex: 1; }
+    .card .name { font-weight: 600; }
+    .card .sub { color: var(--muted); font-size: .9em; }
+    button { font: inherit; border: 0; border-radius: 6px; padding: .55em 1.1em; cursor: pointer; background: var(--accent); color: #fff; }
+    button.quiet { background: transparent; color: var(--muted); border: 1px solid currentColor; }
+    button:disabled { opacity: .5; cursor: default; }
+    .note { padding: .7em 1em; border-radius: 8px; background: rgba(0,164,220,.15); margin: 1em 0; }
+    .note.bad { background: rgba(220,60,60,.18); }
+    form { display: grid; gap: .7em; background: var(--card); padding: 1.2em; border-radius: 10px; }
+    input { font: inherit; padding: .55em .7em; border-radius: 6px; border: 1px solid rgba(127,127,127,.4); background: transparent; color: inherit; }
+    [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+    <h1>Spotify and Tidal</h1>
+    <p class="lead">Link your accounts so your likes and playlists can sync with your music here.</p>
+    <div id="note" class="note" hidden></div>
+    <form id="login" hidden>
+        <div>Sign in with your Jellyfin account.</div>
+        <input id="user" autocomplete="username" placeholder="Username" required>
+        <input id="pass" type="password" autocomplete="current-password" placeholder="Password">
+        <button type="submit">Sign in</button>
+    </form>
+    <div id="list"></div>
+</main>
+<script>
+(() => {
+    const DEVICE_KEY = 'jfrs_streaming_device';
+    const TOKEN_KEY = 'jfrs_streaming_token';
+    const $ = id => document.getElementById(id);
+    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+    function deviceId() {
+        let d = localStorage.getItem(DEVICE_KEY);
+        if (!d) { d = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2)); localStorage.setItem(DEVICE_KEY, d); }
+        return d;
+    }
+
+    // The Jellyfin Web session in this browser, if there is one.
+    function webToken() {
+        try {
+            const c = JSON.parse(localStorage.getItem('jellyfin_credentials') || '{}');
+            const servers = (c.Servers || []).filter(s => s.AccessToken);
+            const here = location.origin;
+            const same = servers.find(s => [s.ManualAddress, s.LocalAddress, s.RemoteAddress].some(a => a && a.startsWith(here)));
+            return (same || servers[0] || {}).AccessToken || null;
+        } catch (e) { return null; }
+    }
+
+    let token = sessionStorage.getItem(TOKEN_KEY) || webToken();
+
+    async function call(method, path, body) {
+        const headers = { 'X-Emby-Authorization': `MediaBrowser Client="Streaming accounts", Device="Browser", DeviceId="${deviceId()}", Version="1"` };
+        if (token) headers['X-Emby-Token'] = token;
+        if (body) headers['Content-Type'] = 'application/json';
+        const r = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+        if (r.status === 401) { token = null; sessionStorage.removeItem(TOKEN_KEY); throw new Error('signin'); }
+        if (!r.ok) throw new Error(String(r.status));
+        return r.status === 204 ? null : r.json();
+    }
+
+    function note(text, bad) {
+        const n = $('note');
+        n.textContent = text; n.hidden = !text; n.classList.toggle('bad', !!bad);
+    }
+
+    function outcome() {
+        const q = new URLSearchParams(location.search);
+        const name = { spotify: 'Spotify', tidal: 'Tidal' }[q.get('linked') || q.get('service')] || 'The service';
+        if (q.get('linked')) note(`${name} is linked.`);
+        const e = q.get('error');
+        if (e === 'declined') note(`${name} was not linked: access was declined.`, true);
+        else if (e === 'expired') note('That sign-in took too long or was already used. Try again.', true);
+        else if (e) note(`${name} could not be linked. Try again in a minute.`, true);
+        if (q.toString()) history.replaceState(null, '', location.pathname);
+    }
+
+    function when(d) { return d ? new Date(d).toLocaleDateString() : ''; }
+
+    async function render() {
+        let list;
+        try { list = await call('GET', 'providers'); }
+        catch (e) { if (e.message === 'signin') { $('login').hidden = false; $('list').innerHTML = ''; return; } note('Could not load your accounts.', true); return; }
+        $('login').hidden = true;
+        $('list').innerHTML = list.map(p => {
+            let sub, action;
+            if (!p.Configured) { sub = 'Not set up on this server yet.'; action = ''; }
+            else if (p.Linked) {
+                sub = `Linked${p.AccountName ? ' as ' + esc(p.AccountName) : ''} on ${when(p.LinkedAt)}.`;
+                if (p.RelinkBy) sub += ` ${esc(p.Name)} asks for a new sign-in by ${when(p.RelinkBy)}.`;
+                action = `<button class="quiet" data-unlink="${esc(p.Id)}">Unlink</button>`;
+            } else { sub = 'Not linked.'; action = `<button data-link="${esc(p.Id)}">Link</button>`; }
+            return `<div class="card"><div class="who"><div class="name">${esc(p.Name)}</div><div class="sub">${sub}</div></div>${action}</div>`;
+        }).join('');
+    }
+
+    $('list').addEventListener('click', async ev => {
+        const b = ev.target.closest('button'); if (!b) return;
+        b.disabled = true;
+        try {
+            if (b.dataset.link) { const r = await call('POST', `${b.dataset.link}/link`); location.href = r.Url; return; }
+            if (b.dataset.unlink) { await call('DELETE', `${b.dataset.unlink}/link`); note('Unlinked.'); await render(); }
+        } catch (e) { note('Something went wrong. Try again.', true); b.disabled = false; }
+    });
+
+    $('login').addEventListener('submit', async ev => {
+        ev.preventDefault();
+        try {
+            const r = await call('POST', '../users/authenticatebyname', { Username: $('user').value, Pw: $('pass').value });
+            token = r.AccessToken; sessionStorage.setItem(TOKEN_KEY, token);
+            note(''); await render();
+        } catch (e) { note('Wrong username or password.', true); }
+    });
+
+    outcome();
+    render();
+})();
+</script>
+</body>
+</html>

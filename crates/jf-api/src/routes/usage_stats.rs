@@ -412,6 +412,12 @@ const RES_HTML: &str = include_str!("../../web/streaming_resolution.html");
 const RES_JS: &str = include_str!("../../web/streaming_resolution.js");
 const RES_ID: &str = "8d1f4c1e9b6a4e2fa3c55e0d7b21f6a4";
 
+/// The Spotify and Tidal status page (redirect URLs, linked users).
+const ST_NAME: &str = "spotify_tidal";
+const ST_HTML: &str = include_str!("../../web/spotify_tidal.html");
+const ST_JS: &str = include_str!("../../web/spotify_tidal.js");
+const ST_ID: &str = "3e9a1c5d7f2b4a6c8e0d1f3a5b7c9e21";
+
 async fn pages() -> Json<Value> {
     Json(json!([{
         "Name": PAGE_NAME,
@@ -427,6 +433,13 @@ async fn pages() -> Json<Value> {
         "MenuSection": "server",
         "MenuIcon": "aspect_ratio",
         "PluginId": RES_ID,
+    }, {
+        "Name": ST_NAME,
+        "DisplayName": "Spotify and Tidal",
+        "EnableInMainMenu": true,
+        "MenuSection": "server",
+        "MenuIcon": "queue_music",
+        "PluginId": ST_ID,
     }]))
 }
 
@@ -442,6 +455,10 @@ async fn page(q: Q) -> Response {
         (RES_HTML, html)
     } else if name.eq_ignore_ascii_case(&format!("{RES_NAME}.js")) {
         (RES_JS, js)
+    } else if name.eq_ignore_ascii_case(ST_NAME) {
+        (ST_HTML, html)
+    } else if name.eq_ignore_ascii_case(&format!("{ST_NAME}.js")) {
+        (ST_JS, js)
     } else {
         return ApiError::NotFound.into_response();
     };

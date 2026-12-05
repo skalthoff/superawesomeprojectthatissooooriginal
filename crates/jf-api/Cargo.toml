@@ -16,6 +16,7 @@ jf-embed.workspace = true
 jf-music.workspace = true
 jf-subtitles.workspace = true
 jf-webhook.workspace = true
+jf-streaming.workspace = true
 jf-segments.workspace = true
 jf-transcode.workspace = true
 image.workspace = true

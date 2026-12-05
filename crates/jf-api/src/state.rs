@@ -49,6 +49,8 @@ pub struct AppState {
     pub tasks: crate::tasks::Tasks,
     /// Pinged when an activity log entry is added.
     pub activity_feed: tokio::sync::broadcast::Sender<()>,
+    /// Spotify and Tidal: linked accounts and API access.
+    pub streaming: jf_streaming::Streaming,
 }
 
 impl AppState {
@@ -127,6 +129,7 @@ impl AppState {
                     .ok()
             });
         let webhooks = jf_webhook::Webhooks::new(load_webhooks(&db).await);
+        let streaming = jf_streaming::Streaming::new(db.clone(), &config.streaming);
         let state = Self {
             trickplay,
             backups: crate::backup::Backups::new(&config),
@@ -134,6 +137,7 @@ impl AppState {
             tasks: crate::tasks::Tasks::load_tasks(&db).await,
             activity_feed: tokio::sync::broadcast::channel(16).0,
             webhooks,
+            streaming,
             lrclib,
             quick_connect: crate::routes::quickconnect::Requests::default(),
             transcoder,

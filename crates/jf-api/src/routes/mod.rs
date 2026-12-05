@@ -28,6 +28,7 @@ mod recommend;
 pub(crate) mod sessions;
 mod socket;
 mod startup;
+mod streaming;
 pub(crate) mod subtitles;
 mod system;
 mod trickplay;
@@ -80,6 +81,7 @@ pub fn router() -> Router<AppState> {
         .merge(quickconnect::router())
         .merge(usage_stats::router())
         .merge(usage_stats::web_router())
+        .merge(streaming::router())
         // Marked so the behavior inventory (jf-compat) can tell "no such
         // route" from a handler's own 404.
         .fallback(|| async { (StatusCode::NOT_FOUND, [("x-jf-unrouted", "1")]) })
