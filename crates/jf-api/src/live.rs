@@ -169,6 +169,19 @@ impl LiveSessions {
         })
     }
 
+    /// What is playing now (not paused), in every session.
+    pub async fn playing_now(&self) -> Vec<JfId> {
+        let now = Utc::now();
+        self.0
+            .read()
+            .await
+            .values()
+            .filter_map(|s| s.playing.as_ref())
+            .filter(|p| !p.is_paused && now - p.updated <= chrono::Duration::minutes(5))
+            .map(|p| p.item_id)
+            .collect()
+    }
+
     /// What a user is playing now, across their sessions.
     pub async fn playing_items(&self, user: JfId) -> Vec<JfId> {
         let now = Utc::now();

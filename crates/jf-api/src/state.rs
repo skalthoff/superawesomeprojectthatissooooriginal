@@ -49,6 +49,11 @@ pub struct AppState {
     pub lifecycle: crate::lifecycle::Lifecycle,
     /// Scheduled tasks: triggers, runs, last results.
     pub tasks: crate::tasks::Tasks,
+    /// What the server is doing, for background work to wait its turn.
+    pub background: jf_core::background::Monitor,
+    /// Intro and credits detection's turn (the after-scan detector and the
+    /// Media Segment Scan task share it).
+    pub segments_turn: jf_core::background::Turn,
     /// Pinged when an activity log entry is added.
     pub activity_feed: tokio::sync::broadcast::Sender<()>,
     /// Spotify and Tidal: linked accounts and API access.
@@ -103,6 +108,7 @@ impl AppState {
         for note in &hw.notes {
             tracing::info!(target: "transcode", "{note}");
         }
+        let background = jf_core::background::Monitor::default();
         let trickplay = jf_trickplay::Worker::new(
             db.clone(),
             jf_trickplay::Generator::new(
@@ -112,7 +118,8 @@ impl AppState {
                 &hw,
             ),
             config.trickplay.enabled,
-        );
+        )
+        .with_turn(background.turn(crate::tasks::GPU_DISK));
         let transcoder = jf_transcode::Transcoder::new(
             config.ffmpeg.clone(),
             config.cache_dir.join("transcode"),
@@ -145,6 +152,8 @@ impl AppState {
             backups: crate::backup::Backups::new(&config),
             lifecycle: crate::lifecycle::Lifecycle::default(),
             tasks: crate::tasks::Tasks::load_tasks(&db).await,
+            segments_turn: background.turn(crate::tasks::CPU_DISK),
+            background,
             activity_feed: tokio::sync::broadcast::channel(16).0,
             webhooks,
             streaming,
@@ -181,6 +190,7 @@ impl AppState {
         state.follow_library_images();
         state.downloads.start();
         state.close_stale_playbacks();
+        crate::background::spawn_monitor(&state);
         Ok(state)
     }
 

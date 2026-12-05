@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use jf_core::id::JfId;
 use jf_db::{Db, DbError, LbKind};
@@ -90,31 +89,6 @@ impl Recommender {
             "recommendation model rebuilt"
         );
         Ok(true)
-    }
-
-    /// Build now, then check for changes every `every`. Nothing is built
-    /// while `busy` says so (a library refresh changes items all the time;
-    /// building once it's done is enough). Requests still build a first
-    /// model on demand.
-    pub fn spawn_periodic(
-        &self,
-        every: Duration,
-        busy: impl Fn() -> bool + Send + 'static,
-    ) -> tokio::task::JoinHandle<()> {
-        let this = self.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(every);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                if busy() {
-                    continue;
-                }
-                if let Err(e) = this.refresh().await {
-                    tracing::warn!(error = %e, "recommendation rebuild failed");
-                }
-            }
-        })
     }
 }
 

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
+use jf_core::background::{Blocker, Turn};
 use jf_db::{Db, TrickplayScope};
 use tokio::sync::{Notify, broadcast};
 
@@ -43,6 +44,8 @@ pub struct Worker {
     /// The server-wide switch; a library's own setting wins.
     enabled: bool,
     state: Arc<State>,
+    /// When it may use the GPU and the disks.
+    turn: Turn,
 }
 
 impl Worker {
@@ -53,6 +56,46 @@ impl Worker {
             generator,
             enabled,
             state: Arc::default(),
+            turn: Turn::always(),
+        }
+    }
+
+    /// Take turns with playback through `turn` (by default it never waits).
+    #[must_use]
+    pub fn with_turn(mut self, turn: Turn) -> Self {
+        self.turn = turn;
+        self
+    }
+
+    /// The worker's turn.
+    #[must_use]
+    pub fn turn(&self) -> &Turn {
+        &self.turn
+    }
+
+    /// While a pass waits for playback to leave the machine: why.
+    #[must_use]
+    pub fn waiting(&self) -> Option<Blocker> {
+        if self.state.running.load(Ordering::Relaxed) {
+            self.turn.waiting()
+        } else {
+            None
+        }
+    }
+
+    /// Wait for the turn; false if the pass was stopped meanwhile.
+    async fn my_turn(&self) -> bool {
+        loop {
+            if self.state.stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if self.turn.blocker().is_none() && self.turn.try_lane() {
+                return true;
+            }
+            tokio::select! {
+                () = self.turn.wait() => {}
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
         }
     }
 
@@ -116,6 +159,7 @@ impl Worker {
         s.stop.store(false, Ordering::Relaxed);
         s.done.store(0, Ordering::Relaxed);
         let r = self.pass(self.scope(after_scan)).await;
+        self.turn.release();
         s.running.store(false, Ordering::Relaxed);
         s.stop.store(false, Ordering::Relaxed);
         r
@@ -137,12 +181,23 @@ impl Worker {
                 return Ok(done);
             }
             for c in fresh {
-                if s.stop.load(Ordering::Relaxed) {
+                // Playback first: wait while it needs the GPU or the disks.
+                if !self.my_turn().await {
                     tracing::info!(done, "trickplay stopped");
                     return Ok(done);
                 }
                 let started = std::time::Instant::now();
-                match self.generator.run(&c).await {
+                let made = tokio::select! {
+                    r = self.generator.run(&c) => r,
+                    () = self.turn.lost() => {
+                        // Dropped part way (ffmpeg is killed); made again
+                        // on a later pass.
+                        tracing::debug!(path = %c.path, "trickplay gave way to playback");
+                        seen.remove(&c.id);
+                        continue;
+                    }
+                };
+                match made {
                     Ok((sets, how)) => {
                         self.db.save_trickplay(c.id, &sets).await?;
                         match how {

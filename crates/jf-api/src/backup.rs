@@ -266,22 +266,6 @@ impl Backups {
         })
         .await;
     }
-
-    /// Make a database backup every night at `hour` (local time), keeping
-    /// the newest `keep`.
-    pub fn spawn_nightly(self, db: Db, hour: u32, keep: usize) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(until_next(Local::now(), hour)).await;
-                match self.create(&db, Options::default(), true).await {
-                    Ok(_) => self.prune(keep).await,
-                    Err(e) => tracing::error!(error = %e, "nightly backup failed"),
-                }
-                // Past the hour, so the next sleep runs to tomorrow.
-                tokio::time::sleep(std::time::Duration::from_secs(90)).await;
-            }
-        })
-    }
 }
 
 /// `[metadata] image_dir` when it isn't inside `<data_dir>/metadata` (the
@@ -289,25 +273,6 @@ impl Backups {
 fn separate_image_dir(config: &Config) -> Option<PathBuf> {
     let images = config.image_dir();
     (!images.starts_with(config.data_dir.join("metadata"))).then_some(images)
-}
-
-/// Time from `now` to the next `hour`:00.
-fn until_next(now: DateTime<Local>, hour: u32) -> std::time::Duration {
-    let hour = hour.min(23);
-    let today = now
-        .date_naive()
-        .and_hms_opt(hour, 0, 0)
-        .and_then(|t| t.and_local_timezone(Local).earliest());
-    let next = match today {
-        Some(t) if t > now => t,
-        _ => (now.date_naive() + chrono::Days::new(1))
-            .and_hms_opt(hour, 0, 0)
-            .and_then(|t| t.and_local_timezone(Local).earliest())
-            .unwrap_or(now + chrono::Duration::days(1)),
-    };
-    (next - now)
-        .to_std()
-        .unwrap_or(std::time::Duration::from_secs(3600))
 }
 
 fn archives(dir: &Path) -> Vec<PathBuf> {
@@ -559,14 +524,6 @@ mod tests {
         }
         b.prune(2).await;
         assert_eq!(b.list().await.len(), 3);
-    }
-
-    #[test]
-    fn next_run() {
-        let now = Local::now();
-        let d = until_next(now, 4);
-        assert!(d <= std::time::Duration::from_secs(24 * 3600 + 3600));
-        assert!(d > std::time::Duration::ZERO);
     }
 
     #[test]

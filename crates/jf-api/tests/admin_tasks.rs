@@ -469,3 +469,101 @@ async fn chapter_images_keyframes_and_people() {
     let r = h.run_key("RefreshPeople").await;
     assert_eq!(r["Status"], "Completed", "{r}");
 }
+
+/// Heavy work waits while someone watches, says so on the dashboard, and
+/// "run" still starts it at once.
+#[tokio::test]
+async fn heavy_tasks_queue_while_someone_watches() {
+    let h = Harness::new().await;
+    let (_, tasks) = h.call("GET", "/ScheduledTasks", None).await;
+    let id = task(&tasks, "OptimizeDatabaseTask").await["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Wanted now: at startup, and the server started a minute ago.
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!("/ScheduledTasks/{id}/Triggers"),
+            Some(json!([{ "Type": "StartupTrigger" }])),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    h.state
+        .tasks
+        .set_started_for_tests(chrono::Utc::now() - chrono::Duration::minutes(1));
+
+    // Someone starts a movie.
+    let m = h._dir.path().join("movies");
+    let dir = m.join("Arrival (2016)");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Arrival (2016).mkv"), b"x").unwrap();
+    let (st, _) = h
+        .call(
+            "POST",
+            &format!(
+                "/Library/VirtualFolders?collectionType=movies&name=Movies&paths={}",
+                m.to_string_lossy().replace('/', "%2F")
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (_, folders) = h.call("GET", "/Library/VirtualFolders", None).await;
+    let lib = folders[0]["ItemId"].as_str().unwrap().to_owned();
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+    let (_, all) = h
+        .call(
+            "GET",
+            &format!(
+                "/Items?userId={}&Recursive=true&IncludeItemTypes=Movie",
+                h.user
+            ),
+            None,
+        )
+        .await;
+    let movie = all["Items"][0]["Id"].as_str().unwrap().to_owned();
+    let report = json!({"ItemId": movie, "PlaySessionId": "p1", "PositionTicks": 0});
+    let (st, _) = h.call("POST", "/Sessions/Playing", Some(report)).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let mut t = Value::Null;
+    for _ in 0..100 {
+        t = h
+            .call("GET", &format!("/ScheduledTasks/{id}"), None)
+            .await
+            .1;
+        if t["QueueReason"].is_string() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(t["QueueState"], "Queued", "{t}");
+    assert_eq!(t["QueueReason"], "someone is playing something", "{t}");
+    // Jellyfin Web shows only the name and Idle/Running.
+    assert_eq!(t["Name"], "Optimize database (queued)");
+    assert_eq!(t["State"], "Idle");
+
+    // "Run" doesn't wait.
+    let (st, _) = h
+        .call("POST", &format!("/ScheduledTasks/Running/{id}"), None)
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    for _ in 0..100 {
+        t = h
+            .call("GET", &format!("/ScheduledTasks/{id}"), None)
+            .await
+            .1;
+        if t["LastExecutionResult"]["Status"].is_string() && t["State"] == "Idle" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(t["LastExecutionResult"]["Status"], "Completed", "{t}");
+    // Done after startup: no longer wanted.
+    assert_eq!(t["QueueState"], "Idle", "{t}");
+    assert_eq!(t["Name"], "Optimize database");
+}
