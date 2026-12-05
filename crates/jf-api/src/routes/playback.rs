@@ -247,8 +247,13 @@ async fn playback_info(
             && let Some((_, m, Some(path))) = &info
         {
             let force = plan.as_ref().is_some_and(|p| p.transcoding_url.is_some());
+            // The tracks it picked: its audio, and its subtitle burned in
+            // (the app plays the file with no subtitles of its own).
+            let audio = ask.request.audio_stream_index;
+            let subtitle = ask.request.subtitle_stream_index.filter(|i| *i >= 0);
+            let picks = jf_transcode::copies::Picks::new(m, audio, subtitle);
             if s.downloads
-                .copy_for(std::path::Path::new(path), m, dev, force)
+                .copy_for(std::path::Path::new(path), m, dev, force, &picks)
                 .await
                 .is_some()
             {
@@ -256,8 +261,18 @@ async fn playback_info(
                 src["SupportsDirectStream"] = false.into();
                 src["SupportsTranscoding"] = true.into();
                 src["TranscodingUrl"] = format!(
-                    "/Videos/{sid}/copy.mp4?MediaSourceId={sid}&Av1={}&Hevc={}&Force={force}&api_key={token}",
-                    dev.av1, dev.hevc
+                    "/Videos/{sid}/copy.mp4?MediaSourceId={sid}&Av1={}&Hevc={}&Force={force}{}{}&api_key={token}",
+                    dev.av1,
+                    dev.hevc,
+                    picks
+                        .audio
+                        .map(|a| format!("&AudioStreamIndex={a}"))
+                        .unwrap_or_default(),
+                    picks
+                        .burn_in
+                        .as_ref()
+                        .map(|(i, _)| format!("&SubtitleStreamIndex={i}"))
+                        .unwrap_or_default(),
                 )
                 .into();
                 src["TranscodingSubProtocol"] = "http".into();
@@ -575,9 +590,18 @@ async fn iphone_copy(
         apple: true,
     };
     let live = match crate::item_dto::media_info(&item) {
-        Some(info) if item.kind.media_type() == Some("Video") => {
+        Some(mut info) if item.kind.media_type() == Some("Video") => {
+            // Sidecar subtitle files can be burned in too.
+            info.streams
+                .extend(crate::item_dto::external_streams(&item).await);
+            let int = |k: &str| q.str(k).and_then(|v| v.parse::<i32>().ok());
+            let picks = jf_transcode::copies::Picks::new(
+                &info,
+                int("AudioStreamIndex"),
+                int("SubtitleStreamIndex"),
+            );
             s.downloads
-                .live(&path, &info, dev, q.bool("Force") == Some(true))
+                .live(&path, &info, dev, q.bool("Force") == Some(true), &picks)
                 .await
         }
         _ => None,

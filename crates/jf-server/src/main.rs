@@ -277,7 +277,9 @@ async fn serve(config: Config) -> anyhow::Result<bool> {
     let refreshing = state.refresher.clone();
     let recommend = state
         .recommender
-        .spawn_periodic(std::time::Duration::from_secs(15 * 60), move || {
+        // Hourly: plays and metadata touch the data almost constantly, and
+        // each rebuild reads every item (several seconds on kenmore).
+        .spawn_periodic(std::time::Duration::from_secs(60 * 60), move || {
             refreshing.any_running()
         });
     // Intro and credits detection, after each library refresh.

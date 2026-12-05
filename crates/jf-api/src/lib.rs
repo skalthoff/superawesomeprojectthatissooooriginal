@@ -50,6 +50,16 @@ pub use state::AppState;
 /// Pass the result to [`service`] before serving.
 pub fn app(state: AppState) -> Router {
     let api = routes::router()
+        // A JSON body that doesn't fit is axum's 422; ASP.NET's model
+        // binding (and so every Jellyfin client) expects 400.
+        .layer(axum::middleware::map_response(
+            |mut r: axum::response::Response| async move {
+                if r.status() == axum::http::StatusCode::UNPROCESSABLE_ENTITY {
+                    *r.status_mut() = axum::http::StatusCode::BAD_REQUEST;
+                }
+                r
+            },
+        ))
         .layer(CompressionLayer::new().compress_when(compressible()))
         .layer(CorsLayer::permissive())
         .with_state(state.clone());
