@@ -259,7 +259,7 @@ impl Model {
 
     /// A user's taste profile over `kinds`: liked items' vectors summed by
     /// how much they're liked, disliked ones subtracted.
-    fn profile(&self, t: &Taste, kinds: &[ItemKind]) -> SparseVec {
+    pub(crate) fn profile(&self, t: &Taste, kinds: &[ItemKind]) -> SparseVec {
         let parts = t
             .affinity
             .iter()

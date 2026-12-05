@@ -152,7 +152,11 @@ impl Db {
     /// Every playlist's entries, in order.
     pub async fn rec_playlist_entries(&self) -> Result<Vec<(JfId, JfId)>> {
         let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT playlist_id, item_id FROM playlist_items ORDER BY playlist_id, position",
+            // Generated mixes are the engine's own output; learning from
+            // them would only make it agree with itself.
+            "SELECT playlist_id, item_id FROM playlist_items
+             WHERE playlist_id NOT IN (SELECT playlist_id FROM generated_playlists)
+             ORDER BY playlist_id, position",
         )
         .fetch_all(&self.pool)
         .await?;
