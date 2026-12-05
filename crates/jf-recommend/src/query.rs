@@ -7,6 +7,10 @@ use jf_core::item::ItemKind;
 
 use crate::model::{Model, Taste, key};
 use crate::signals::Ix;
+
+/// How much worldwide co-listening (ListenBrainz) counts toward two
+/// artists being alike, next to 0.8 for this server's own listeners.
+pub(crate) const WORLD_ARTIST_WEIGHT: f32 = 0.7;
 use crate::sparse::{SparseVec, cosine, dot, normalize, top_k, weighted_sum};
 
 /// Who is asking and what they may see.
@@ -247,6 +251,10 @@ impl Model {
             for &(b, c) in &self.artist_collab[s as usize] {
                 *score.entry(b).or_insert(0.0) += 0.8 * c;
             }
+            // What listeners worldwide play together (ListenBrainz).
+            for &(b, c) in &self.artist_world[s as usize] {
+                *score.entry(b).or_insert(0.0) += WORLD_ARTIST_WEIGHT * c;
+            }
         }
         let list: Vec<(u32, f32)> = score
             .into_iter()
@@ -255,7 +263,13 @@ impl Model {
                 let a = &self.artists[b as usize];
                 a.tracks.len() >= skip_below || (skip_below == 0 && a.item.is_some())
             })
-            .map(|(b, s)| (b, s + 0.05 * self.artist_popularity[b as usize]))
+            .map(|(b, s)| {
+                (
+                    b,
+                    s + 0.05 * self.artist_popularity[b as usize]
+                        + 0.05 * self.artist_world_popularity[b as usize],
+                )
+            })
             .collect();
         top_k(list, 200)
     }

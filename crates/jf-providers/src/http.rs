@@ -56,6 +56,12 @@ impl Limit {
         name: "discogs",
         interval: Duration::from_millis(1100),
     };
+    /// ListenBrainz asks clients to keep to its `X-RateLimit` headers
+    /// (about 30 requests per 10 s); stay well under.
+    pub const LISTENBRAINZ: Self = Self {
+        name: "listenbrainz",
+        interval: Duration::from_millis(700),
+    };
     /// Image downloads from CDNs.
     pub const IMAGES: Self = Self {
         name: "images",

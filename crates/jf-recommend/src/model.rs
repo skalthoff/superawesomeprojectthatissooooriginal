@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use jf_core::id::JfId;
 use jf_core::item::ItemKind;
 
-use crate::input::{ItemInput, Snapshot};
+use crate::input::{ItemInput, Snapshot, WorldInput};
 use crate::signals::{self, Ix, Play};
 use crate::sound::Sound;
 use crate::sparse::{Bag, SparseVec, Vocab, top_k};
@@ -101,6 +101,13 @@ pub struct Model {
     pub(crate) users: HashMap<JfId, Taste>,
     /// How analysed tracks sound.
     pub(crate) sound: Sound,
+    /// Similar artists by worldwide listening (ListenBrainz), 0 to 1.
+    pub(crate) artist_world: Vec<Vec<(u32, f32)>>,
+    /// 0 to 1 per item: how many people worldwide listen to it (tracks
+    /// with a known recording; others 0).
+    pub(crate) world_popularity: Vec<f32>,
+    /// 0 to 1 per artist, the same for artists.
+    pub(crate) artist_world_popularity: Vec<f32>,
 }
 
 pub(crate) fn key(s: &str) -> String {
@@ -167,6 +174,7 @@ impl Model {
             user_data,
             events,
             playlists,
+            world,
         } = snapshot;
 
         let index: HashMap<JfId, Ix> = items
@@ -343,6 +351,12 @@ impl Model {
         let collab = collaborative(&nodes, &users, &plays, &params);
         let artist_collab = artist_collaborative(&nodes, artists.len(), &plays, &params);
         let (popularity, artist_popularity) = popularity(&nodes, artists.len(), &users);
+        let by_mbid: HashMap<String, u32> = artist_index
+            .iter()
+            .filter_map(|(k, &a)| Some((k.strip_prefix("mb:")?.to_owned(), a)))
+            .collect();
+        let (artist_world, world_popularity, artist_world_popularity) =
+            world_signals(&world, &items, &nodes, &by_mbid, artists.len());
 
         Self {
             now,
@@ -361,8 +375,79 @@ impl Model {
             artist_popularity,
             users,
             sound,
+            artist_world,
+            world_popularity,
+            artist_world_popularity,
         }
     }
+}
+
+/// Listeners on a log scale, 0 to 1 against the most listened.
+fn listener_scale(rows: impl Iterator<Item = i64> + Clone) -> impl Fn(i64) -> f32 {
+    let top = rows.max().unwrap_or(0).max(1) as f32;
+    move |n: i64| ((n.max(0) as f32).ln_1p() / top.ln_1p()).clamp(0.0, 1.0)
+}
+
+/// ListenBrainz data lined up with the library's artists and tracks.
+#[allow(clippy::type_complexity)]
+fn world_signals(
+    world: &WorldInput,
+    items: &[ItemInput],
+    nodes: &[Node],
+    by_mbid: &HashMap<String, u32>,
+    n_artists: usize,
+) -> (Vec<Vec<(u32, f32)>>, Vec<f32>, Vec<f32>) {
+    let mut similar: Vec<HashMap<u32, f32>> = vec![HashMap::new(); n_artists];
+    for (a, b, s) in &world.similar_artists {
+        if let (Some(&a), Some(&b)) = (by_mbid.get(a), by_mbid.get(b))
+            && a != b
+        {
+            let e = similar[a as usize].entry(b).or_insert(0.0);
+            *e = e.max(*s);
+            // Liking goes both ways, a little less strongly.
+            let e = similar[b as usize].entry(a).or_insert(0.0);
+            *e = e.max(0.7 * s);
+        }
+    }
+    let artist_world = similar
+        .into_iter()
+        .map(|m| {
+            let mut v: Vec<(u32, f32)> = m.into_iter().collect();
+            v.sort_unstable_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
+            v
+        })
+        .collect();
+
+    let scale = listener_scale(world.artist_listeners.iter().map(|r| r.1));
+    let mut artist_pop = vec![0f32; n_artists];
+    for (m, n) in &world.artist_listeners {
+        if let Some(&a) = by_mbid.get(m) {
+            artist_pop[a as usize] = scale(*n);
+        }
+    }
+    let recordings: HashMap<&str, i64> = world
+        .recording_listeners
+        .iter()
+        .map(|(m, n)| (m.as_str(), *n))
+        .collect();
+    let scale = listener_scale(world.recording_listeners.iter().map(|r| r.1));
+    let mut pop = vec![0f32; nodes.len()];
+    if !recordings.is_empty() {
+        for (i, (it, n)) in items.iter().zip(nodes).enumerate() {
+            if n.kind != ItemKind::Audio {
+                continue;
+            }
+            let rec = it
+                .provider_ids
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("MusicBrainzRecording"))
+                .and_then(|(_, v)| recordings.get(v.trim().to_lowercase().as_str()));
+            if let Some(&l) = rec {
+                pop[i] = scale(l);
+            }
+        }
+    }
+    (artist_world, pop, artist_pop)
 }
 
 /// Artist name to MusicBrainz artist id, from artist items, tracks and

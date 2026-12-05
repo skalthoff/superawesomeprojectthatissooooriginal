@@ -12,6 +12,7 @@ mod import;
 mod items;
 mod libraries;
 mod library_tasks;
+mod listenbrainz;
 mod lyrics;
 mod music;
 mod name_images;
@@ -47,6 +48,7 @@ pub use import::{ImportedSession, ImportedUser};
 pub use items::{ExtraFilter, Item, ItemQuery, ItemSort, LinkedFilter};
 pub use libraries::{LibraryRecord, ScanStats, library_id_for_name};
 pub use library_tasks::LoudnessTarget;
+pub use listenbrainz::LbKind;
 pub use lyrics::StoredLyrics;
 pub use music::{
     AlbumTrackRow, AlbumUpdate, ArtTarget, Link, LinkType, LyricRow, TagTarget, TrackTagResult,

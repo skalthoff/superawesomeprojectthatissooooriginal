@@ -251,7 +251,8 @@ impl Db {
         let (a, b, c, d): (String, i64, String, String) = sqlx::query_as(
             "SELECT
                 (SELECT COALESCE(MAX(id), 0) FROM play_events)
-                    || ':' || (SELECT COUNT(*) FROM item_features WHERE feature = 'embedding'),
+                    || ':' || (SELECT COUNT(*) FROM item_features WHERE feature = 'embedding')
+                    || ':' || (SELECT COALESCE(MAX(fetched_at), '') FROM lb_fetched),
                 (SELECT COUNT(*) FROM items),
                 (SELECT COALESCE(MAX(updated_at), '') FROM items),
                 -- Weighted by rowid so moving a favourite or rating from one

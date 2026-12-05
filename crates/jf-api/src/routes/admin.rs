@@ -257,6 +257,9 @@ fn default_config() -> Value {
         // jellyfin-rs: daily My Mix / Daily Discovery / New Arrivals
         // playlists for each music listener (personal_mixes task).
         "EnablePersonalMixes": false,
+        // jellyfin-rs: similar artists and worldwide listening from
+        // ListenBrainz, by MusicBrainz id (listenbrainz task).
+        "EnableListenBrainz": false,
     })
 }
 

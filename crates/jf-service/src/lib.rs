@@ -14,10 +14,12 @@
 //!    MusicBrainz and friends for items never looked up, filling only what
 //!    the earlier passes and the Jellyfin import left empty.
 
+mod listenbrainz;
 mod local;
 mod personal_mixes;
 mod recommend;
 
+pub use listenbrainz::{ListenBrainzReport, refresh_listenbrainz};
 pub use personal_mixes::{Listener, PersonalMixReport, refresh_personal_mixes};
 pub use recommend::{RecommendError, Recommender};
 pub mod identify;

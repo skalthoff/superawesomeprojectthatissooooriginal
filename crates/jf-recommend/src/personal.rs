@@ -410,6 +410,9 @@ impl Model {
                 let mut s = 0.45 * as_
                     + 0.35 * dot(&profile, &self.content[c as usize])
                     + 0.1 * self.popularity[c as usize]
+                    // A new artist's best-known songs are the gentlest
+                    // way in: discovery succeeds when nothing is skipped.
+                    + 0.15 * self.world_popularity[c as usize]
                     + SOUND_PROBE_WEIGHT * sound_near.get(&c).copied().unwrap_or(0.0).max(0.0)
                     + 0.3 * rng.next();
                 if n.runtime.is_some_and(|r| r > LONG_TRACK_TICKS) {
