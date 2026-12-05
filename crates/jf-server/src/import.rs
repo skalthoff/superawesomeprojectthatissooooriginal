@@ -133,8 +133,9 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
     }
 
     // Refuse before doing any work if the real database already has users.
+    // A dry run never touches it, so it can run beside a trial database.
     let target = config.database_path();
-    if target.is_file() {
+    if target.is_file() && !args.dry_run {
         let db = Db::open(&target)
             .await
             .with_context(|| format!("opening {}", target.display()))?;
@@ -142,7 +143,8 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
         db.close().await;
         if users > 0 {
             bail!(
-                "{} already has {users} user(s); the import needs a fresh data folder",
+                "{} already has {users} user(s); the import needs a fresh data folder \
+                 (stop the server and move the database aside, or use --dry-run)",
                 target.display()
             );
         }

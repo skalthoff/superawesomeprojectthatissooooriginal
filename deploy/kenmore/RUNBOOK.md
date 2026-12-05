@@ -1,5 +1,20 @@
 # kenmore: trial, changeover and rollback
 
+> **Status: changed over on 5 December 2026** (08:49 to 09:05 UTC, about
+> 16 minutes down, image `sha-5ca93e9`). jellyfin-rs now answers on both old
+> ports, 8096 and 8097, the second one via `compose.override.yml` in the
+> stack dir, so no NPM rule was changed. The old `jellyfin` and
+> `jellyfin-music` containers are stopped with restart set to `no`; keep
+> them until about 19 December, then see *Decommission*. Snapshot:
+> `bulk@pre-jellyfin-rs-20261205-0818`. Config backup:
+> `/mnt/speedy/backups/jellyfin-pre-rs-<STAMP>.tgz`. The agent's report is
+> `CHANGEOVER-REPORT-2026-12-05.md` in the stack dir.
+>
+> Rollback after this point loses everything done on jellyfin-rs since
+> the changeover. To roll back: stop the new server, remove the override,
+> set the old containers' restart policy back and start them (see
+> *Rollback*).
+
 This replaces the two Jellyfin containers on kenmore, `jellyfin`
 (`jellyfin/jellyfin:12`, movies and TV) and `jellyfin-music`
 (`ghcr.io/skalthoff/porcupine`, music), with one `jellyfin-rs` container that
@@ -159,7 +174,8 @@ docker compose run --rm importer import \
   --video /old/jellyfin --music /old/jellyfin-music --prescan
 ```
 
-**T1. Dry-run import against live copies.** The importer copies the DB files
+**T1. Dry-run import against live copies.** A dry run also works beside an
+existing jellyfin-rs database (a trial), which it never touches. The importer copies the DB files
 (and any `-wal`) to a temp dir before reading, so it is safe while the old
 servers run. A dry run writes nothing (and keeps the prescan):
 

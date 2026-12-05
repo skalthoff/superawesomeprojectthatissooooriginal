@@ -43,6 +43,11 @@ pub struct Generator {
     cpu_tonemap: CpuTonemap,
     /// `ionice -c 3 nice -n 19`, as far as this machine has them.
     low_priority: Vec<String>,
+    /// Filesystems (by device id) where saving beside the media failed as
+    /// read-only, e.g. a `:ro` container mount. A library imported with
+    /// "save trickplay with media" then keeps its tiles in the data folder
+    /// without trying (and warning) for every item.
+    read_only_media: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
 }
 
 impl Generator {
@@ -73,7 +78,51 @@ impl Generator {
             render_node,
             cpu_tonemap: hw.toolbox.cpu_tonemap,
             low_priority,
+            read_only_media: std::sync::Arc::default(),
         }
+    }
+
+    /// The filesystem holding a media file's folder.
+    fn media_dev(path: &str) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(Path::new(path).parent()?)
+            .ok()
+            .map(|m| m.dev())
+    }
+
+    /// Whether tiles go beside this item's media: the library asks for it
+    /// and its filesystem hasn't turned out to be read-only.
+    fn beside_media(&self, c: &TrickplayCandidate) -> bool {
+        c.save_with_media
+            && Self::media_dev(&c.path).is_none_or(|d| {
+                !self
+                    .read_only_media
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(&d)
+            })
+    }
+
+    /// Log a failed save beside the media; a read-only filesystem is
+    /// remembered and logged once.
+    fn beside_failed(&self, c: &TrickplayCandidate, dir: &Path, e: &std::io::Error) {
+        let read_only =
+            e.kind() == std::io::ErrorKind::ReadOnlyFilesystem || e.raw_os_error() == Some(30); // EROFS
+        if read_only && let Some(d) = Self::media_dev(&c.path) {
+            let new = self
+                .read_only_media
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(d);
+            if new {
+                tracing::info!(
+                    dir = %dir.display(),
+                    "media is mounted read-only; trickplay for this library stays in the data folder"
+                );
+            }
+            return;
+        }
+        tracing::warn!(dir = %dir.display(), error = %e, "can't save trickplay beside the media; keeping it in the data folder");
     }
 
     #[must_use]
@@ -154,7 +203,8 @@ impl Generator {
                 continue;
             };
             let beside = crate::media_dir(&c.path).join(&name);
-            let (want, other) = if c.save_with_media {
+            let with_media = self.beside_media(c);
+            let (want, other) = if with_media {
                 (&beside, &ours)
             } else {
                 (&ours, &beside)
@@ -167,7 +217,11 @@ impl Generator {
                 // it, or leave it where it is (still served) when the media
                 // is read-only.
                 if let Err(e) = crate::place_set(&from, want).await {
-                    tracing::warn!(from = %from.display(), to = %want.display(), error = %e, "moving trickplay tiles");
+                    if with_media {
+                        self.beside_failed(c, want, &e);
+                    } else {
+                        tracing::warn!(from = %from.display(), to = %want.display(), error = %e, "moving trickplay tiles");
+                    }
                 }
                 return Some((set, from));
             }
@@ -177,10 +231,8 @@ impl Generator {
                 tracing::warn!(from = %from.display(), error = %e, "copying trickplay tiles");
                 continue;
             }
-            if c.save_with_media
-                && let Err(e) = crate::place_set(&ours, &beside).await
-            {
-                tracing::warn!(dir = %beside.display(), error = %e, "can't save trickplay beside the media; keeping it in the data folder");
+            if with_media && let Err(e) = crate::place_set(&ours, &beside).await {
+                self.beside_failed(c, &beside, &e);
             }
             return Some((set, from));
         }
@@ -268,7 +320,7 @@ impl Generator {
             }
             let name = set_name(w, set.tile_width, set.tile_height);
             let ours = item_dir(&self.root, c.id).join(&name);
-            if c.save_with_media {
+            if self.beside_media(c) {
                 let beside = crate::media_dir(&c.path).join(&name);
                 match crate::place_set(&tiles, &beside).await {
                     Ok(()) => {
@@ -276,11 +328,7 @@ impl Generator {
                         let _ = tokio::fs::remove_dir_all(&ours).await;
                         return Ok((set, gpu));
                     }
-                    Err(e) => tracing::warn!(
-                        dir = %beside.display(),
-                        error = %e,
-                        "can't save trickplay beside the media; keeping it in the data folder"
-                    ),
+                    Err(e) => self.beside_failed(c, &beside, &e),
                 }
             }
             crate::place_set(&tiles, &ours)
@@ -630,6 +678,7 @@ mod tests {
             render_node: render.then(|| "/dev/dri/renderD128".into()),
             cpu_tonemap: CpuTonemap::Tonemapx,
             low_priority: Vec::new(),
+            read_only_media: std::sync::Arc::default(),
         }
     }
 
@@ -830,6 +879,32 @@ mod tests {
         assert_eq!(how, Thumbs::Reused(set.clone()));
         assert_eq!(count_jpegs(&beside), n);
         assert!(!set.exists());
+
+        // Once the media's filesystem has turned out read-only, a "save
+        // with media" library keeps its tiles in the data folder and
+        // doesn't try again.
+        let fourth = JfId::new_random();
+        let fourth_old = set_dir(&old, fourth, 320, 2, 2);
+        std::fs::create_dir_all(&fourth_old).unwrap();
+        for f in jpegs(&beside) {
+            std::fs::copy(&f, fourth_old.join(f.file_name().unwrap())).unwrap();
+        }
+        std::fs::remove_dir_all(&beside).unwrap();
+        g2.read_only_media
+            .lock()
+            .unwrap()
+            .insert(Generator::media_dev(&c.path).unwrap());
+        let (_, how) = g2
+            .run(&TrickplayCandidate {
+                id: fourth,
+                save_with_media: true,
+                ..c.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(how, Thumbs::Reused(fourth_old));
+        assert!(!beside.exists());
+        assert_eq!(count_jpegs(&set_dir(&root, fourth, 320, 2, 2)), n);
     }
 
     /// An AVI whose stored stream index points past its streams (as on
