@@ -125,6 +125,18 @@ impl Db {
     /// same service.
     pub async fn save_streaming_account(&self, a: &StreamingAccount) -> Result<()> {
         let ts = now();
+        // A different account on the service: the likes agreed with the
+        // old one mean nothing for it, so start the two-way sync afresh.
+        sqlx::query(
+            "DELETE FROM streaming_favourites WHERE user_id = ?1 AND provider = ?2
+                AND EXISTS (SELECT 1 FROM streaming_accounts WHERE user_id = ?1
+                    AND provider = ?2 AND external_id IS NOT ?3)",
+        )
+        .bind(a.user_id.to_n())
+        .bind(&a.provider)
+        .bind(&a.external_id)
+        .execute(&self.pool)
+        .await?;
         sqlx::query(
             "INSERT INTO streaming_accounts
                 (user_id, provider, external_id, display_name, access_token,
@@ -227,6 +239,11 @@ impl Db {
 
     /// Unlink a service. True when there was a link.
     pub async fn delete_streaming_account(&self, user: JfId, provider: &str) -> Result<bool> {
+        sqlx::query("DELETE FROM streaming_favourites WHERE user_id = ? AND provider = ?")
+            .bind(user.to_n())
+            .bind(provider)
+            .execute(&self.pool)
+            .await?;
         let r = sqlx::query("DELETE FROM streaming_accounts WHERE user_id = ? AND provider = ?")
             .bind(user.to_n())
             .bind(provider)

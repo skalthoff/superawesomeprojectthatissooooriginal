@@ -241,4 +241,34 @@ async fn likes_sync_both_ways() {
         links,
         json!({"spotify": "https://open.spotify.com/album/spAlbum"})
     );
+
+    // Signing in again to the same account keeps the agreed likes; a
+    // different account starts afresh, so nothing reads as an unlike.
+    let account = |ext: Option<&str>| StreamingAccount {
+        user_id: user.id,
+        provider: "spotify".into(),
+        external_id: ext.map(str::to_owned),
+        display_name: None,
+        access_token: "tok".into(),
+        refresh_token: None,
+        expires_at: Utc::now() + Duration::hours(1),
+        scopes: String::new(),
+        linked_at: Utc::now(),
+    };
+    db.save_streaming_account(&account(None)).await.unwrap();
+    assert!(
+        !db.favourite_snapshot(user.id, "spotify")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    db.save_streaming_account(&account(Some("someone-else")))
+        .await
+        .unwrap();
+    assert!(
+        db.favourite_snapshot(user.id, "spotify")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

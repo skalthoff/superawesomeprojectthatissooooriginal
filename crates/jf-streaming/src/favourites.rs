@@ -113,11 +113,15 @@ impl Streaming {
         let liked = self.liked_tracks(user, p).await?;
         let matches = self.match_tracks(p, index, &liked).await?;
         let mut remote: HashMap<JfId, String> = HashMap::new();
+        // Every liked copy of each item (an album and a compilation can
+        // share a recording), so an unfavourite here unlikes them all.
+        let mut copies: HashMap<JfId, Vec<String>> = HashMap::new();
         let mut report = FavouritesReport::default();
         for (t, m) in liked.iter().zip(&matches) {
             match m {
                 Some(m) => {
                     remote.entry(m.item).or_insert_with(|| t.id.clone());
+                    copies.entry(m.item).or_default().push(t.id.clone());
                 }
                 None => report.not_in_library += 1,
             }
@@ -128,7 +132,27 @@ impl Streaming {
             .await?
             .into_iter()
             .collect();
-        let plan = plan(&remote, &local, &snapshot);
+        // A pair agreed last time whose service track is still liked stays
+        // liked, even if it no longer matches (or the catalog hid it).
+        let liked_ids: HashSet<&str> = liked.iter().map(|t| t.id.as_str()).collect();
+        for (item, ext) in &snapshot {
+            if !remote.contains_key(item) && liked_ids.contains(ext.as_str()) {
+                remote.insert(*item, ext.clone());
+                copies.entry(*item).or_default().push(ext.clone());
+            }
+        }
+        let mut plan = plan(&remote, &local, &snapshot);
+        let by_ext: HashMap<&str, JfId> = remote.iter().map(|(i, e)| (e.as_str(), *i)).collect();
+        let mut all_unlikes: Vec<String> = Vec::new();
+        for ext in &plan.unlike_there {
+            match by_ext.get(ext.as_str()).and_then(|i| copies.get(i)) {
+                Some(c) => all_unlikes.extend(c.iter().cloned()),
+                None => all_unlikes.push(ext.clone()),
+            }
+        }
+        all_unlikes.sort_unstable();
+        all_unlikes.dedup();
+        plan.unlike_there = all_unlikes;
         report.removals_held = plan.removals_held;
         if plan.removals_held {
             tracing::warn!(provider = %p, user = %user, "favourites sync held back removals");
