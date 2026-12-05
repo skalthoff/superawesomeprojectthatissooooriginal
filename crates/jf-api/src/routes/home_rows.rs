@@ -50,13 +50,40 @@ pub(crate) async fn enabled(state: &AppState) -> bool {
         .unwrap_or(true)
 }
 
-/// Where `t` falls in the user's week, in the server's local time (the
-/// container's `TZ`).
-fn slot(t: DateTime<Utc>) -> Slot {
-    let l = t.with_timezone(&Local);
+/// Server configuration key naming the time zone habits are read in (an
+/// IANA name such as `America/Los_Angeles`). Unset: the container's `TZ`.
+pub(crate) const TZ_SETTING: &str = "HomeRowsTimeZone";
+
+/// Where `t` falls in the user's week, in `tz` or else the server's local
+/// time.
+fn slot(t: DateTime<Utc>, tz: Option<chrono_tz::Tz>) -> Slot {
+    let (weekday, hour, minute) = match tz {
+        Some(z) => {
+            let l = t.with_timezone(&z);
+            (l.weekday(), l.hour(), l.minute())
+        }
+        None => {
+            let l = t.with_timezone(&Local);
+            (l.weekday(), l.hour(), l.minute())
+        }
+    };
     Slot {
-        weekend: l.weekday().number_from_monday() >= 6,
-        minute: u16::try_from(l.hour() * 60 + l.minute()).unwrap_or(0),
+        weekend: weekday.number_from_monday() >= 6,
+        minute: u16::try_from(hour * 60 + minute).unwrap_or(0),
+    }
+}
+
+async fn time_zone(state: &AppState) -> Option<chrono_tz::Tz> {
+    let doc = state.db.config_document("server").await.ok().flatten()?;
+    let name = doc.get(TZ_SETTING)?.as_str()?.trim();
+    match name.parse() {
+        Ok(z) => Some(z),
+        Err(_) => {
+            if !name.is_empty() {
+                tracing::warn!(name, "unknown {TZ_SETTING}; using the server's time zone");
+            }
+            None
+        }
     }
 }
 
@@ -73,6 +100,7 @@ pub(crate) struct Ctx {
     user: JfId,
     habits: Habits,
     now: DateTime<Utc>,
+    tz: Option<chrono_tz::Tz>,
     model: Option<Arc<Model>>,
     params: HomeParams,
 }
@@ -80,6 +108,7 @@ pub(crate) struct Ctx {
 impl Ctx {
     pub(crate) async fn load(state: &AppState, user: JfId) -> ApiResult<Self> {
         let now = Utc::now();
+        let tz = time_zone(state).await;
         let rows = state
             .db
             .watch_history(user, now - chrono::Duration::days(HISTORY_DAYS))
@@ -90,7 +119,7 @@ impl Ctx {
                     item: r.item,
                     group: group(r.series, r.is_movie),
                     at: r.at,
-                    slot: slot(r.at),
+                    slot: slot(r.at, tz),
                 })
                 .collect(),
         );
@@ -98,6 +127,7 @@ impl Ctx {
             user,
             habits,
             now,
+            tz,
             // Never wait for a model build on the home screen.
             model: state.recommender.built(),
             params: HomeParams::default(),
@@ -143,7 +173,7 @@ impl Ctx {
             &self.habits,
             self.taste(),
             self.now,
-            slot(self.now),
+            slot(self.now, self.tz),
             &self.params,
         ))
     }
@@ -187,7 +217,7 @@ impl Ctx {
             &self.habits,
             self.taste(),
             self.now,
-            slot(self.now),
+            slot(self.now, self.tz),
             &self.params,
         ))
     }

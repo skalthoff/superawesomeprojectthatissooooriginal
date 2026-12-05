@@ -2152,6 +2152,18 @@ async fn home_rows_decay_dedupe_and_explain() {
             .contains("no episode watched")
     );
 
+    // A configured time zone for habits: same rows.
+    let (st, _) = h
+        .call(
+            "POST",
+            "/System/Configuration",
+            Some(json!({"HomeRowsTimeZone": "America/Los_Angeles"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let resume = h.get("/UserItems/Resume?MediaTypes=Video&Limit=12").await;
+    assert_eq!(resume["TotalRecordCount"], 2, "{resume}");
+
     // Switched off: upstream's lists, most recent first.
     let (st, _) = h
         .call(
@@ -2165,4 +2177,49 @@ async fn home_rows_decay_dedupe_and_explain() {
     assert_eq!(resume["TotalRecordCount"], 4, "{resume}");
     let next = h.get("/Shows/NextUp?Limit=24&EnableResumable=false").await;
     assert_eq!(next["TotalRecordCount"], 1, "{next}");
+}
+
+/// macOS `._` stubs and sample files next to a movie (as on kenmore) are
+/// not offered as other versions of it.
+#[tokio::test]
+async fn stubs_and_samples_are_not_versions() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    let baby = "movies/Baby.Driver.2017.1080p.BluRay.x265.HEVC-PSA";
+    for f in [
+        "movies/Contact (1997) [1080p]/Contact (1997) [1080p].mp4".to_owned(),
+        "movies/Contact (1997) [1080p]/._Contact (1997) [1080p].mp4".to_owned(),
+        format!("{baby}/Baby.Driver.2017.1080p.BluRay.x265.HEVC-PSA.mkv"),
+        format!("{baby}/Baby.Driver.2017.1080p.BluRay.x265.HEVC-PSA.sample.mkv"),
+        format!("{baby}/Baby.Driver.2017.1080p.BluRay.x265.HEVC-PSA-sample.mkv"),
+        format!("{baby}/sample.mkv"),
+        format!("{baby}/._Baby.Driver.2017.1080p.BluRay.x265.HEVC-PSA.mkv"),
+    ] {
+        touch(m, &f);
+    }
+    let h = Harness::new().await;
+    let lib = h
+        .state
+        .db
+        .create_library(
+            "Movies",
+            Some("movies"),
+            &[m.join("movies").to_string_lossy().into_owned()],
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    h.state.refresher.refresh_library(lib.id).await.unwrap();
+    let list = h
+        .get("/Items?Recursive=true&IncludeItemTypes=Movie&Fields=MediaSources,MediaSourceCount")
+        .await;
+    let items = list["Items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{list}");
+    for item in items {
+        let sources = item["MediaSources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1, "{item}");
+        let path = sources[0]["Path"].as_str().unwrap();
+        assert!(!path.contains("/._") && !path.contains("sample"), "{path}");
+        assert!(item.get("MediaSourceCount").is_none(), "{item}");
+    }
 }

@@ -624,13 +624,17 @@ pub enum FileContainer {
     Mp4,
     /// Matroska: keeps text and bitmap subtitles.
     Mkv,
+    /// Fragmented MP4: written front to back, never revisited, so it can
+    /// be sent while it is being made (iPhone downloads). Players read
+    /// it like any MP4.
+    Fmp4,
 }
 
 impl FileContainer {
     #[must_use]
     pub fn extension(self) -> &'static str {
         match self {
-            Self::Mp4 => "mp4",
+            Self::Mp4 | Self::Fmp4 => "mp4",
             Self::Mkv => "mkv",
         }
     }
@@ -651,7 +655,7 @@ pub fn build_file(
 ) -> Vec<OsString> {
     let subs: &[i32] = match container {
         FileContainer::Mkv => subtitles,
-        FileContainer::Mp4 => &[],
+        FileContainer::Mp4 | FileContainer::Fmp4 => &[],
     };
     let (mut a, _) = head(spec, tier, tb, 0, Some(subs));
     // A file is not played as it arrives, so the rate can swing more
@@ -671,6 +675,17 @@ pub fn build_file(
     );
     match container {
         FileContainer::Mp4 => push(&mut a, &["-f", "mp4", "-movflags", "+faststart"]),
+        // A fragment per keyframe; the empty `moov` up front never needs
+        // rewriting.
+        FileContainer::Fmp4 => push(
+            &mut a,
+            &[
+                "-f",
+                "mp4",
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+            ],
+        ),
         // Room for the seek index at the front, so a player can seek
         // without reading to the end first.
         FileContainer::Mkv => push(

@@ -114,10 +114,22 @@ async fn playback_info(
         .as_deref()
         .is_some_and(|d| d.to_ascii_lowercase().contains("firefox"));
     crate::policy::limit_video_playback(&auth, &mut ask.request);
+    let client = crate::downloads::client_of(&auth);
     if !is_audio && let Some(p) = &ask.profile {
         // What this phone plays, for its downloads later.
-        s.downloads.remember(&crate::downloads::client_of(&auth), p);
+        s.downloads.remember(&client, p);
     }
+    // The iPhone app asking how to download: what it would get.
+    let iphone = match &ask.profile {
+        Some(p)
+            if !is_audio
+                && s.downloads.enabled()
+                && crate::downloads::is_iphone_download(&client, p) =>
+        {
+            crate::downloads::device_from(p, true)
+        }
+        _ => None,
+    };
     for src in &mut sources {
         let sid = src["Id"].as_str().unwrap_or_default().to_owned();
         let container = src["Container"].as_str().unwrap_or("mkv").to_owned();
@@ -127,6 +139,19 @@ async fn playback_info(
         )
         .into();
         if is_audio {
+            let info = crate::item_dto::media_info(&item).unwrap_or_default();
+            if let Some(url) = audio_transcode_url(&auth, &info, &ask, &sid, &token, &play_session)
+            {
+                src["SupportsDirectPlay"] = false.into();
+                src["SupportsDirectStream"] = false.into();
+                src["SupportsTranscoding"] = true.into();
+                src["TranscodingUrl"] = url.into();
+                src["TranscodingSubProtocol"] = "http".into();
+                src["TranscodingContainer"] = audio_transcoding_profile(&ask)
+                    .map_or("mp3", |t| t.container.as_str())
+                    .to_owned()
+                    .into();
+            }
             continue;
         }
         // Direct play, remux or transcode, from the client's profile.
@@ -195,11 +220,11 @@ async fn playback_info(
             .into();
         }
         let mut plan = None;
-        if let Some((source_id, m, path)) = info
+        if let Some((source_id, m, path)) = &info
             && m.streams.iter().any(|st| st.kind == "Video")
         {
-            let remuxable = match &path {
-                Some(p) => crate::routes::hls::keyframes(&s, std::path::Path::new(p), &m)
+            let remuxable = match path {
+                Some(p) => crate::routes::hls::keyframes(&s, std::path::Path::new(p), m)
                     .await
                     .is_some(),
                 None => false,
@@ -207,13 +232,56 @@ async fn playback_info(
             plan = Some(crate::routes::hls::plan_source(
                 &s,
                 &ask,
-                &m,
-                source_id,
+                m,
+                *source_id,
                 &token,
                 &play_session,
                 auth.client.device_id.as_deref(),
                 remuxable,
             ));
+        }
+        // An iPhone download: the small copy, as one file. It downloads
+        // the `TranscodingUrl` as it is (an HLS playlist would be saved as
+        // the film), so this is the only transcode it can be given.
+        if let Some(dev) = iphone
+            && let Some((_, m, Some(path))) = &info
+        {
+            let force = plan.as_ref().is_some_and(|p| p.transcoding_url.is_some());
+            if s.downloads
+                .copy_for(std::path::Path::new(path), m, dev, force)
+                .await
+                .is_some()
+            {
+                src["SupportsDirectPlay"] = false.into();
+                src["SupportsDirectStream"] = false.into();
+                src["SupportsTranscoding"] = true.into();
+                src["TranscodingUrl"] = format!(
+                    "/Videos/{sid}/copy.mp4?MediaSourceId={sid}&Av1={}&Hevc={}&Force={force}&api_key={token}",
+                    dev.av1, dev.hevc
+                )
+                .into();
+                src["TranscodingSubProtocol"] = "http".into();
+                src["TranscodingContainer"] = "mp4".into();
+                src["TranscodeReasons"] = json!(["ContainerBitrateExceedsLimit"]);
+                crate::routes::subtitles::set_delivery(
+                    src,
+                    id,
+                    &token,
+                    &profiles,
+                    jf_subtitles::delivery::PlayMethod::Transcode,
+                    Some("mp4"),
+                    false,
+                );
+                continue;
+            }
+            if force {
+                // No copy to give: the app falls back to the plain file.
+                src["SupportsTranscoding"] = false.into();
+                if let Some(o) = src.as_object_mut() {
+                    o.remove("TranscodingUrl");
+                }
+                plan = None;
+            }
         }
         let (method, out_container, hls) = match &plan {
             Some(p) if p.transcoding_url.is_some() => {
@@ -443,6 +511,9 @@ async fn video_file(
     q: Q,
     req: Request,
 ) -> ApiResult<Response> {
+    if file == "copy.mp4" {
+        return iphone_copy(&s, &auth, id, &q, req).await;
+    }
     if !(file == "stream" || file.starts_with("stream.")) {
         return Err(ApiError::NotFound);
     }
@@ -485,6 +556,75 @@ async fn download(
     serve_file(path, req, true).await
 }
 
+/// The iPhone app downloading the `TranscodingUrl` that `PlaybackInfo`
+/// gave it: the small copy, sent as it is made when it isn't ready (see
+/// `crate::downloads`), or the original if no copy can be made.
+async fn iphone_copy(
+    s: &AppState,
+    auth: &Authed,
+    id: JfId,
+    q: &Q,
+    req: Request,
+) -> ApiResult<Response> {
+    crate::policy::require_download(auth)?;
+    let v = viewer(auth, None)?;
+    let (item, path) = source(s, &v, id, q).await?;
+    let dev = jf_transcode::copies::Device {
+        av1: q.bool("Av1") == Some(true),
+        hevc: q.bool("Hevc") != Some(false),
+        apple: true,
+    };
+    let live = match crate::item_dto::media_info(&item) {
+        Some(info) if item.kind.media_type() == Some("Video") => {
+            s.downloads
+                .live(&path, &info, dev, q.bool("Force") == Some(true))
+                .await
+        }
+        _ => None,
+    };
+    let stem = path
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download")
+        .replace('"', "");
+    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{stem}.mp4\""));
+    match live {
+        None => serve_file(path, req, true).await,
+        Some(crate::downloads::Live::Ready(copy)) => {
+            let mut resp = serve_file(copy, req, true).await?;
+            if let Ok(d) = disposition {
+                resp.headers_mut().insert(header::CONTENT_DISPOSITION, d);
+            }
+            Ok(resp)
+        }
+        Some(crate::downloads::Live::Making(out)) => {
+            use futures_util::StreamExt;
+            let rx = s.downloads.stream(out);
+            // Fused: the compression layer can poll again after the end.
+            let body = Body::from_stream(
+                futures_util::stream::unfold(rx, |mut rx| async move {
+                    rx.recv().await.map(|chunk| (chunk, rx))
+                })
+                .fuse(),
+            );
+            let mut resp = Response::new(body);
+            let h = resp.headers_mut();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+            // Byte ranges once the copy is finished.
+            h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("none"));
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            h.insert(
+                header::CONTENT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+            if let Ok(d) = disposition {
+                h.insert(header::CONTENT_DISPOSITION, d);
+            }
+            Ok(resp)
+        }
+    }
+}
+
 /// The playback user's "Max resolution" (Dashboard, Streaming
 /// resolution): the user named by `UserId` (API keys have no user of
 /// their own), else the caller.
@@ -504,4 +644,120 @@ async fn max_streaming_height(
         .and_then(Value::as_i64)
         .and_then(|h| i32::try_from(h).ok())
         .filter(|h| *h > 0))
+}
+
+/// The client's first audio transcoding profile.
+fn audio_transcoding_profile(
+    ask: &crate::routes::hls::PlaybackAsk,
+) -> Option<&jf_transcode::profile::TranscodingProfile> {
+    ask.profile.as_ref()?.transcoding_profiles.iter().find(|t| {
+        t.kind.eq_ignore_ascii_case("audio")
+            && !t.container.is_empty()
+            && !t.protocol.eq_ignore_ascii_case("hls")
+    })
+}
+
+/// For music: when the client's profile can't take the track as it is
+/// (format, `MaxStreamingBitrate`, or direct play switched off), the
+/// `/Audio/{id}/universal` URL that transcodes it to the client's
+/// transcoding profile, as upstream's `TranscodingUrl`. `None` plays the
+/// file directly.
+fn audio_transcode_url(
+    auth: &Authed,
+    info: &jf_core::media::MediaInfo,
+    ask: &crate::routes::hls::PlaybackAsk,
+    sid: &str,
+    token: &str,
+    play_session: &str,
+) -> Option<String> {
+    let profile = ask.profile.as_ref()?;
+    let target = audio_transcoding_profile(ask)?;
+    if !ask.request.enable_transcoding || !crate::policy::may_transcode_audio(auth) {
+        return None;
+    }
+    // One `container|codec` per pair, as `universal` takes them.
+    let mut containers = Vec::new();
+    for d in profile
+        .direct_play_profiles
+        .iter()
+        .filter(|d| d.kind.is_empty() || d.kind.eq_ignore_ascii_case("audio"))
+    {
+        let codecs: Vec<&str> = d
+            .audio_codec
+            .split(',')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .collect();
+        for c in d
+            .container
+            .split(',')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            if codecs.is_empty() {
+                containers.push(c.to_owned());
+            } else {
+                containers.extend(codecs.iter().map(|k| format!("{c}|{k}")));
+            }
+        }
+    }
+    // The streaming limit decides direct play; the music transcoding
+    // bitrate only sets the encode's.
+    let max_bitrate = ask
+        .request
+        .max_streaming_bitrate
+        .or(profile.max_streaming_bitrate);
+    let encode_bitrate = profile
+        .music_streaming_transcoding_bitrate
+        .filter(|b| *b > 0);
+    let codec = if target.audio_codec.is_empty() {
+        target.container.clone()
+    } else {
+        target
+            .audio_codec
+            .split(',')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    let universal = jf_transcode::audio::UniversalAsk {
+        containers: containers.clone(),
+        audio_codec: Some(codec.clone()),
+        transcoding_container: Some(target.container.clone()),
+        max_streaming_bitrate: max_bitrate,
+        audio_bitrate: encode_bitrate,
+        max_channels: ask.request.max_audio_channels,
+        ..Default::default()
+    };
+    let direct_ok = ask.request.enable_direct_play || ask.request.enable_direct_stream;
+    if direct_ok && universal.direct_play_blocker(info).is_none() {
+        return None;
+    }
+    let mut url = format!(
+        "/Audio/{sid}/universal?MediaSourceId={sid}&PlaySessionId={play_session}&api_key={token}\
+         &TranscodingContainer={}&AudioCodec={}&TranscodingProtocol=http",
+        target.container, codec
+    );
+    if !containers.is_empty() && direct_ok {
+        url.push_str("&Container=");
+        url.push_str(&containers.join(","));
+    }
+    if let Some(device) = auth.client.device_id.as_deref() {
+        url.push_str("&DeviceId=");
+        url.push_str(&device.replace(['&', '#', ' '], "_"));
+    }
+    if let Some(b) = max_bitrate {
+        url.push_str(&format!("&MaxStreamingBitrate={b}"));
+    }
+    if let Some(b) = encode_bitrate {
+        url.push_str(&format!("&AudioBitRate={b}"));
+    }
+    if let Some(c) = ask.request.max_audio_channels {
+        url.push_str(&format!("&MaxAudioChannels={c}"));
+    }
+    if let Some(t) = ask.start_ticks.filter(|t| *t > 0) {
+        url.push_str(&format!("&StartTimeTicks={t}"));
+    }
+    Some(url)
 }
