@@ -34,7 +34,7 @@ use jf_core::config::Downloads as Config;
 use jf_core::media::MediaInfo;
 use jf_transcode::DeviceProfile;
 use jf_transcode::command::EncodeSpec;
-use jf_transcode::copies::{self, Device, Settings, Target};
+use jf_transcode::copies::{self, Device, Picks, Settings, Target};
 use jf_transcode::types::VideoCodec;
 
 use crate::auth::ClientInfo;
@@ -226,7 +226,7 @@ impl Downloads {
         if target.estimated_size(duration) > self.budget() {
             return Answer::Original;
         }
-        let Some(out) = self.path_for(input, &target).await else {
+        let Some(out) = self.path_for(input, &target, "").await else {
             return Answer::Original;
         };
         if tokio::fs::try_exists(&out).await.unwrap_or(false) {
@@ -270,16 +270,17 @@ impl Downloads {
         }
     }
 
-    /// The copy an iPhone would download of `input`, and where it lives:
-    /// `None` when the original is about as small (unless `force`: the
-    /// phone can't play the original), too big for the cache, or the copy
-    /// failed lately.
+    /// The copy an iPhone would download of `input`, with the tracks it
+    /// picked, and where it lives: `None` when the original is about as
+    /// small (unless `force`: the phone can't play the original), too big
+    /// for the cache, or the copy failed lately.
     pub async fn copy_for(
         &self,
         input: &Path,
         info: &MediaInfo,
         dev: Device,
         force: bool,
+        picks: &Picks,
     ) -> Option<(Target, PathBuf)> {
         if !self.enabled() {
             return None;
@@ -295,7 +296,7 @@ impl Downloads {
         if target.estimated_size(duration) > self.budget() {
             return None;
         }
-        let out = self.path_for(input, &target).await?;
+        let out = self.path_for(input, &target, &picks.key()).await?;
         let failed = matches!(
             self.inner.state.lock().unwrap().jobs.get(&out),
             Some(Job { status: Status::Failed(at), .. }) if at.elapsed() < FAILED_FOR
@@ -314,8 +315,9 @@ impl Downloads {
         info: &MediaInfo,
         dev: Device,
         force: bool,
+        picks: &Picks,
     ) -> Option<Live> {
-        let (target, out) = self.copy_for(input, info, dev, force).await?;
+        let (target, out) = self.copy_for(input, info, dev, force, picks).await?;
         if tokio::fs::try_exists(&out).await.unwrap_or(false) {
             jf_transcode::cache::touch(&out);
             return Some(Live::Ready(out));
@@ -335,7 +337,7 @@ impl Downloads {
                 st.jobs.insert(
                     out.clone(),
                     Job {
-                        spec: copies::encode_spec(input.to_owned(), info, &target),
+                        spec: copies::encode_spec_with(input.to_owned(), info, &target, picks),
                         subtitles: copies::subtitle_indexes(info),
                         target,
                         duration,
@@ -390,9 +392,15 @@ impl Downloads {
             match self.progress_of(&out) {
                 Making::Done => match tokio::fs::File::open(&out).await {
                     Ok(f) => break (f, true),
-                    Err(_) => return,
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        return;
+                    }
                 },
-                Making::Failed => return,
+                Making::Failed => {
+                    let _ = tx.send(Err(failed())).await;
+                    return;
+                }
                 Making::Busy => {
                     if std::fs::metadata(&part).is_ok_and(|m| m.len() > 0)
                         && let Ok(f) = tokio::fs::File::open(&part).await
@@ -409,7 +417,10 @@ impl Downloads {
                         b.extend_from_slice(b"free");
                         b
                     }
-                    Some(0) => return,
+                    Some(0) => {
+                        let _ = tx.send(Err(failed())).await;
+                        return;
+                    }
                     Some(n) => {
                         owed = Some(n - 1);
                         vec![0]
@@ -457,8 +468,38 @@ impl Downloads {
             }
             match self.progress_of(&out) {
                 // Written and closed: whatever is left, then the end.
-                Making::Done => finished = true,
-                Making::Failed => return,
+                Making::Done => {
+                    // The finished file must be the one being sent: an
+                    // encoder that failed and was replaced left this one
+                    // cut short.
+                    let done = std::fs::metadata(&out).ok().map(|m| {
+                        use std::os::unix::fs::MetadataExt;
+                        m.ino()
+                    });
+                    if done != ino {
+                        if sent > 0 {
+                            let _ = tx.send(Err(failed())).await;
+                            return;
+                        }
+                        match tokio::fs::File::open(&out).await {
+                            Ok(f) => {
+                                file = f;
+                                ino = inode(&file).await;
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Err(e)).await;
+                                return;
+                            }
+                        }
+                    }
+                    finished = true;
+                }
+                // A cut-off film must not look like a finished download:
+                // end the body with an error.
+                Making::Failed => {
+                    let _ = tx.send(Err(failed())).await;
+                    return;
+                }
                 Making::Busy => {
                     // Started again on another encoder: a new file.
                     let now = std::fs::metadata(&part).ok().map(|m| {
@@ -467,6 +508,7 @@ impl Downloads {
                     });
                     if now.is_some() && now != ino {
                         if sent > 0 {
+                            let _ = tx.send(Err(failed())).await;
                             return;
                         }
                         match tokio::fs::File::open(&part).await {
@@ -474,7 +516,10 @@ impl Downloads {
                                 file = f;
                                 ino = inode(&file).await;
                             }
-                            Err(_) => return,
+                            Err(e) => {
+                                let _ = tx.send(Err(e)).await;
+                                return;
+                            }
                         }
                     }
                     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -484,21 +529,28 @@ impl Downloads {
     }
 
     /// Where the copy `t` of `input` lives: named by the file (path, size,
-    /// modification time) and the copy's settings, so a replaced file gets
-    /// a new copy.
-    async fn path_for(&self, input: &Path, t: &Target) -> Option<PathBuf> {
+    /// modification time), the copy's settings and the tracks picked
+    /// (`picks`, empty for the defaults), so a replaced file gets a new
+    /// copy.
+    async fn path_for(&self, input: &Path, t: &Target, picks: &str) -> Option<PathBuf> {
         let meta = tokio::fs::metadata(input).await.ok()?;
         let mtime = meta
             .modified()
             .ok()
             .and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs());
-        let key = jf_transcode::cache::key(&[
-            &input.to_string_lossy(),
-            &meta.len().to_string(),
-            &mtime.to_string(),
-            &t.name(),
-        ]);
+        let (path, len, mtime, name) = (
+            input.to_string_lossy(),
+            meta.len().to_string(),
+            mtime.to_string(),
+            t.name(),
+        );
+        let mut parts: Vec<&str> = vec![&path, &len, &mtime, &name];
+        // Default tracks keep the names copies had before picks existed.
+        if !picks.is_empty() {
+            parts.push(picks);
+        }
+        let key = jf_transcode::cache::key(&parts);
         Some(
             self.inner
                 .dir
@@ -595,6 +647,10 @@ fn begin(st: &mut State, out: &Path) -> Option<(EncodeSpec, Target, Vec<i32>)> {
         started: Instant::now(),
     };
     Some((j.spec.clone(), j.target, j.subtitles.clone()))
+}
+
+fn failed() -> std::io::Error {
+    std::io::Error::other("the download copy could not be made")
 }
 
 async fn inode(f: &tokio::fs::File) -> Option<u64> {
