@@ -101,6 +101,37 @@ fn first_mbid(tag: &Tag, key: ItemKey) -> Option<String> {
     (!first.is_empty()).then(|| first.to_owned())
 }
 
+/// An ISRC in its canonical 12-character form (`USRC17607839`), from a
+/// tag that may hold hyphens, spaces, lower case or several values.
+pub fn isrc(raw: &str) -> Option<String> {
+    raw.split(['\0', ';', '/', ','])
+        .map(|v| {
+            v.chars()
+                .filter(|c| !matches!(c, '-' | ' ' | '_'))
+                .collect::<String>()
+                .to_ascii_uppercase()
+        })
+        .find(|v| {
+            let b = v.as_bytes();
+            b.len() == 12
+                && b[..2].iter().all(u8::is_ascii_uppercase)
+                && b[2..5].iter().all(u8::is_ascii_alphanumeric)
+                && b[5..].iter().all(u8::is_ascii_digit)
+        })
+}
+
+/// A UPC/EAN barcode as 8 to 14 digits, from a tag that may hold spaces
+/// or hyphens. Anything else (catalogue numbers, "none") is dropped.
+pub fn barcode(raw: &str) -> Option<String> {
+    raw.split(['\0', ';', '/', ','])
+        .map(|v| {
+            v.chars()
+                .filter(|c| !matches!(c, '-' | ' '))
+                .collect::<String>()
+        })
+        .find(|v| (8..=14).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn from_tag(tag: &Tag, opts: &TagOptions) -> AudioTags {
     let names = |preferred: ItemKey, standard: ItemKey| -> Vec<String> {
         let mut v = Vec::new();
@@ -148,6 +179,12 @@ fn from_tag(tag: &Tag, opts: &TagOptions) -> AudioTags {
         if let Some(id) = first_mbid(tag, key) {
             provider_ids.push((name, id));
         }
+    }
+    if let Some(isrc) = tag.get_strings(ItemKey::Isrc).find_map(isrc) {
+        provider_ids.push(("Isrc", isrc));
+    }
+    if let Some(code) = tag.get_strings(ItemKey::Barcode).find_map(barcode) {
+        provider_ids.push(("Barcode", code));
     }
 
     let normalization_gain = tag

@@ -193,12 +193,16 @@ async fn write_links(tx: &mut Tx<'_>, id: &str, links: &[Link], ts: &str) -> Res
     Ok(())
 }
 
-/// Replace the MusicBrainz ids of an item, leaving other providers.
+/// Replace the tag-owned ids of an item (MusicBrainz, ISRC, barcode),
+/// leaving other providers.
 async fn write_musicbrainz_ids(tx: &mut Tx<'_>, id: &str, ids: &[(String, String)]) -> Result<()> {
-    sqlx::query("DELETE FROM item_external_ids WHERE item_id = ? AND provider LIKE 'MusicBrainz%'")
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
+    sqlx::query(
+        "DELETE FROM item_external_ids WHERE item_id = ?
+           AND (provider LIKE 'MusicBrainz%' OR provider IN ('Isrc', 'Barcode'))",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
     for (provider, value) in ids {
         sqlx::query(
             "INSERT INTO item_external_ids (item_id, provider, value) VALUES (?, ?, ?)
@@ -213,6 +217,12 @@ async fn write_musicbrainz_ids(tx: &mut Tx<'_>, id: &str, ids: &[(String, String
     Ok(())
 }
 
+/// Provider ids that come from a track's own tags and are replaced on
+/// every tag read: MusicBrainz ids, the ISRC and the release barcode.
+fn is_tag_provider(provider: &str) -> bool {
+    provider.starts_with("MusicBrainz") || provider == "Isrc" || provider == "Barcode"
+}
+
 fn merge_provider_ids(
     meta: &mut serde_json::Map<String, serde_json::Value>,
     ids: &[(String, String)],
@@ -221,7 +231,7 @@ fn merge_provider_ids(
         .entry("ProviderIds")
         .or_insert_with(|| serde_json::json!({}));
     if let Some(obj) = obj.as_object_mut() {
-        obj.retain(|k, _| !k.starts_with("MusicBrainz"));
+        obj.retain(|k, _| !is_tag_provider(k));
         for (k, v) in ids {
             obj.insert(k.clone(), v.clone().into());
         }
