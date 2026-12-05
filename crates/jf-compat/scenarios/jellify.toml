@@ -78,6 +78,8 @@ req = "GET /Items?includeItemTypes=Audio&parentId=${library}&userId=${user_id}&r
 [[step]]
 name = "library: genres"
 req = "GET /Genres?parentId=${library}&userId=${user_id}&sortBy=SortName&sortOrder=Ascending&fields=PrimaryImageAspectRatio,ItemCounts&startIndex=0&limit=100"
+why = "real Jellyfin creates genre items near the end of a scan"
+retry_secs = 60
 expect = { min_items = { Items = 1 } }
 
 [[step]]
