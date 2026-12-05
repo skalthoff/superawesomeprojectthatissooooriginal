@@ -1,0 +1,85 @@
+# Jellyfin Media Player 1.12 (Mac desktop): jellyfin-web in a Qt shell that
+# plays everything through mpv, so its device profile direct-plays any
+# container and asks for subtitles embedded.
+client = "jmp"
+title = "Play a movie (embedded subtitles), an episode and a song in mpv"
+source = "jellyfin-media-player v1.12.0: native/nativeshell.js getDeviceProfile (default settings); jellyfin-web 12.4 playbackmanager"
+identity = 'MediaBrowser Client="Jellyfin Media Player", Device="MacBook Pro", DeviceId="am1wLWNvbXBhdA", Version="1.12.0"'
+
+[[step]]
+req = "POST /Users/AuthenticateByName"
+json = { Username = "${user}", Pw = "${password}" }
+save = { token = "AccessToken", user_id = "User.Id" }
+
+[[step]]
+name = "capabilities"
+req = "POST /Sessions/Capabilities/Full"
+json = { PlayableMediaTypes = ["Audio", "Video"], SupportedCommands = ["Play", "Playstate", "SetSubtitleStreamIndex", "SetAudioStreamIndex", "DisplayMessage"], SupportsMediaControl = true, DeviceProfile = { Name = "Jellyfin Media Player", MaxStaticBitrate = 1000000000, MusicStreamingTranscodingBitrate = 1280000, TimelineOffsetSeconds = 5, DirectPlayProfiles = [{ Type = "Audio" }, { Type = "Photo" }, { Type = "Video" }], TranscodingProfiles = [{ Type = "Audio" }, { Container = "ts", Type = "Video", Protocol = "hls", AudioCodec = "aac,mp3,ac3,opus,vorbis", VideoCodec = "h264,mpeg4,mpeg2video", MaxAudioChannels = "6" }, { Container = "jpeg", Type = "Photo" }], ResponseProfiles = [], ContainerProfiles = [], CodecProfiles = [], SubtitleProfiles = [{ Format = "srt", Method = "External" }, { Format = "srt", Method = "Embed" }, { Format = "ass", Method = "External" }, { Format = "ass", Method = "Embed" }, { Format = "subrip", Method = "Embed" }, { Format = "pgssub", Method = "Embed" }] } }
+expect = { status = 204 }
+
+[[step]]
+name = "movie playback info"
+req = "POST /Items/${movie_id}/PlaybackInfo?UserId=${user_id}&StartTimeTicks=0&IsPlayback=true&AutoOpenLiveStream=true&MaxStreamingBitrate=1000000000"
+save = { play_session = "PlaySessionId", source_id = "MediaSources.0.Id" }
+expect = { equals = { "MediaSources.0.SupportsDirectPlay" = true, "MediaSources.0.MediaStreams[Type=Subtitle].DeliveryMethod" = "Embed" } }
+
+[step.json]
+DeviceProfile = { Name = "Jellyfin Media Player", MaxStaticBitrate = 1000000000, MusicStreamingTranscodingBitrate = 1280000, TimelineOffsetSeconds = 5, DirectPlayProfiles = [{ Type = "Audio" }, { Type = "Photo" }, { Type = "Video" }], TranscodingProfiles = [{ Type = "Audio" }, { Container = "ts", Type = "Video", Protocol = "hls", AudioCodec = "aac,mp3,ac3,opus,vorbis", VideoCodec = "h264,mpeg4,mpeg2video", MaxAudioChannels = "6" }, { Container = "jpeg", Type = "Photo" }], ResponseProfiles = [], ContainerProfiles = [], CodecProfiles = [], SubtitleProfiles = [{ Format = "srt", Method = "External" }, { Format = "srt", Method = "Embed" }, { Format = "ass", Method = "External" }, { Format = "ass", Method = "Embed" }, { Format = "subrip", Method = "Embed" }, { Format = "pgssub", Method = "Embed" }] }
+
+[[step]]
+name = "movie stream"
+req = "GET /Videos/${movie_id}/stream?Static=true&mediaSourceId=${source_id}&deviceId=am1wLWNvbXBhdA&ApiKey=${token}"
+why = "mpv opens the static URL and seeks with ranges"
+headers = { Range = "bytes=0-" }
+expect = { content_type = "video/", min_bytes = 1000 }
+
+[[step]]
+name = "report start"
+req = "POST /Sessions/Playing"
+json = { ItemId = "${movie_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 0, IsPaused = false, CanSeek = true, PlayMethod = "DirectPlay", AudioStreamIndex = 1, SubtitleStreamIndex = 2 }
+
+[[step]]
+name = "report progress"
+req = "POST /Sessions/Playing/Progress"
+json = { ItemId = "${movie_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 30000000, IsPaused = false, CanSeek = true, PlayMethod = "DirectPlay", EventName = "timeupdate" }
+
+[[step]]
+name = "report stopped"
+req = "POST /Sessions/Playing/Stopped"
+json = { ItemId = "${movie_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 30000000 }
+
+[[step]]
+name = "clear the resume point"
+req = "POST /UserItems/${movie_id}/UserData?userId=${user_id}"
+why = "not a JMP request: leaves the movie unwatched so later scenarios still see it under Latest"
+json = { PlaybackPositionTicks = 0, Played = false }
+
+[[step]]
+name = "episode playback info"
+req = "POST /Items/${episode_id}/PlaybackInfo?UserId=${user_id}&StartTimeTicks=0&IsPlayback=true&AutoOpenLiveStream=true&MaxStreamingBitrate=1000000000"
+save = { ep_source_id = "MediaSources.0.Id" }
+expect = { equals = { "MediaSources.0.SupportsDirectPlay" = true } }
+
+[step.json]
+DeviceProfile = { Name = "Jellyfin Media Player", MaxStaticBitrate = 1000000000, DirectPlayProfiles = [{ Type = "Audio" }, { Type = "Photo" }, { Type = "Video" }], TranscodingProfiles = [{ Type = "Audio" }, { Container = "ts", Type = "Video", Protocol = "hls", AudioCodec = "aac,mp3,ac3,opus,vorbis", VideoCodec = "h264,mpeg4,mpeg2video", MaxAudioChannels = "6" }], ContainerProfiles = [], CodecProfiles = [], SubtitleProfiles = [{ Format = "srt", Method = "Embed" }] }
+
+[[step]]
+name = "episode stream"
+req = "GET /Videos/${episode_id}/stream?Static=true&mediaSourceId=${ep_source_id}&ApiKey=${token}"
+headers = { Range = "bytes=0-" }
+expect = { content_type = "video/", min_bytes = 1000 }
+
+[[step]]
+name = "song playback info"
+req = "POST /Items/${track_id}/PlaybackInfo?UserId=${user_id}&StartTimeTicks=0&IsPlayback=true&AutoOpenLiveStream=true&MaxStreamingBitrate=1000000000"
+save = { song_session = "PlaySessionId", song_source_id = "MediaSources.0.Id" }
+expect = { equals = { "MediaSources.0.SupportsDirectPlay" = true } }
+
+[step.json]
+DeviceProfile = { Name = "Jellyfin Media Player", MaxStaticBitrate = 1000000000, MusicStreamingTranscodingBitrate = 1280000, DirectPlayProfiles = [{ Type = "Audio" }, { Type = "Photo" }, { Type = "Video" }], TranscodingProfiles = [{ Type = "Audio" }], ContainerProfiles = [], CodecProfiles = [], SubtitleProfiles = [] }
+
+[[step]]
+name = "song stream"
+req = "GET /Audio/${track_id}/stream?Static=true&mediaSourceId=${song_source_id}&ApiKey=${token}"
+headers = { Range = "bytes=0-" }
+expect = { content_type = "audio/", min_bytes = 1000 }

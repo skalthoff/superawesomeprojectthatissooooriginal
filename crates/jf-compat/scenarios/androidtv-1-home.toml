@@ -3,8 +3,8 @@
 # The SDK URL-encodes the values in its authorization header.
 client = "android-tv"
 title = "Sign in and load the home rows"
-source = "jellyfin-androidtv 0.19: SessionRepository, StartupActivity, HomeFragment rows (resume, next up, latest per library); jellyfin-sdk-kotlin 1.9 for API 12.4"
-identity = 'MediaBrowser Client="Android%20TV", Version="0.19.4", DeviceId="YW5kcm9pZHR2LWNvbXBhdA", Device="SHIELD%20Android%20TV"'
+source = "jellyfin-androidtv 0.20.1: SessionRepository, StartupActivity, HomeFragment rows (resume, next up, latest per library); jellyfin-sdk-kotlin 1.9 for API 12.4"
+identity = 'MediaBrowser Client="Android%20TV", Version="0.20.1", DeviceId="YW5kcm9pZHR2LWNvbXBhdA", Device="SHIELD%20Android%20TV"'
 
 [[step]]
 req = "GET /System/Info/Public"
@@ -75,3 +75,9 @@ name = "letter jump index"
 req = "GET /Items?parentId=${movies_view}&includeItemTypes=Movie&recursive=true&nameLessThan=S&enableTotalRecordCount=true&limit=0&userId=${user_id}"
 why = "the alphabet picker counts items before a letter"
 expect = { equals = { TotalRecordCount = 1 } }
+
+[[step]]
+name = "shuffle library"
+req = "GET /Items?parentId=${movies_view}&includeItemTypes=Movie&recursive=true&sortBy=Random&limit=50"
+why = "0.20 shuffle button on a library row"
+expect = { min_items = { Items = 2 } }

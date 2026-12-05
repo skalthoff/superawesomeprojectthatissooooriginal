@@ -2,8 +2,8 @@
 # ExoPlayer playback and downloads through the Kotlin SDK.
 client = "android-app"
 title = "Log in, play natively, download for offline"
-source = "jellyfin-android 2.6: NativeShell web wrapper, ExternalPlayer / PlayerFragment (Kotlin SDK), DownloadUtils"
-identity = 'MediaBrowser Client="Jellyfin%20Android", Version="2.6.3", DeviceId="YW5kcm9pZC1waG9uZS1jb21wYXQ", Device="Pixel%208"'
+source = "jellyfin-android 2.7.3: NativeShell web wrapper, ExternalPlayer / PlayerFragment (Kotlin SDK), DownloadUtils"
+identity = 'MediaBrowser Client="Jellyfin%20Android", Version="2.7.3", DeviceId="YW5kcm9pZC1waG9uZS1jb21wYXQ", Device="Pixel%208a"'
 
 [[step]]
 req = "GET /System/Info/Public"

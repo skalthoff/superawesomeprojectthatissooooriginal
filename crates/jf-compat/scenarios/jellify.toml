@@ -1,11 +1,13 @@
-# Jellify: React Native music player on the TypeScript SDK (@jellyfin/sdk).
+# Jellify: React Native music player on the TypeScript SDK (@jellyfin/sdk 1.0).
+# kenmore's users run Jellify 1.4.2 (iPhone) and 1.1.7.
 client = "jellify"
-title = "Music: home, library, album, play, lyrics, favourites, playlists"
-source = "Jellify 0.x: src/api/queries (home, artists, albums, tracks, playlists, favorites, lyrics, instant mix), player reporting"
-identity = 'MediaBrowser Client="Jellify", Device="iPhone", DeviceId="amVsbGlmeS1jb21wYXQ", Version="0.21.0"'
+title = "Music: home, library, artist, album, play, lyrics, favourites, playlists"
+source = "Jellify 1.4.2 (Jellify-Music/App 1a18910): src/api/queries, src/api/mutations, utils/audio/device-profiles.ts, utils/mapping/item-to-audio-api-url.ts"
+identity = 'MediaBrowser Client="Jellify", Device="iPhone", DeviceId="amVsbGlmeS1jb21wYXQ", Version="1.4.2"'
 
 [[step]]
 req = "GET /System/Info/Public"
+anonymous = true
 
 [[step]]
 req = "POST /Users/AuthenticateByName"
@@ -18,68 +20,131 @@ req = "GET /UserViews?userId=${user_id}"
 save = { library = "Items[CollectionType=music].Id" }
 
 [[step]]
+name = "capabilities"
+req = "POST /Sessions/Capabilities/Full"
+json = { IconUrl = "https://jellify.app/icon.png", DeviceProfile = { Name = "Original Quality Audio Stream", MaxStaticBitrate = 100000000, MaxStreamingBitrate = 120000000, MaxStaticMusicBitrate = 100000000, DirectPlayProfiles = [{ Container = "mp3", Type = "Audio" }, { Container = "flac", Type = "Audio" }, { Container = "wav", Type = "Audio" }, { Container = "m4a", Type = "Audio" }], TranscodingProfiles = [{ AudioCodec = "mp3", Container = "mp3", Context = "Streaming", MaxAudioChannels = "6", Protocol = "http", Type = "Audio" }] } }
+
+[[step]]
 name = "home: recently played"
-req = "GET /Items?userId=${user_id}&parentId=${library}&includeItemTypes=Audio&recursive=true&sortBy=DatePlayed&sortOrder=Descending&filters=IsPlayed&limit=100&fields=ParentId,Genres&enableUserData=true"
+req = "GET /Items?includeItemTypes=Audio&startIndex=0&userId=${user_id}&limit=50&parentId=${library}&recursive=true&sortBy=DatePlayed&sortOrder=Descending&fields=ParentId,Tags&enableUserData=true"
 
 [[step]]
 name = "home: frequently played"
-req = "GET /Items?userId=${user_id}&parentId=${library}&includeItemTypes=Audio&recursive=true&sortBy=PlayCount&sortOrder=Descending&filters=IsPlayed&limit=100"
+req = "GET /Items?includeItemTypes=Audio&parentId=${library}&recursive=true&limit=50&startIndex=0&sortBy=PlayCount&sortOrder=Descending&fields=ParentId,Tags&enableUserData=true"
+
+[[step]]
+name = "home: artists of those tracks"
+req = "GET /Items?ids=${artist_id}&includeItemTypes=MusicArtist&fields=Genres,SortName,Tags&enableImages=true&enableImageTypes=Backdrop,Primary&imageTypeLimit=1&enableUserData=true"
+expect = { min_items = { Items = 1 } }
 
 [[step]]
 name = "home: recently added albums"
-req = "GET /Items/Latest?userId=${user_id}&parentId=${library}&includeItemTypes=MusicAlbum&limit=50&fields=ChildCount,Genres"
+req = "GET /Items/Latest?parentId=${library}&limit=20&enableUserData=true&includeItemTypes=MusicAlbum&fields=ParentId,Tags,DateCreated"
+expect = { min_items = { "" = 1 } }
+
+[[step]]
+name = "discover: suggestions"
+req = "GET /Items?parentId=${library}&userId=${user_id}&recursive=true&limit=10&includeItemTypes=MusicArtist,Playlist,Audio,MusicAlbum&sortBy=IsFavoriteOrLiked,Random&fields=ChildCount,SortName,Genres&enableUserData=true"
+
+[[step]]
+name = "discover: random artists"
+req = "GET /Artists/AlbumArtists?parentId=${library}&userId=${user_id}&limit=50&startIndex=0&fields=ChildCount,SortName,Genres&sortBy=Random&enableImages=true&enableImageTypes=Backdrop,Primary&imageTypeLimit=1&enableUserData=true"
+expect = { min_items = { Items = 1 } }
+
+[[step]]
+name = "discover: random albums"
+req = "GET /Items?parentId=${library}&recursive=true&userId=${user_id}&limit=50&startIndex=0&includeItemTypes=MusicAlbum&sortBy=Random,SortName&sortOrder=Ascending&enableUserData=true"
+expect = { min_items = { Items = 1 } }
 
 [[step]]
 name = "library: artists"
-req = "GET /Artists/AlbumArtists?userId=${user_id}&parentId=${library}&sortBy=SortName&sortOrder=Ascending&fields=ChildCount,SortName,Genres&startIndex=0&limit=100&enableTotalRecordCount=true"
+req = "GET /Artists/AlbumArtists?parentId=${library}&userId=${user_id}&sortBy=SortName&sortOrder=Ascending&startIndex=0&limit=100&fields=SortName,Genres&enableImages=true&enableImageTypes=Backdrop,Primary&imageTypeLimit=1&enableUserData=true"
 expect = { min_items = { Items = 1 } }
 
 [[step]]
 name = "library: albums"
-req = "GET /Items?userId=${user_id}&parentId=${library}&includeItemTypes=MusicAlbum&recursive=true&sortBy=SortName&sortOrder=Ascending&fields=ChildCount,SortName,Genres&startIndex=0&limit=100"
+req = "GET /Items?parentId=${library}&includeItemTypes=MusicAlbum&userId=${user_id}&sortBy=SortName&sortOrder=Ascending&startIndex=0&limit=100&fields=SortName&recursive=true&enableUserData=true"
 expect = { min_items = { Items = 1 } }
 
 [[step]]
 name = "library: tracks"
-req = "GET /Items?userId=${user_id}&parentId=${library}&includeItemTypes=Audio&recursive=true&sortBy=SortName&sortOrder=Ascending&startIndex=0&limit=100"
+req = "GET /Items?includeItemTypes=Audio&parentId=${library}&userId=${user_id}&recursive=true&limit=100&startIndex=0&sortBy=SortName&sortOrder=Ascending&fields=SortName"
 expect = { min_items = { Items = 2 } }
 
 [[step]]
+name = "library: favourite tracks filter"
+req = "GET /Items?includeItemTypes=Audio&parentId=${library}&userId=${user_id}&recursive=true&filters=IsFavorite&limit=100&startIndex=0&sortBy=SortName&sortOrder=Ascending&fields=SortName"
+
+[[step]]
 name = "library: genres"
-req = "GET /MusicGenres?userId=${user_id}&parentId=${library}&sortBy=SortName&sortOrder=Ascending"
+req = "GET /Genres?parentId=${library}&userId=${user_id}&sortBy=SortName&sortOrder=Ascending&fields=PrimaryImageAspectRatio,ItemCounts&startIndex=0&limit=100"
+why = "real Jellyfin creates genre items near the end of a scan"
+retry_secs = 60
+expect = { min_items = { Items = 1 } }
+
+[[step]]
+name = "library: year filter"
+req = "GET /Items/Filters?userId=${user_id}&parentId=${library}&includeItemTypes=MusicAlbum"
+expect = { present = ["Years"] }
 
 [[step]]
 name = "artist albums"
-req = "GET /Items?userId=${user_id}&albumArtistIds=${artist_id}&includeItemTypes=MusicAlbum&recursive=true&sortBy=PremiereDate,ProductionYear,SortName&sortOrder=Descending"
+req = "GET /Items?parentId=${library}&includeItemTypes=MusicAlbum&recursive=true&excludeItemIds=${artist_id}&sortBy=PremiereDate,ProductionYear,SortName&sortOrder=Descending&albumArtistIds=${artist_id}&fields=ChildCount&enableUserData=true"
 expect = { min_items = { Items = 1 } }
 
 [[step]]
 name = "artist featured on"
-req = "GET /Items?userId=${user_id}&contributingArtistIds=${artist_id}&includeItemTypes=MusicAlbum&recursive=true&excludeItemIds=${album_id}"
+req = "GET /Items?parentId=${library}&includeItemTypes=MusicAlbum&recursive=true&excludeItemIds=${artist_id}&sortBy=PremiereDate,ProductionYear,SortName&sortOrder=Descending&contributingArtistIds=${artist_id}&fields=ParentId,ChildCount&enableUserData=true"
 
 [[step]]
 name = "similar artists"
 req = "GET /Artists/${artist_id}/Similar?userId=${user_id}&limit=10"
 
 [[step]]
+name = "similar items"
+req = "GET /Items/${album_id}/Similar?userId=${user_id}&limit=10"
+
+[[step]]
 name = "album tracks"
-req = "GET /Items?userId=${user_id}&parentId=${album_id}&sortBy=ParentIndexNumber,IndexNumber,SortName&fields=MediaSources"
-expect = { min_items = { Items = 2 }, present = ["Items.0.MediaSources.0.Id"] }
+req = "GET /Items?parentId=${album_id}&sortBy=ParentIndexNumber,IndexNumber,SortName&fields=SortName&enableUserData=true"
+expect = { min_items = { Items = 2 } }
 
 [[step]]
 name = "album art"
 req = "GET /Items/${album_id}/Images/Primary?fillWidth=500&fillHeight=500"
+anonymous = true
 expect = { content_type = "image/" }
 
 [[step]]
+name = "track user data"
+req = "GET /UserItems/${track_id}/UserData?userId=${user_id}"
+expect = { present = ["PlayCount"] }
+
+[[step]]
 name = "playback info"
-req = "POST /Items/${track_id}/PlaybackInfo?userId=${user_id}"
+req = "POST /Items/${track_id}/PlaybackInfo"
 save = { play_session = "PlaySessionId", source_id = "MediaSources.0.Id" }
-json = { DeviceProfile = { Name = "Jellify", MaxStreamingBitrate = 140000000, MusicStreamingTranscodingBitrate = 320000, DirectPlayProfiles = [{ Type = "Audio", Container = "mp3,aac,m4a,flac,alac,wav,opus,ogg" }], TranscodingProfiles = [{ Type = "Audio", Container = "mp3", AudioCodec = "mp3", Context = "Streaming", Protocol = "http" }] } }
+json = { EnableDirectPlay = true, EnableDirectStream = true, EnableTranscoding = true, MaxStreamingBitrate = 100000000, DeviceProfile = { Name = "Original Quality Audio Stream", MaxStaticBitrate = 100000000, MaxStreamingBitrate = 120000000, MaxStaticMusicBitrate = 100000000, DirectPlayProfiles = [{ Container = "mp3", Type = "Audio" }, { Container = "flac", Type = "Audio" }, { Container = "wav", Type = "Audio" }, { Container = "m4a", Type = "Audio" }], TranscodingProfiles = [{ AudioCodec = "mp3", Container = "mp3", Context = "Streaming", MaxAudioChannels = "6", Protocol = "http", Type = "Audio" }] } }
+expect = { equals = { "MediaSources.0.SupportsDirectPlay" = true } }
 
 [[step]]
 name = "stream"
-req = "GET /Audio/${track_id}/universal?userId=${user_id}&deviceId=amVsbGlmeS1jb21wYXQ&maxStreamingBitrate=140000000&container=mp3,aac,m4a|aac,m4b|aac,flac,alac,m4a|alac,m4b|alac,wav,opus,ogg&transcodingContainer=mp3&transcodingProtocol=http&audioCodec=mp3&playSessionId=${play_session}&ApiKey=${token}"
+req = "GET /Audio/${track_id}/stream?playSessionId=${play_session}&startTimeTicks=0&static=true"
+why = "original quality: the player streams the file as-is with the Authorization header"
+headers = { Range = "bytes=0-" }
+expect = { content_type = "audio/", min_bytes = 1000 }
+
+[[step]]
+name = "playback info at high quality"
+req = "POST /Items/${track2_id}/PlaybackInfo"
+why = "the High (320 kbps) setting drops FLAC from the direct-play list, so the server must offer a transcode"
+save = { transcode_url = "MediaSources.0.TranscodingUrl" }
+json = { EnableDirectPlay = true, EnableDirectStream = false, EnableTranscoding = true, MaxStreamingBitrate = 320000, DeviceProfile = { Name = "High Quality Audio Stream", MaxStaticBitrate = 320000, MaxStreamingBitrate = 320000, MusicStreamingTranscodingBitrate = 320000, MaxStaticMusicBitrate = 320000, DirectPlayProfiles = [{ Container = "mp3", Type = "Audio" }, { Container = "m4a", Type = "Audio" }], TranscodingProfiles = [{ AudioCodec = "mp3", Container = "mp3", Context = "Streaming", MaxAudioChannels = "6", Protocol = "http", Type = "Audio" }] } }
+expect = { present = ["MediaSources.0.TranscodingUrl"] }
+
+[[step]]
+name = "transcoded stream"
+req = "GET ${transcode_url}"
 headers = { Range = "bytes=0-" }
 expect = { content_type = "audio/", min_bytes = 1000 }
 
@@ -91,65 +156,99 @@ expect = { min_items = { Lyrics = 2 }, present = ["Lyrics.0.Start"] }
 [[step]]
 name = "report start"
 req = "POST /Sessions/Playing"
-json = { ItemId = "${track_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 0, CanSeek = true, IsPaused = false, PlayMethod = "DirectPlay" }
+json = { PlaySessionId = "${play_session}", ItemId = "${track_id}", PositionTicks = 0, PlayMethod = "DirectPlay" }
+
+[[step]]
+name = "report progress"
+req = "POST /Sessions/Playing/Progress"
+json = { PlaySessionId = "${play_session}", ItemId = "${track_id}", PositionTicks = 20000000, IsPaused = false, PlayMethod = "DirectPlay" }
 
 [[step]]
 name = "report stopped"
 req = "POST /Sessions/Playing/Stopped"
-json = { ItemId = "${track_id}", MediaSourceId = "${source_id}", PlaySessionId = "${play_session}", PositionTicks = 49000000 }
+json = { PlaySessionId = "${play_session}", ItemId = "${track_id}", PositionTicks = 49000000 }
 
 [[step]]
 name = "recently played now lists the track"
-req = "GET /Items?userId=${user_id}&parentId=${library}&includeItemTypes=Audio&recursive=true&sortBy=DatePlayed&sortOrder=Descending&filters=IsPlayed&limit=100"
+req = "GET /Items?includeItemTypes=Audio&startIndex=0&userId=${user_id}&limit=50&parentId=${library}&recursive=true&sortBy=DatePlayed&sortOrder=Descending&fields=ParentId,Tags&enableUserData=true"
 expect = { equals = { "Items.0.Id" = "${track_id}" } }
 
 [[step]]
+name = "mark played"
+req = "POST /UserItems/${track2_id}/UserData?userId=${user_id}"
+why = "Jellify sends new Date().getUTCDate().toLocaleString() as LastPlayedDate, i.e. the day of the month. Jellyfin 12.4 rejects that with 400 and Jellify ignores the error"
+json = { LastPlayedDate = "5", Played = true }
+expect = { status = 400, no_schema = true }
+
+[[step]]
 name = "instant mix"
-req = "GET /Items/${track_id}/InstantMix?userId=${user_id}&limit=50"
+req = "GET /Items/${track_id}/InstantMix?userId=${user_id}&limit=50&enableUserData=true"
 
 [[step]]
 name = "favourite a track"
-req = "POST /UserFavoriteItems/${track_id}?userId=${user_id}"
+req = "POST /UserFavoriteItems/${track_id}"
 expect = { equals = { IsFavorite = true } }
 
 [[step]]
 name = "favourite tracks"
-req = "GET /Items?userId=${user_id}&parentId=${library}&includeItemTypes=Audio&recursive=true&filters=IsFavorite&sortBy=SortName"
+req = "GET /Items?includeItemTypes=Audio&parentId=${library}&userId=${user_id}&recursive=true&filters=IsFavorite&limit=100&startIndex=0&sortBy=SortName&sortOrder=Ascending&fields=SortName"
 expect = { equals = { "Items.0.Id" = "${track_id}" } }
 
 [[step]]
 name = "unfavourite"
-req = "DELETE /UserFavoriteItems/${track_id}?userId=${user_id}"
+req = "DELETE /UserFavoriteItems/${track_id}"
+expect = { equals = { IsFavorite = false } }
 
 [[step]]
 name = "create playlist"
-req = "POST /Playlists"
-json = { Name = "Jellify test", Ids = ["${track_id}", "${track2_id}"], UserId = "${user_id}", MediaType = "Audio" }
+req = "POST /Playlists?userId=${user_id}&mediaType=Audio"
+json = { Name = "Jellify test", IsPublic = false, MediaType = "Audio" }
 save = { playlist_id = "Id" }
 
 [[step]]
+name = "add to playlist"
+req = "POST /Playlists/${playlist_id}/Items?ids=${track_id},${track2_id}&userId=${user_id}"
+
+[[step]]
 name = "user playlists"
-req = "GET /Items?userId=${user_id}&includeItemTypes=Playlist&recursive=true&sortBy=SortName&fields=ChildCount"
+req = "GET /Items?userId=${user_id}&fields=Path,CanDelete,Genres,ChildCount&includeItemTypes=Playlist&recursive=true&sortBy=DateLastContentAdded,SortName&sortOrder=Descending,Ascending&enableUserData=true"
 expect = { present = ["Items[Id=${playlist_id}].Name"] }
 
 [[step]]
 name = "playlist tracks"
-req = "GET /Playlists/${playlist_id}/Items?userId=${user_id}"
-expect = { min_items = { Items = 2 } }
-save = { entry_id = "Items.1.PlaylistItemId" }
+req = "GET /Playlists/${playlist_id}/Items?startIndex=0&limit=100&fields=MediaSources,ParentId,Path,SortName&enableUserData=true"
+expect = { min_items = { Items = 2 }, equals = { "Items.0.Id" = "${track_id}" } }
 
 [[step]]
 name = "reorder playlist"
-req = "POST /Playlists/${playlist_id}/Items/${entry_id}/Move/0"
+req = "POST /Playlists/${playlist_id}/Items/${track2_id}/Move/0"
+why = "Jellify passes the track's item id, not its PlaylistItemId"
+
+[[step]]
+name = "order after reorder"
+req = "GET /Playlists/${playlist_id}/Items?startIndex=0&limit=100&fields=MediaSources,ParentId,Path,SortName&enableUserData=true"
+expect = { equals = { "Items.0.Id" = "${track2_id}" } }
 
 [[step]]
 name = "remove from playlist"
-req = "DELETE /Playlists/${playlist_id}/Items?entryIds=${entry_id}"
+req = "DELETE /Playlists/${playlist_id}/Items?entryIds=${track2_id}"
+why = "Jellify passes the track's item id as the entry id"
 
 [[step]]
-name = "rename playlist"
+name = "order after remove"
+req = "GET /Playlists/${playlist_id}/Items?startIndex=0&limit=100&fields=MediaSources,ParentId,Path,SortName&enableUserData=true"
+expect = { equals = { "Items.0.Id" = "${track_id}" } }
+
+[[step]]
+name = "edit playlist"
 req = "POST /Playlists/${playlist_id}"
-json = { Name = "Jellify renamed" }
+why = "the edit screen sends the new name and the full track list"
+json = { Name = "Jellify renamed", Ids = ["${track2_id}", "${track_id}"] }
+
+[[step]]
+name = "playlist after edit"
+req = "GET /Playlists/${playlist_id}/Items?startIndex=0&limit=100&fields=MediaSources,ParentId,Path,SortName&enableUserData=true"
+expect = { min_items = { Items = 2 }, equals = { "Items.0.Id" = "${track2_id}" } }
 
 [[step]]
 name = "delete playlist"
@@ -157,5 +256,5 @@ req = "DELETE /Items/${playlist_id}"
 
 [[step]]
 name = "search"
-req = "GET /Items?userId=${user_id}&searchTerm=song&includeItemTypes=Audio,MusicAlbum,MusicArtist,Playlist&recursive=true&limit=50"
+req = "GET /Items?parentId=${library}&userId=${user_id}&searchTerm=song&recursive=true&includeItemTypes=MusicArtist,Audio,MusicAlbum,Playlist&limit=50&sortBy=IsFolder&sortOrder=Descending&enableUserData=true"
 expect = { min_items = { Items = 2 } }
