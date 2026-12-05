@@ -230,9 +230,10 @@ impl Db {
     /// A cheap fingerprint of everything the recommender reads; it changes
     /// whenever a rebuild would give a different model.
     pub async fn rec_fingerprint(&self) -> Result<String> {
-        let (a, b, c, d): (i64, i64, String, String) = sqlx::query_as(
+        let (a, b, c, d): (String, i64, String, String) = sqlx::query_as(
             "SELECT
-                (SELECT COALESCE(MAX(id), 0) FROM play_events),
+                (SELECT COALESCE(MAX(id), 0) FROM play_events)
+                    || ':' || (SELECT COUNT(*) FROM item_features WHERE feature = 'embedding'),
                 (SELECT COUNT(*) FROM items),
                 (SELECT COALESCE(MAX(updated_at), '') FROM items),
                 -- Weighted by rowid so moving a favourite or rating from one

@@ -1,0 +1,22 @@
+[package]
+name = "jf-embed"
+description = "Audio embeddings for jellyfin-rs recommendations: Discogs-EffNet through OpenVINO"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "fs"] }
+reqwest.workspace = true
+tracing.workspace = true
+realfft = "3"
+# Loaded at run time: the build needs no OpenVINO, and a server without it
+# just reports that audio analysis is unavailable.
+openvino = { version = "0.11", features = ["runtime-linking"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true
