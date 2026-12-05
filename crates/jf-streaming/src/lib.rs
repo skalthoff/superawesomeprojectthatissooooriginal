@@ -16,6 +16,7 @@ pub mod oauth;
 pub mod provider;
 pub mod resolve;
 mod services;
+pub mod share;
 pub mod taste;
 
 use std::collections::HashMap;
@@ -348,6 +349,12 @@ impl Streaming {
     #[must_use]
     pub fn share_url(&self) -> Option<&str> {
         self.inner.share_url.as_deref()
+    }
+
+    /// The server's public address (for "Open in Jellyfin"), if set.
+    #[must_use]
+    pub fn public_url(&self) -> Option<&str> {
+        self.inner.public_url.as_deref()
     }
 
     /// The sign-in redirect URL to register with a service: under the

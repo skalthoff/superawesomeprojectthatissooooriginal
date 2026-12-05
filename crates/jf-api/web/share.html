@@ -1,0 +1,43 @@
+<!doctype html>
+<!--
+  Share page template. To change it, copy this file to
+  <data_dir>/share/share.html (and share.css beside it) and edit.
+  {{name}} is an escaped value; {{name_html}} is ready-made markup.
+  Values: title subtitle album year kind og_type description page_url image_url
+  css_url site_name spotify_url tidal_url jellyfin_url track_count
+  links_html tracks_html
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}} · {{subtitle}}</title>
+<meta name="description" content="{{description}}">
+<meta property="og:type" content="{{og_type}}">
+<meta property="og:site_name" content="{{site_name}}">
+<meta property="og:title" content="{{title}}">
+<meta property="og:description" content="{{description}}">
+<meta property="og:url" content="{{page_url}}">
+<meta property="og:image" content="{{image_url}}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="{{title}}">
+<meta name="twitter:description" content="{{description}}">
+<meta name="twitter:image" content="{{image_url}}">
+<meta name="robots" content="noindex">
+<link rel="stylesheet" href="{{css_url}}">
+</head>
+<body>
+<main class="card">
+  <img class="cover" src="{{image_url}}" alt="" onerror="this.classList.add('missing')">
+  <div class="info">
+    <p class="kind">{{kind}}</p>
+    <h1>{{title}}</h1>
+    <p class="by">{{subtitle}}</p>
+    <p class="album">{{album}}</p>
+    <nav class="links">{{links_html}}</nav>
+  </div>
+  {{tracks_html}}
+</main>
+<footer>Shared from {{site_name}}</footer>
+</body>
+</html>

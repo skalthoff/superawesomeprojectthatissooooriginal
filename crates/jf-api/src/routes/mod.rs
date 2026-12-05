@@ -26,6 +26,7 @@ pub(crate) mod quickconnect;
 pub(crate) const WEBHOOK_CONFIG: &str = "webhook";
 mod recommend;
 pub(crate) mod sessions;
+mod shares;
 mod socket;
 mod startup;
 mod streaming;
@@ -82,6 +83,7 @@ pub fn router() -> Router<AppState> {
         .merge(usage_stats::router())
         .merge(usage_stats::web_router())
         .merge(streaming::router())
+        .merge(shares::router())
         // Marked so the behavior inventory (jf-compat) can tell "no such
         // route" from a handler's own 404.
         .fallback(|| async { (StatusCode::NOT_FOUND, [("x-jf-unrouted", "1")]) })

@@ -187,7 +187,7 @@ impl Streaming {
 
     /// The service's id for a library track: from an earlier match, else
     /// by searching the service (and remembering what was found).
-    async fn service_id_for(
+    pub(crate) async fn service_id_for(
         &self,
         user: JfId,
         p: Provider,

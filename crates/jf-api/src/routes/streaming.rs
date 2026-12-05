@@ -49,7 +49,7 @@ fn provider(name: &str) -> ApiResult<Provider> {
         .map_err(|()| ApiError::BadRequest(format!("unknown service {name}")))
 }
 
-fn api_error(e: StreamingError) -> ApiError {
+pub(super) fn api_error(e: StreamingError) -> ApiError {
     match e {
         StreamingError::NotConfigured(_) | StreamingError::NotLinked(_) => ApiError::NotFound,
         StreamingError::BadState => ApiError::BadRequest(e.to_string()),

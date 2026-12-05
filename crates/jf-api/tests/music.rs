@@ -1200,3 +1200,116 @@ async fn personal_mixes_task() {
     // The engine doesn't learn from its own playlists.
     assert!(h.state.db.rec_playlist_entries().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn share_pages() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    for (n, title) in [(1, "Opening <Song>"), (2, "Closer")] {
+        track(
+            m,
+            &format!("Band/Record (2020)/0{n} - {n}.flac"),
+            &[
+                ("title", title),
+                ("artist", "Band"),
+                ("album_artist", "Band"),
+                ("album", "Record"),
+                ("track", &n.to_string()),
+                ("date", "2020"),
+            ],
+        );
+    }
+    let data = tempfile::tempdir().unwrap();
+    let mut config = Config {
+        data_dir: data.path().to_owned(),
+        ..Config::default()
+    };
+    config.metadata.enabled = false;
+    config.metadata.musicbrainz = false;
+    config.streaming.share_url = Some("https://tunez.example.com".into());
+    let h = Harness::with_config(config).await;
+    let (st, v) = h
+        .call(
+            "POST",
+            "/Library/VirtualFolders?collectionType=music&refreshLibrary=false&name=Music",
+            Some(json!({"LibraryOptions": {"PathInfos": [{"Path": m.to_str().unwrap()}]}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{v}");
+    let lib = h.get("/Library/VirtualFolders").await[0]["ItemId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.state
+        .refresher
+        .refresh_library(lib.parse().unwrap())
+        .await
+        .unwrap();
+    let albums = h
+        .get("/Items?IncludeItemTypes=MusicAlbum&Recursive=true")
+        .await;
+    let album_id = albums["Items"][0]["Id"].as_str().unwrap().to_owned();
+
+    // Folders can't be shared; albums can.
+    let (st, _) = h
+        .call("POST", "/streaming/shares", Some(json!({"ItemId": lib})))
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, made) = h
+        .call(
+            "POST",
+            "/streaming/shares",
+            Some(json!({"ItemId": album_id, "ExpiresInDays": 7})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{made}");
+    let token = made["Token"].as_str().unwrap().to_owned();
+    assert_eq!(
+        made["Url"],
+        format!("https://tunez.example.com/share/{token}")
+    );
+    // No services set up here, so no service links.
+    assert_eq!(made["Links"], json!({}));
+
+    // The public page: title, track list (escaped) and preview tags.
+    let (st, body, ct) = h.raw("GET", &format!("/share/{token}"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(ct.starts_with("text/html"));
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("<h1>Record</h1>"), "{html}");
+    assert!(html.contains("Opening &lt;Song&gt;"));
+    assert!(html.contains(r#"<meta property="og:type" content="music.album">"#));
+    assert!(html.contains(&format!(
+        r#"content="https://tunez.example.com/share/{token}/cover""#
+    )));
+    assert!(html.contains("Album by Band · 2020"));
+    let (st, css, _) = h.raw("GET", "/share/style.css", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(String::from_utf8(css).unwrap().contains(".service"));
+
+    // An overriding template in <data_dir>/share wins.
+    std::fs::create_dir_all(data.path().join("share")).unwrap();
+    std::fs::write(
+        data.path().join("share/share.html"),
+        "<p>{{title}} by {{subtitle}} ({{kind}}) {{secret}}</p>",
+    )
+    .unwrap();
+    let (_, body, _) = h.raw("GET", &format!("/share/{token}"), None).await;
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        "<p>Record by Band (Album) </p>"
+    );
+
+    // The owner's list counts views; removing it ends the page.
+    let list = h.get("/streaming/shares").await;
+    assert_eq!(list["Items"][0]["Name"], "Record");
+    assert_eq!(list["Items"][0]["Views"], 2);
+    let (st, _) = h
+        .call("DELETE", &format!("/streaming/shares/{token}"), None)
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _, _) = h.raw("GET", &format!("/share/{token}"), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _, _) = h.raw("GET", &format!("/share/{token}/cover"), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}

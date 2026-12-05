@@ -725,4 +725,19 @@ impl Db {
         }
         Ok(out)
     }
+
+    /// An album's tracks with their names, in disc and track order.
+    pub async fn album_track_names(&self, album: JfId) -> Result<Vec<(JfId, String)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, name FROM items WHERE album_id = ? AND kind = 'Audio'
+              ORDER BY parent_index_number, index_number, sort_name",
+        )
+        .bind(album.to_n())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(i, n)| Some((i.parse().ok()?, n)))
+            .collect())
+    }
 }

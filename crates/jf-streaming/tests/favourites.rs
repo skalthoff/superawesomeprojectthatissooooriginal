@@ -73,6 +73,10 @@ async fn fake_spotify(liked: Arc<Mutex<Vec<Value>>>, log: Arc<Mutex<Fake>>) -> S
                 },
             ),
         )
+        .route(
+            "/tracks/{id}",
+            get(|| async { Json(json!({"album": {"id": "spAlbum"}})) }),
+        )
         .with_state(S(liked, log));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -217,5 +221,24 @@ async fn likes_sync_both_ways() {
     assert_eq!(
         log.lock().unwrap().writes.last().unwrap(),
         "DELETE uris=spotify%3Atrack%3AspA"
+    );
+
+    // Share links: a track from its stored match, its album through the
+    // track's album on Spotify. No search links.
+    let alpha_item = db.item(alpha).await.unwrap().unwrap();
+    let links = s.share_links(user.id, &alpha_item, &index).await.unwrap();
+    assert_eq!(
+        links,
+        json!({"spotify": "https://open.spotify.com/track/spA"})
+    );
+    let album = db
+        .item(alpha_item.album_id.expect("album"))
+        .await
+        .unwrap()
+        .unwrap();
+    let links = s.share_links(user.id, &album, &index).await.unwrap();
+    assert_eq!(
+        links,
+        json!({"spotify": "https://open.spotify.com/album/spAlbum"})
     );
 }

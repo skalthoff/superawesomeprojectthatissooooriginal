@@ -107,12 +107,10 @@ impl Streaming {
                     SearchBy::Name(t, a) => format!("track:{t} artist:{a}"),
                 };
                 let v = self
-                    .api(
-                        user,
+                    .catalog(
                         p,
-                        Method::GET,
+                        Some(user),
                         &format!("/search?type=track&limit=10&q={}", crate::oauth::encode(&q)),
-                        None,
                     )
                     .await?;
                 Ok(v["tracks"]["items"]
@@ -132,7 +130,7 @@ impl Streaming {
                         crate::oauth::encode(&format!("{t} {a}"))
                     ),
                 };
-                let v = self.api(user, p, Method::GET, &path, None).await?;
+                let v = self.catalog(p, Some(user), &path).await?;
                 let mut tracks = tidal_tracks(&v);
                 // Search results list ids; the tracks come as `included`
                 // without artists. Fetch them whole to compare.
@@ -208,9 +206,7 @@ impl Streaming {
             "/tracks?countryCode={cc}&filter%5Bid%5D={}&include=artists,albums",
             crate::oauth::encode(&ids.join(","))
         );
-        let v = self
-            .api(user, Provider::Tidal, Method::GET, &path, None)
-            .await?;
+        let v = self.catalog(Provider::Tidal, Some(user), &path).await?;
         Ok(tidal_tracks(&v))
     }
 
