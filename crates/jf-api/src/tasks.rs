@@ -293,6 +293,24 @@ pub static TASKS: &[TaskDef] = &[
         defaults: |_| vec![Trigger::daily(5)],
     },
     TaskDef {
+        key: "RefreshLyricsDump",
+        id_seed: "JellyfinRsLrclibDumpTask",
+        name: "Refresh LRCLIB lyrics database",
+        description: "Downloads LRCLIB's newest database dump when there is one (tens of GB, to the [lrclib_dump] dir), then matches every song without lyrics against it. Runs only when [lrclib_dump] dir is set.",
+        category: LIBRARY,
+        // At startup too, so an interrupted download resumes.
+        defaults: |s| {
+            if s.config.lrclib_dump.dir.is_some() {
+                vec![
+                    Trigger::startup(),
+                    Trigger::every(Duration::from_secs(7 * 24 * 3600)),
+                ]
+            } else {
+                Vec::new()
+            }
+        },
+    },
+    TaskDef {
         key: "RefreshListenBrainz",
         id_seed: "JellyfinRsListenBrainzTask",
         name: "Refresh ListenBrainz music data",
@@ -861,6 +879,7 @@ async fn run_task(key: &str, ctx: &Ctx) -> Result<(), String> {
         "RefreshPersonalMixes" => crate::personal_mixes::run(ctx).await,
         "AnalyzeAudio" => crate::audio_analysis::run(ctx).await,
         "RefreshListenBrainz" => crate::listenbrainz::run(ctx).await,
+        "RefreshLyricsDump" => crate::lyrics_dump::run_refresh(ctx).await,
         "DeleteTranscodeFiles" => {
             // Transcoded segments are a deliberate cache (fast restarts and
             // seeks); keep it to its size budget rather than emptying it.

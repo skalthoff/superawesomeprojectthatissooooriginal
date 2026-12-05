@@ -1435,6 +1435,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
+ "sqlx",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1568,15 +1569,18 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "chrono",
+ "flate2",
  "jf-core",
  "lofty",
  "reqwest",
  "serde",
  "serde_json",
+ "sqlx",
  "tempfile",
  "thiserror",
  "tokio",
  "tracing",
+ "unicode-normalization",
 ]
 
 [[package]]

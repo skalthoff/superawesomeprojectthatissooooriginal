@@ -40,6 +40,9 @@ x-volumes: &volumes
   - /mnt/jellyfin-ssd/jellyfin-rs/config.toml:/etc/jellyfin-rs/config.toml:ro
   - /mnt/jellyfin-ssd/jellyfin-rs/data:/data     # SQLite database, metadata (NVMe)
   - /mnt/jellyfin-ssd/jellyfin-rs/cache:/cache   # images, transcode segments (NVMe)
+  # LRCLIB lyrics database dump (tens of GB, on the zpool). Create it owned
+  # by JF_UID first (RUNBOOK.md, "Lyrics database").
+  - /mnt/speedy/lrclib:/lrclib
   # Media, read-only, at the SAME paths the old containers used (item ids are
   # a hash of the path inside the container, so history only lines up if
   # these match). Taken from `docker inspect jellyfin jellyfin-music`.
