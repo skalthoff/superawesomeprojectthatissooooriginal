@@ -70,6 +70,10 @@ pub struct HomeParams {
 }
 
 impl Default for HomeParams {
+    /// Checked against kenmore's Playback Reporting history (19,199 plays,
+    /// Jun 2025 to Dec 2026): 4 months keeps ~92% of resumes; 9 months
+    /// keeps ~99.5% of returns to a show (6 months: 98%); 90 days covers
+    /// the p90-p95 gap between episodes for a show just started.
     fn default() -> Self {
         Self {
             resume_half_life_days: 21.0,
@@ -78,9 +82,9 @@ impl Default for HomeParams {
             resume_abandon_days: 28,
             resume_moved_on_episodes: 2,
             next_up_half_life_days: 30.0,
-            next_up_max_age_days: 180,
+            next_up_max_age_days: 270,
             sampled_episodes: 2,
-            sampled_days: 45,
+            sampled_days: 90,
             momentum_days: 14,
             new_episode_days: 30,
             habit_window_minutes: 120,
@@ -580,10 +584,10 @@ mod tests {
         history.push(watch(
             JfId::new_random(),
             Group::Series(sampled),
-            60,
+            120,
             EVENING,
         ));
-        for d in [200, 201, 202] {
+        for d in [300, 301, 302] {
             history.push(watch(
                 JfId::new_random(),
                 Group::Series(caught_up),
@@ -597,15 +601,15 @@ mod tests {
                 EVENING,
             ));
         }
-        let mut new_ep = next(caught_up, 200);
+        let mut new_ep = next(caught_up, 300);
         new_ep.episode_added = Some(ago(2));
         // Added along with the show (an import): not new.
-        let mut imported = next(ancient, 200);
+        let mut imported = next(ancient, 300);
         imported.episode_added = Some(ago(2));
         imported.series_added = Some(ago(2));
         let cands = [
             next(slow, 3),
-            next(sampled, 60),
+            next(sampled, 120),
             imported,
             new_ep.clone(),
             next(binge, 1),
@@ -634,10 +638,10 @@ mod tests {
         let h = Habits::new(vec![watch(
             JfId::new_random(),
             Group::Series(show),
-            60,
+            120,
             EVENING,
         )]);
-        let mut c = next(show, 60);
+        let mut c = next(show, 120);
         let p = HomeParams::default();
         assert!(!rank_next_up(&[c.clone()], &h, none, now(), EVENING, &p)[0].shown);
         // Seasons watched long before the history window.
