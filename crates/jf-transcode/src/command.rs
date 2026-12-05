@@ -395,8 +395,11 @@ pub fn build(
             },
             "-hls_list_size",
             "0",
+            // The joiner reads a copy's playlist as GOPs arrive; with `vod`
+            // and `temp_file`, ffmpeg writes it only at the end, so the
+            // first segment would wait for the whole file.
             "-hls_playlist_type",
-            "vod",
+            if copy { "event" } else { "vod" },
             "-hls_flags",
             "temp_file",
             "-start_number",

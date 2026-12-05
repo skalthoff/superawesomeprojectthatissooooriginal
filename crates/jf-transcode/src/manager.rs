@@ -29,8 +29,13 @@ use crate::remux::Joiner;
 use crate::types::HdrHandling;
 
 /// How many segments ahead of the furthest request an encode may run
-/// before it is stopped (it restarts when the player catches up).
+/// before it is paused...
 const MAX_AHEAD: u32 = 30;
+/// ...and how far the player gets into that lead before it resumes.
+/// Pausing (rather than stopping and starting again further on) keeps one
+/// encode for the whole episode: a restart costs a GPU start and leaves a
+/// small audio gap where the new encode begins.
+const RESUME_AHEAD: u32 = 20;
 /// A request waits for a running encode if the segment is at most this
 /// many segments past what it has produced; further away, a new encode
 /// starts at the requested segment.
@@ -839,6 +844,7 @@ impl Transcoder {
         });
         let mut status = None;
         let mut join_error = None;
+        let mut paused = false;
         loop {
             tokio::select! {
                 s = child.wait() => { status = s.ok(); }
@@ -887,15 +893,20 @@ impl Transcoder {
             }
             let wanted = job.wanted.load(Ordering::Relaxed);
             let idle = job.last_demand.lock().unwrap().elapsed() > IDLE;
-            let ahead = next > wanted + MAX_AHEAD;
-            if job.stop.load(Ordering::Relaxed) || idle || ahead || reached_cached {
-                tracing::debug!(
-                    job = job.id,
-                    idle,
-                    ahead,
-                    reached_cached,
-                    "stopping transcode"
-                );
+            if !paused && next > wanted + MAX_AHEAD {
+                paused = signal(&child, "STOP").await;
+                if paused {
+                    tracing::debug!(job = job.id, next, wanted, "pausing transcode");
+                } else {
+                    // No way to pause it: stop it, as a seek would.
+                    job.stop.store(true, Ordering::Relaxed);
+                }
+            } else if paused && next <= wanted + RESUME_AHEAD {
+                tracing::debug!(job = job.id, next, wanted, "resuming transcode");
+                paused = !signal(&child, "CONT").await;
+            }
+            if job.stop.load(Ordering::Relaxed) || idle || reached_cached {
+                tracing::debug!(job = job.id, idle, reached_cached, "stopping transcode");
                 job.stop.store(true, Ordering::Relaxed);
                 let _ = child.start_kill();
                 status = child.wait().await.ok();
@@ -1058,4 +1069,18 @@ fn cpu_keeps_up(spec: &EncodeSpec) -> bool {
         VideoOut::Copy | VideoOut::None => true,
         VideoOut::Encode { codec, .. } => *codec == crate::types::VideoCodec::H264,
     }
+}
+
+/// Send `child` a signal by name (`STOP`, `CONT`) through the shell's
+/// `kill`. True if it was sent.
+async fn signal(child: &tokio::process::Child, name: &str) -> bool {
+    let Some(pid) = child.id() else {
+        return false;
+    };
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -{name} {pid}"))
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
 }
