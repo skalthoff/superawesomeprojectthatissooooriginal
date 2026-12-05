@@ -133,8 +133,9 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
     }
 
     // Refuse before doing any work if the real database already has users.
+    // A dry run never touches it, so it can run beside a trial database.
     let target = config.database_path();
-    if target.is_file() {
+    if target.is_file() && !args.dry_run {
         let db = Db::open(&target)
             .await
             .with_context(|| format!("opening {}", target.display()))?;
@@ -142,7 +143,8 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
         db.close().await;
         if users > 0 {
             bail!(
-                "{} already has {users} user(s); the import needs a fresh data folder",
+                "{} already has {users} user(s); the import needs a fresh data folder \
+                 (stop the server and move the database aside, or use --dry-run)",
                 target.display()
             );
         }
@@ -172,10 +174,21 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
         art_dir: config.data_dir.join("metadata").join("music-art"),
         concurrency: config.music_scan_concurrency,
     });
+    // A dry run may run beside a live server: copied images go to a scratch
+    // folder that is removed afterwards, and trickplay tiles aren't copied
+    // at all (tens of GB, and they would land in the server's own folder).
+    let scratch = config.data_dir.join("import-dry-run");
+    if args.dry_run {
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
     let opts = Options {
         scan: !args.no_scan,
-        image_dir: config.data_dir.join("metadata").join("imported"),
-        trickplay_dir: Some(config.trickplay_dir()),
+        image_dir: if args.dry_run {
+            scratch.join("images")
+        } else {
+            config.data_dir.join("metadata").join("imported")
+        },
+        trickplay_dir: (!args.dry_run).then(|| config.trickplay_dir()),
         timezone,
         session_max_age_days: (args.keep_sessions_days > 0).then_some(args.keep_sessions_days),
     };
@@ -189,6 +202,9 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
     let settings = db.server_settings("Jellyfin").await;
     db.close().await;
 
+    if args.dry_run {
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
     let reports = match result {
         Ok(r) => r,
         Err(e) => {
@@ -205,7 +221,10 @@ pub async fn run(config: Config, args: ImportArgs) -> anyhow::Result<()> {
 
     if args.dry_run {
         remove_db(&staging)?;
-        println!("dry run: nothing was written to {}", target.display());
+        println!(
+            "dry run: nothing was written to {}; trickplay tiles were not copied",
+            target.display()
+        );
         return Ok(());
     }
     // Db::close checkpointed the WAL, so the main file is complete; drop
