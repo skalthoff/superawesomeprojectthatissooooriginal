@@ -358,6 +358,45 @@ from Sonarr/Radarr.
 
 ---
 
+## Lyrics database (LRCLIB dump, on the zpool)
+
+Lyrics for songs without a lyrics file come from a local copy of the whole
+LRCLIB database, and only songs it doesn't have are looked up on
+lrclib.net. The copy lives on the `bulk` pool, not the NVMe: the download
+is about 64 GB (gzipped) and the unpacked database is bigger, and both sit
+side by side while a new one is unpacked.
+
+Once, before the first image that knows `[lrclib_dump]`:
+
+```sh
+# Its own dataset, so it can be compressed, snapshotted or dropped alone.
+sudo zfs create -o compression=zstd -o recordsize=64K -o atime=off bulk/lrclib
+sudo chown 1000:1000 /mnt/speedy/lrclib      # the container's JF_UID
+```
+
+(A plain `sudo mkdir /mnt/speedy/lrclib && sudo chown 1000:1000 ...` works
+too. If Docker creates the folder itself it is owned by root and the
+download fails with "permission denied"; chown it and run the task again.)
+
+Then upgrade as below with the new compose.yml (it mounts
+`/mnt/speedy/lrclib` at `/lrclib`), and add to `config.toml`:
+
+```toml
+[lrclib_dump]
+dir = "/lrclib"
+```
+
+The "Refresh LRCLIB lyrics database" task (Dashboard > Scheduled Tasks)
+runs at startup and weekly. It downloads a newer dump only when LRCLIB has
+published one, resumes an interrupted download, unpacks and indexes it,
+deletes the download and the old database, then matches every song still
+without lyrics. Progress is in the task's bar and in `docker logs
+jellyfin-rs` (every 5%). To use a dump downloaded by hand instead, unpack
+it into the folder keeping its name (`lrclib-db-dump-<date>.sqlite3`), set
+`auto_download = false` under `[lrclib_dump]`, and run the task.
+
+---
+
 ## Upgrades
 
 Watchtower is told to skip this container. To upgrade:

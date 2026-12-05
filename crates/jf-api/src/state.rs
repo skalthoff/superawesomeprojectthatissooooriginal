@@ -35,6 +35,8 @@ pub struct AppState {
     pub downloads: crate::downloads::Downloads,
     /// Internet lyrics, unless turned off.
     pub lrclib: Option<jf_music::lrclib::LrcLib>,
+    /// The local LRCLIB database dump, looked in before the website.
+    pub lyrics_dump: crate::lyrics_dump::LyricsDump,
     /// Quick Connect codes waiting to be approved.
     pub quick_connect: crate::routes::quickconnect::Requests,
     /// Notifications to Discord, Slack and other webhooks.
@@ -128,6 +130,7 @@ impl AppState {
                 r.map_err(|e| tracing::warn!(error = %e, "LRCLIB client"))
                     .ok()
             });
+        let lyrics_dump = crate::lyrics_dump::LyricsDump::open(&config).await;
         let webhooks = jf_webhook::Webhooks::new(load_webhooks(&db).await);
         let streaming = jf_streaming::Streaming::new(db.clone(), &config.streaming)
             .with_musicbrainz(config.metadata.musicbrainz.then(|| {
@@ -146,6 +149,7 @@ impl AppState {
             webhooks,
             streaming,
             lrclib,
+            lyrics_dump,
             quick_connect: crate::routes::quickconnect::Requests::default(),
             transcoder,
             downloads,

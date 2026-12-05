@@ -56,6 +56,9 @@ pub struct Config {
     /// Where to look up lyrics for tracks that have none (LRCLIB); empty
     /// turns internet lyrics off.
     pub lrclib_url: String,
+    /// A local copy of the whole LRCLIB database, looked in before the
+    /// LRCLIB website.
+    pub lrclib_dump: LrclibDumpConfig,
     /// Minutes between automatic scans of every library; 0 turns them off.
     pub scan_interval_minutes: u64,
     /// Internet metadata (TMDB, MusicBrainz, ...).
@@ -75,6 +78,36 @@ pub struct Config {
     pub backup: BackupConfig,
     /// Spotify and Tidal: account linking, sync and share links.
     pub streaming: StreamingConfig,
+}
+
+/// The `[lrclib_dump]` table: LRCLIB's published database dump, kept
+/// locally so lyrics are matched without asking the website, which is only
+/// asked about tracks the dump doesn't have.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LrclibDumpConfig {
+    /// Where the dump is downloaded, unpacked and kept (hundreds of GB
+    /// while a new one is unpacked; put it on a big disk). Unset: no dump.
+    pub dir: Option<PathBuf>,
+    /// Download newer dumps by themselves (the "Refresh LRCLIB lyrics
+    /// database" task). Off: only a dump placed in `dir` by hand is used.
+    pub auto_download: bool,
+    /// Where the list of published dumps is (JSON, as lrclib.net's
+    /// db-dumps page reads it).
+    pub list_url: String,
+    /// Where dump files are downloaded from (`<base_url>/<file name>`).
+    pub download_url: String,
+}
+
+impl Default for LrclibDumpConfig {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            auto_download: true,
+            list_url: "https://lrclib-db-dumps.bu3nnyut4y9jfkdg.workers.dev".to_owned(),
+            download_url: "https://db-dumps.lrclib.net".to_owned(),
+        }
+    }
 }
 
 /// The `[streaming]` section: Spotify and Tidal. Each service is on once
@@ -373,6 +406,7 @@ impl Default for Config {
             probe_concurrency: 4,
             music_scan_concurrency: 8,
             lrclib_url: "https://lrclib.net".to_owned(),
+            lrclib_dump: LrclibDumpConfig::default(),
             scan_interval_minutes: 12 * 60,
             metadata: MetadataConfig::default(),
             opensubtitles: OpenSubtitlesConfig::default(),
@@ -509,6 +543,19 @@ fn normalise_base_url(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shipped_configs_parse() {
+        for text in [
+            include_str!("../../../deploy/config.toml"),
+            include_str!("../../../deploy/kenmore/config.toml"),
+        ] {
+            Config::parse(text).unwrap();
+        }
+        let c = Config::parse(include_str!("../../../deploy/kenmore/config.toml")).unwrap();
+        assert_eq!(c.lrclib_dump.dir.as_deref(), Some(Path::new("/lrclib")));
+        assert!(c.lrclib_dump.auto_download);
+    }
 
     #[test]
     fn empty_file_gives_defaults() {

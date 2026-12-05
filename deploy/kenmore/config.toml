@@ -24,3 +24,10 @@ ffprobe = "/usr/lib/jellyfin-ffmpeg/ffprobe"
 # once keeps the pool responsive for playback during a full scan.
 probe_concurrency = 4
 scan_interval_minutes = 720
+
+# Lyrics: a local copy of the whole LRCLIB database on the zpool (mounted
+# at /lrclib by compose.yml), kept up to date by the "Refresh LRCLIB lyrics
+# database" task. Songs it lacks are still looked up on lrclib.net.
+# RUNBOOK.md, "Lyrics database".
+[lrclib_dump]
+dir = "/lrclib"

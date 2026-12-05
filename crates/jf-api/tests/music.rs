@@ -1055,6 +1055,129 @@ async fn missing_lyrics_task() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+/// A small LRCLIB dump (LRCLIB's own tables) with lyrics for
+/// "Band - Known" only, as `dir/lrclib-db-dump-...sqlite3`.
+async fn fake_dump(dir: &Path) {
+    use std::str::FromStr;
+    let opts = sqlx::sqlite::SqliteConnectOptions::from_str("sqlite://")
+        .unwrap()
+        .filename(dir.join("lrclib-db-dump-20261119T035719Z.sqlite3"))
+        .create_if_missing(true);
+    let pool = sqlx::SqlitePool::connect_with(opts).await.unwrap();
+    for sql in [
+        "CREATE TABLE tracks (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, name_lower TEXT,
+           artist_name TEXT, artist_name_lower TEXT, album_name TEXT, album_name_lower TEXT,
+           duration FLOAT, last_lyrics_id INTEGER, created_at DATETIME, updated_at DATETIME)",
+        "CREATE TABLE lyrics (id INTEGER PRIMARY KEY AUTOINCREMENT, plain_lyrics TEXT,
+           synced_lyrics TEXT, track_id INTEGER, has_plain_lyrics BOOLEAN,
+           has_synced_lyrics BOOLEAN, instrumental BOOLEAN, source TEXT,
+           created_at DATETIME, updated_at DATETIME)",
+        "INSERT INTO tracks VALUES (77, 'Known', 'known', 'Band', 'band', 'Record', 'record',
+           NULL, 700, NULL, NULL)",
+        "INSERT INTO lyrics VALUES (700, 'From the dump', '[00:00.10]From the dump', 77, 1, 1, 0,
+           NULL, NULL, NULL)",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn lyrics_from_the_lrclib_dump() {
+    use std::sync::atomic::Ordering;
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    for (n, title) in [(2, "Known"), (3, "Unknown"), (4, "Later")] {
+        track(
+            m,
+            &format!("Band/Record/0{n} {title}.flac"),
+            &[("title", title), ("artist", "Band"), ("album", "Record")],
+        );
+    }
+    let dumps = tempfile::tempdir().unwrap();
+    fake_dump(dumps.path()).await;
+    let (url, calls) = fake_lrclib().await;
+    let mut config = Config {
+        lrclib_url: url,
+        ..Config::default()
+    };
+    config.lrclib_dump.dir = Some(dumps.path().to_owned());
+    config.lrclib_dump.auto_download = false;
+    config.metadata.enabled = false;
+    config.metadata.musicbrainz = false;
+    let h = Harness::with_config(config).await;
+    let lib = h
+        .state
+        .db
+        .create_library(
+            "Music",
+            Some("music"),
+            &[m.to_str().unwrap().to_owned()],
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    h.state.refresher.refresh_library(lib.id).await.unwrap();
+    let tracks = h
+        .get(&format!(
+            "/Items?ParentId={}&IncludeItemTypes=Audio&Recursive=true&SortBy=SortName",
+            lib.id
+        ))
+        .await;
+    let id = |name: &str| {
+        tracks["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["Name"] == name)
+            .unwrap()["Id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // In the dump: the website isn't asked.
+    let l = h.get(&format!("/Audio/{}/Lyrics", id("Known"))).await;
+    assert_eq!(l["Lyrics"][0]["Text"], "From the dump");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let stored = h
+        .state
+        .db
+        .stored_lyrics(id("Known").parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.source, "lrclib-dump");
+    assert_eq!(stored.remote_id.as_deref(), Some("77"));
+
+    // Not in the dump: the website is asked (and has nothing).
+    let (st, _) = h
+        .call("GET", &format!("/Audio/{}/Lyrics", id("Unknown")), None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Search lists the dump's match first, then the website's; picking it
+    // works without the website.
+    let found = h
+        .get(&format!("/Audio/{}/RemoteSearch/Lyrics", id("Known")))
+        .await;
+    assert_eq!(found[0]["Id"], "lrclib-77", "{found}");
+    assert_eq!(found[1]["Id"], "lrclib-42", "{found}");
+    let preview = h.get("/Providers/Lyrics/lrclib-77").await;
+    assert_eq!(preview["Lyrics"][0]["Text"], "From the dump");
+
+    // The refresh task indexes the dump in place, then matches the rest of
+    // the library: "Later" goes to the website once; "Unknown" missed
+    // after the dump was in place, so it isn't asked about again.
+    let result = h.run_task("RefreshLyricsDump").await;
+    assert_eq!(result["Status"], "Completed", "{result}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(h.state.lyrics_dump.get().await.unwrap().indexed().await);
+    let l = h.get(&format!("/Audio/{}/Lyrics", id("Known"))).await;
+    assert_eq!(l["Lyrics"][0]["Text"], "From the dump");
+}
+
 #[tokio::test]
 async fn personal_mixes_task() {
     let media = tempfile::tempdir().unwrap();

@@ -62,6 +62,16 @@ lyrics for tracks without a lyrics file are looked up, default
 `https://lrclib.net`; empty turns it off) and `scan_interval_minutes`
 (automatic rescans of every library, default 720; 0 turns them off).
 
+`[lrclib_dump]` keeps a local copy of the whole LRCLIB database so lyrics
+are matched offline, the way LRCLIB matches them (title, artist, album,
+duration within 2 s); only songs it lacks go to `lrclib_url`. Keys: `dir`
+(where it is downloaded and kept; unset turns it off; the download is about
+64 GB gzipped and unpacks larger, so use a big disk), `auto_download`
+(default true: the "Refresh LRCLIB lyrics database" task, at startup and
+weekly, fetches a newer dump when LRCLIB publishes one, resuming interrupted
+downloads), `list_url` and `download_url` (where dumps are listed and
+downloaded from, as lrclib.net/db-dumps does).
+
 ### Internet metadata
 
 New movies and series get metadata and artwork from TMDB; albums and

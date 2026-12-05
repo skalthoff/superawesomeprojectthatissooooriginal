@@ -3,7 +3,8 @@
 //!
 //! A track's lyrics come from, in order: a lyrics file next to it, lyrics
 //! embedded in its tags, lyrics stored earlier (downloaded or uploaded),
-//! and finally a LRCLIB lookup, whose result (or miss) is stored.
+//! the local LRCLIB database dump, and finally a LRCLIB website lookup;
+//! what the dump or website answers (or a miss) is stored.
 
 use std::path::PathBuf;
 
@@ -15,6 +16,7 @@ use jf_core::id::JfId;
 use jf_core::item::ItemKind;
 use jf_db::Item;
 use jf_music::lrclib::Record;
+use jf_music::lrclib_dump::Query as DumpQuery;
 use jf_music::lyrics::{Lyrics, parse};
 use serde_json::{Value, json};
 
@@ -26,6 +28,8 @@ use crate::state::AppState;
 /// How long a LRCLIB miss is remembered before asking again.
 const RETRY_MISS_DAYS: i64 = 30;
 const PROVIDER: &str = "LrcLib";
+/// The `lyrics.source` of matches from the local dump. Its ids are LRCLIB's.
+const DUMP_SOURCE: &str = "lrclib-dump";
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -92,35 +96,104 @@ fn signature(item: &Item) -> Option<(String, String, Option<String>, Option<f64>
     Some((artist, item.name.clone(), album, secs))
 }
 
+/// What the local LRCLIB dump matches a track by: any of its artists or
+/// album artists.
+fn dump_query(item: &Item) -> Option<DumpQuery> {
+    let names = |key: &str| -> Vec<String> {
+        item.metadata
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut artists = names("Artists");
+    for a in names("AlbumArtists") {
+        if !artists.contains(&a) {
+            artists.push(a);
+        }
+    }
+    let (_, title, album, seconds) = signature(item)?;
+    Some(DumpQuery {
+        artists,
+        title,
+        album,
+        seconds,
+    })
+}
+
 /// Lyrics for a track from any source, looking LRCLIB up if needed.
 pub(crate) async fn lyrics_for_track(s: &AppState, item: &Item) -> ApiResult<Option<Lyrics>> {
+    Ok(find_lyrics(s, item).await?.lyrics)
+}
+
+pub(crate) struct Found {
+    pub lyrics: Option<Lyrics>,
+    /// Whether the LRCLIB website was asked (callers going through the
+    /// whole library pace those requests).
+    pub asked_website: bool,
+}
+
+/// Lyrics for a track: its own files, then stored lyrics, then the local
+/// LRCLIB dump, then the LRCLIB website. What the dump or website answers,
+/// a miss included, is stored. A stored miss is tried again after
+/// `RETRY_MISS_DAYS`, or as soon as a newer dump is in place.
+pub(crate) async fn find_lyrics(s: &AppState, item: &Item) -> ApiResult<Found> {
+    let found = |lyrics, asked_website| Found {
+        lyrics,
+        asked_website,
+    };
     if let Some(text) = local(item).await {
-        return Ok(Some(parse(&text)));
+        return Ok(found(Some(parse(&text)), false));
     }
+    let dump = s.lyrics_dump.get().await;
     if let Some(stored) = s.db.stored_lyrics(item.id).await? {
         if let Some(text) = stored.content {
-            return Ok(Some(parse(&text)));
+            return Ok(found(Some(parse(&text)), false));
         }
         let age = chrono::Utc::now() - stored.fetched_at;
-        if age < chrono::Duration::days(RETRY_MISS_DAYS) {
-            return Ok(None);
+        let before_dump = dump
+            .as_ref()
+            .is_some_and(|d| stored.fetched_at < d.installed);
+        if age < chrono::Duration::days(RETRY_MISS_DAYS) && !before_dump {
+            return Ok(found(None, false));
+        }
+    }
+    if let (Some(d), Some(q)) = (&dump, dump_query(item)) {
+        match d.lookup(&q).await {
+            Ok(Some(r)) => {
+                let content = r.content();
+                s.db.store_lyrics(item.id, DUMP_SOURCE, Some(&r.id.to_string()), content)
+                    .await?;
+                return Ok(found(content.map(parse), false));
+            }
+            Ok(None) => {
+                if s.lrclib.is_none() {
+                    s.db.store_lyrics(item.id, DUMP_SOURCE, None, None).await?;
+                }
+            }
+            Err(e) => tracing::warn!(item = %item.id, error = %e, "LRCLIB dump lookup"),
         }
     }
     let (Some(client), Some((artist, title, album, secs))) = (&s.lrclib, signature(item)) else {
-        return Ok(None);
+        return Ok(found(None, false));
     };
     match client.get(&artist, &title, album.as_deref(), secs).await {
-        Ok(found) => {
-            let content = found.as_ref().and_then(Record::content);
-            let remote_id = found.as_ref().map(|r| r.id.to_string());
+        Ok(hit) => {
+            let content = hit.as_ref().and_then(Record::content);
+            let remote_id = hit.as_ref().map(|r| r.id.to_string());
             s.db.store_lyrics(item.id, "lrclib", remote_id.as_deref(), content)
                 .await?;
-            Ok(content.map(parse))
+            Ok(found(content.map(parse), true))
         }
         Err(e) => {
             // Not stored: try again next time.
             tracing::warn!(item = %item.id, error = %e, "LRCLIB lookup");
-            Ok(None)
+            Ok(found(None, true))
         }
     }
 }
@@ -214,19 +287,43 @@ async fn search(
 ) -> ApiResult<Json<Value>> {
     require_admin(&auth)?;
     let item = track(&s, &auth, id).await?;
-    let (Some(client), Some((artist, title, _, _))) = (&s.lrclib, signature(&item)) else {
-        return Ok(Json(json!([])));
-    };
-    let found = client
-        .search(&artist, &title)
-        .await
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let mut found: Vec<Record> = Vec::new();
+    if let (Some(d), Some(q)) = (s.lyrics_dump.get().await, dump_query(&item)) {
+        match d.search(&q.artists, &q.title).await {
+            Ok(r) => found = r,
+            Err(e) => tracing::warn!(error = %e, "LRCLIB dump search"),
+        }
+    }
+    if let (Some(client), Some((artist, title, _, _))) = (&s.lrclib, signature(&item)) {
+        let live = client
+            .search(&artist, &title)
+            .await
+            .map_err(|e| ApiError::BadRequest(e.to_string()));
+        match live {
+            Ok(live) => {
+                for r in live {
+                    if !found.iter().any(|f| f.id == r.id) {
+                        found.push(r);
+                    }
+                }
+            }
+            // The dump's answers are still worth showing.
+            Err(e) if !found.is_empty() => tracing::warn!(error = ?e, "LRCLIB search"),
+            Err(e) => return Err(e),
+        }
+    }
     Ok(Json(found.iter().filter_map(remote_info).collect()))
 }
 
 async fn fetch_remote(s: &AppState, lyric_id: &str) -> ApiResult<Record> {
-    let client = s.lrclib.as_ref().ok_or(ApiError::NotFound)?;
     let n = parse_remote_id(lyric_id).ok_or(ApiError::NotFound)?;
+    if let Some(d) = s.lyrics_dump.get().await
+        && let Ok(Some(r)) = d.by_id(n).await
+        && r.content().is_some()
+    {
+        return Ok(r);
+    }
+    let client = s.lrclib.as_ref().ok_or(ApiError::NotFound)?;
     client
         .by_id(n)
         .await

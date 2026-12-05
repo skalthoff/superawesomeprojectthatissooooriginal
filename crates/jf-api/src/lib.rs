@@ -24,6 +24,7 @@ mod library_jobs;
 pub mod lifecycle;
 mod listenbrainz;
 mod live;
+mod lyrics_dump;
 mod network;
 mod personal_mixes;
 mod policy;

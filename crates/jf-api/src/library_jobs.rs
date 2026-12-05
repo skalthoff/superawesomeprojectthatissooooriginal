@@ -80,16 +80,22 @@ pub async fn run_segment_scan(ctx: &Ctx) -> Result<(), String> {
 /// from clients).
 const LYRICS_RETRY_DAYS: i64 = 30;
 
-/// "Download missing lyrics": look every track without lyrics up on
-/// LRCLIB, unless the library disabled that fetcher.
+/// "Download missing lyrics": look every track without lyrics up in the
+/// local LRCLIB dump, then on the LRCLIB website, unless the library
+/// disabled that fetcher. Misses from before the dump in use was put in
+/// place are tried again.
 pub async fn run_missing_lyrics(ctx: &Ctx) -> Result<(), String> {
     let s = &ctx.state;
-    if s.lrclib.is_none() {
+    let dump = s.lyrics_dump.get().await;
+    if s.lrclib.is_none() && dump.is_none() {
         tracing::info!("LRCLIB is turned off in the config; nothing to do");
         return Ok(());
     }
     let libs = s.db.libraries().await.map_err(|e| e.to_string())?;
-    let retry_before = Utc::now() - chrono::Duration::days(LYRICS_RETRY_DAYS);
+    let mut retry_before = Utc::now() - chrono::Duration::days(LYRICS_RETRY_DAYS);
+    if let Some(d) = &dump {
+        retry_before = retry_before.max(d.installed);
+    }
     let (mut found, mut looked) = (0usize, 0usize);
     for (i, lib) in libs.iter().enumerate() {
         if provider_disabled(lib, "DisabledLyricFetchers", "LrcLib") {
@@ -116,13 +122,16 @@ pub async fn run_missing_lyrics(ctx: &Ctx) -> Result<(), String> {
                     continue;
                 };
                 looked += 1;
-                match crate::routes::lyrics::lyrics_for_track(s, &item).await {
-                    Ok(Some(_)) => found += 1,
-                    Ok(None) => {}
+                match crate::routes::lyrics::find_lyrics(s, &item).await {
+                    Ok(f) => {
+                        found += usize::from(f.lyrics.is_some());
+                        if f.asked_website {
+                            // Be gentle with a free service.
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                    }
                     Err(e) => tracing::warn!(item = %id, error = %e, "lyrics lookup"),
                 }
-                // Be gentle with a free service.
-                tokio::time::sleep(Duration::from_millis(250)).await;
             }
             library_progress(ctx, i, libs.len(), 0.5);
         }
