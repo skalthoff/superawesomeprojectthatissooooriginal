@@ -681,3 +681,48 @@ impl Db {
         Ok(out)
     }
 }
+
+impl Db {
+    /// Items of one kind carrying a provider id (an album by barcode).
+    pub async fn items_by_external(
+        &self,
+        provider: &str,
+        value: &str,
+        kind: &str,
+    ) -> Result<Vec<JfId>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT e.item_id FROM item_external_ids e JOIN items i ON i.id = e.item_id
+              WHERE e.provider = ? AND e.value = ? AND i.kind = ?",
+        )
+        .bind(provider)
+        .bind(value)
+        .bind(kind)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().filter_map(|(i,)| i.parse().ok()).collect())
+    }
+
+    /// The album of each track.
+    pub async fn albums_of(
+        &self,
+        tracks: &[JfId],
+    ) -> Result<std::collections::HashMap<JfId, JfId>> {
+        let mut out = std::collections::HashMap::new();
+        for chunk in tracks.chunks(400) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id, album_id FROM items WHERE album_id IS NOT NULL AND id IN ({marks})"
+            );
+            let mut q = sqlx::query_as::<_, (String, String)>(&sql);
+            for t in chunk {
+                q = q.bind(t.to_n());
+            }
+            for (t, a) in q.fetch_all(&self.pool).await? {
+                if let (Ok(t), Ok(a)) = (t.parse(), a.parse()) {
+                    out.insert(t, a);
+                }
+            }
+        }
+        Ok(out)
+    }
+}

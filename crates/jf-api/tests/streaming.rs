@@ -163,6 +163,40 @@ async fn link_flow_and_status() {
     );
     assert_eq!(s["Providers"][0]["LinkedUsers"], 0);
 
+    // The link page is public; resolving needs a user and a real link.
+    let (st, _, body) = call(
+        &svc,
+        None,
+        "GET",
+        "/link/spotify/track/4uLU6hMCjMI75M1A2tKUQC",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        String::from_utf8(body)
+            .unwrap()
+            .contains("Spotify or Tidal link")
+    );
+    let (st, _, _) = call(&svc, None, "GET", "/streaming/resolve?url=spotify:track:x").await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _, _) = call(
+        &svc,
+        Some("bo"),
+        "GET",
+        "/streaming/resolve?url=https%3A%2F%2Fexample.com%2Fx",
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // No app secret and bo hasn't linked Spotify: nothing to read with.
+    let (st, _, _) = call(
+        &svc,
+        Some("bo"),
+        "GET",
+        "/streaming/resolve?url=spotify:track:abc",
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
     let (st, _, body) = call(&svc, Some("adm"), "GET", "/web/ConfigurationPages").await;
     assert_eq!(st, StatusCode::OK);
     assert!(
