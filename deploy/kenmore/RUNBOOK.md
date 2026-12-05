@@ -270,9 +270,11 @@ sudo tar --exclude='*/cache/*' --exclude='*/transcodes/*' \
 **C4. Fresh import.**
 
 ```sh
-# Drop the trial data but keep the prescan from C0.
+# Drop the trial data but keep the prescan from C0, the trickplay tiles
+# (item ids are stable, so the import reuses them instead of copying tens of
+# GB again) and the logs.
 sudo find /mnt/jellyfin-ssd/jellyfin-rs/data -mindepth 1 -maxdepth 1 \
-  ! -name import-prescan.db -exec rm -rf {} +
+  ! -name import-prescan.db ! -name trickplay ! -name log -exec rm -rf {} +
 docker compose run --rm importer
 ```
 
