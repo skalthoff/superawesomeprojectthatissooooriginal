@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use jf_core::media::{MediaInfo, MediaStream};
 
-use crate::command::{EncodeSpec, FileContainer, VideoIn, VideoOut};
+use crate::command::{BurnIn, EncodeSpec, FileContainer, VideoIn, VideoOut};
 use crate::decision::{AudioTarget, EncoderSupport, chosen_audio, main_video};
 use crate::ladder::Level;
 use crate::segments::Layout;
@@ -208,9 +208,86 @@ pub fn subtitle_indexes(info: &MediaInfo) -> Vec<i32> {
         .collect()
 }
 
-/// What the encoder needs for the copy `t` of `input`.
+/// The tracks a copy is made with, when the phone picked them: an audio
+/// stream, and a subtitle burned into the picture (ffprobe indexes).
+#[derive(Debug, Clone, Default)]
+pub struct Picks {
+    pub audio: Option<i32>,
+    pub burn_in: Option<(i32, BurnIn)>,
+}
+
+impl Picks {
+    /// The tracks `audio` and `subtitle` of `info` (whose streams include
+    /// sidecar subtitle files). A subtitle that can't be burned in is
+    /// left out.
+    #[must_use]
+    pub fn new(info: &MediaInfo, audio: Option<i32>, subtitle: Option<i32>) -> Self {
+        let audio = audio.filter(|i| {
+            info.streams
+                .iter()
+                .any(|s| s.kind == "Audio" && s.index == *i)
+        });
+        let burn_in = subtitle
+            .filter(|i| *i >= 0)
+            .and_then(|i| burn_in_for(info, i).map(|b| (i, b)));
+        Self { audio, burn_in }
+    }
+
+    /// Part of the copy's cache name; empty for the file's defaults.
+    #[must_use]
+    pub fn key(&self) -> String {
+        match (self.audio, &self.burn_in) {
+            (None, None) => String::new(),
+            (a, s) => format!(
+                "a{}-s{}",
+                a.map_or("d".to_owned(), |a| a.to_string()),
+                s.as_ref().map_or("n".to_owned(), |(i, _)| i.to_string())
+            ),
+        }
+    }
+}
+
+/// How to burn subtitle stream `index` of `info` into the picture.
+fn burn_in_for(info: &MediaInfo, index: i32) -> Option<BurnIn> {
+    let s = info
+        .streams
+        .iter()
+        .find(|s| s.kind == "Subtitle" && s.index == index)?;
+    if s.is_external {
+        return s
+            .is_text_subtitle_stream
+            .then(|| s.path.clone())
+            .flatten()
+            .map(|p| BurnIn::ExternalText {
+                path: PathBuf::from(p),
+                fonts_dir: None,
+            });
+    }
+    if s.is_text_subtitle_stream {
+        let ordinal = info
+            .streams
+            .iter()
+            .filter(|x| x.kind == "Subtitle" && !x.is_external && x.index < index)
+            .count();
+        Some(BurnIn::EmbeddedText {
+            subtitle_ordinal: ordinal,
+            fonts_dir: None,
+        })
+    } else {
+        Some(BurnIn::Bitmap { index })
+    }
+}
+
+/// What the encoder needs for the copy `t` of `input`, with the file's
+/// default tracks.
 #[must_use]
 pub fn encode_spec(input: PathBuf, info: &MediaInfo, t: &Target) -> EncodeSpec {
+    encode_spec_with(input, info, t, &Picks::default())
+}
+
+/// What the encoder needs for the copy `t` of `input`, with `picks`.
+#[must_use]
+pub fn encode_spec_with(input: PathBuf, info: &MediaInfo, t: &Target, picks: &Picks) -> EncodeSpec {
     let v: Option<&MediaStream> = main_video(info);
     let video_in = VideoIn {
         index: v.map_or(0, |v| v.index),
@@ -224,7 +301,7 @@ pub fn encode_spec(input: PathBuf, info: &MediaInfo, t: &Target) -> EncodeSpec {
     };
     let duration = info.run_time_ticks.map_or(0.0, |t| t as f64 / 10_000_000.0);
     let fps = v.and_then(|v| v.real_frame_rate.or(v.average_frame_rate));
-    let audio = chosen_audio(info, None);
+    let audio = chosen_audio(info, picks.audio);
     EncodeSpec {
         input,
         video_in,
@@ -249,7 +326,7 @@ pub fn encode_spec(input: PathBuf, info: &MediaInfo, t: &Target) -> EncodeSpec {
             channels: 2,
             bitrate: Some(t.audio_bitrate),
         }),
-        burn_in: None,
+        burn_in: picks.burn_in.as_ref().map(|(_, b)| b.clone()),
         audio_sample_rate: None,
     }
 }
@@ -579,5 +656,39 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn picked_tracks_are_used_and_named() {
+        let mut i = info(1920, 1080, 10_000_000, false);
+        i.streams.push(MediaStream {
+            kind: "Audio".into(),
+            index: 4,
+            codec: Some("aac".into()),
+            ..MediaStream::default()
+        });
+        i.streams[2].is_text_subtitle_stream = true;
+        let t = plan(&i, Some("mkv"), ANDROID, ARC, Settings::default()).unwrap();
+        assert_eq!(Picks::default().key(), "");
+        // A track the file doesn't have is ignored.
+        assert!(Picks::new(&i, Some(9), None).audio.is_none());
+        let p = Picks::new(&i, Some(4), Some(2));
+        assert_eq!(p.key(), "a4-s2");
+        let spec = encode_spec_with("/m/a.mkv".into(), &i, &t, &p);
+        assert_eq!(spec.audio_index, Some(4));
+        assert!(matches!(
+            spec.burn_in,
+            Some(BurnIn::EmbeddedText {
+                subtitle_ordinal: 0,
+                ..
+            })
+        ));
+        // A bitmap track is burned in by index; "off" burns nothing.
+        i.streams[2].is_text_subtitle_stream = false;
+        assert!(matches!(
+            Picks::new(&i, None, Some(2)).burn_in,
+            Some((2, BurnIn::Bitmap { index: 2 }))
+        ));
+        assert!(Picks::new(&i, None, Some(-1)).burn_in.is_none());
     }
 }
