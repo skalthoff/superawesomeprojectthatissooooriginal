@@ -1,5 +1,5 @@
 //! ListenBrainz similar artists and popularity, cached by MusicBrainz id
-//! (migration 0170). The refresh task fills these; the recommender reads
+//! (migration 0175). The refresh task fills these; the recommender reads
 //! them.
 
 use std::collections::HashMap;
