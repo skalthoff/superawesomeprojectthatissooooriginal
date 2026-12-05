@@ -31,6 +31,22 @@ impl Harness {
     }
 
     async fn with_lrclib(lrclib_url: String) -> Self {
+        Self::with_config(Config {
+            lrclib_url,
+            ..Config::default()
+        })
+        .await
+    }
+
+    /// No internet metadata lookups: scans don't wait on the network.
+    async fn offline() -> Self {
+        let mut config = Config::default();
+        config.metadata.enabled = false;
+        config.metadata.musicbrainz = false;
+        Self::with_config(config).await
+    }
+
+    async fn with_config(config: Config) -> Self {
         let db = Db::open_in_memory().await.unwrap();
         let user = db
             .create_user("admin", None, &json!({"IsAdministrator": true}), &json!({}))
@@ -52,8 +68,7 @@ impl Harness {
         let cache = tempfile::tempdir().unwrap();
         let config = Config {
             cache_dir: cache.path().to_owned(),
-            lrclib_url,
-            ..Config::default()
+            ..config
         };
         let state = AppState::new(db, config).await.unwrap();
         Self {
@@ -114,6 +129,11 @@ impl Harness {
 
 /// One second of tagged silence.
 fn track(root: &Path, rel: &str, meta: &[(&str, &str)]) {
+    track_secs(root, rel, meta, 1);
+}
+
+/// Tagged silence, `secs` long.
+fn track_secs(root: &Path, rel: &str, meta: &[(&str, &str)], secs: u32) {
     let p = root.join(rel);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     let mut cmd = Command::new("ffmpeg");
@@ -126,7 +146,7 @@ fn track(root: &Path, rel: &str, meta: &[(&str, &str)]) {
         "-i",
         "anullsrc=r=44100:cl=mono",
     ])
-    .args(["-t", "1"]);
+    .args(["-t", &secs.to_string()]);
     for (k, v) in meta {
         cmd.arg("-metadata").arg(format!("{k}={v}"));
     }
@@ -849,13 +869,20 @@ impl Harness {
             .as_str()
             .unwrap()
             .to_owned();
+        let before =
+            self.get(&format!("/ScheduledTasks/{id}")).await["LastExecutionResult"]["EndTimeUtc"]
+                .clone();
         let (st, _) = self
             .call("POST", &format!("/ScheduledTasks/Running/{id}"), None)
             .await;
         assert_eq!(st, StatusCode::NO_CONTENT);
         for _ in 0..300 {
             let t = self.get(&format!("/ScheduledTasks/{id}")).await;
-            if t["State"] == "Idle" && t["LastExecutionResult"].is_object() {
+            // A run that ended after this one was asked for.
+            if t["State"] == "Idle"
+                && t["LastExecutionResult"].is_object()
+                && t["LastExecutionResult"]["EndTimeUtc"] != before
+            {
                 return t["LastExecutionResult"].clone();
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -1026,4 +1053,150 @@ async fn missing_lyrics_task() {
     // Stored, so a second run asks nothing.
     h.run_task("DownloadLyrics").await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn personal_mixes_task() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    let artists = [
+        ("Boards of Canada", "Electronic"),
+        ("Aphex Twin", "Electronic"),
+        ("Autechre", "Electronic"),
+        ("Four Tet", "Electronic"),
+        ("Nick Drake", "Folk"),
+        ("Joni Mitchell", "Folk"),
+    ];
+    for (artist, genre) in artists {
+        for n in 1..=4 {
+            let title = format!("{artist} song {n}");
+            // Long enough not to count as an interlude.
+            track_secs(
+                m,
+                &format!("{artist}/Album/0{n} - {title}.flac"),
+                &[
+                    ("title", &title),
+                    ("artist", artist),
+                    ("album_artist", artist),
+                    ("album", &format!("{artist} album")),
+                    ("track", &n.to_string()),
+                    ("genre", genre),
+                ],
+                60,
+            );
+        }
+    }
+    let h = Harness::offline().await;
+    let lib = h
+        .state
+        .db
+        .create_library(
+            "Music",
+            Some("music"),
+            &[m.to_str().unwrap().to_owned()],
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    h.state.refresher.refresh_library(lib.id).await.unwrap();
+    let tracks = h
+        .get(&format!(
+            "/Items?ParentId={}&IncludeItemTypes=Audio&Recursive=true&Fields=Artists",
+            lib.id
+        ))
+        .await;
+    // The listener loves Boards of Canada, Aphex Twin and Nick Drake.
+    for t in tracks["Items"].as_array().unwrap() {
+        let artist = t["Artists"][0].as_str().unwrap();
+        let name = t["Name"].as_str().unwrap();
+        if ["Boards of Canada", "Aphex Twin", "Nick Drake"].contains(&artist)
+            && !name.ends_with('4')
+        {
+            let (st, _) = h
+                .call(
+                    "POST",
+                    &format!("/UserFavoriteItems/{}", t["Id"].as_str().unwrap()),
+                    None,
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+    }
+    let playlists_uri = format!(
+        "/Users/{}/Items?IncludeItemTypes=Playlist&Recursive=true&SortBy=SortName",
+        h.user
+    );
+
+    // Off by default: the task does nothing.
+    let result = h.run_task("RefreshPersonalMixes").await;
+    assert_eq!(result["Status"], "Completed", "{result}");
+    assert_eq!(names(&h.get(&playlists_uri).await), Vec::<String>::new());
+
+    let (st, _) = h
+        .call(
+            "POST",
+            "/System/Configuration",
+            Some(json!({"EnablePersonalMixes": true})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let result = h.run_task("RefreshPersonalMixes").await;
+    assert_eq!(result["Status"], "Completed", "{result}");
+    let made = h.get(&playlists_uri).await;
+    let made_names = names(&made);
+    assert!(
+        made_names.iter().any(|n| n.starts_with("My Mix 1 \u{b7} ")),
+        "{made_names:?}"
+    );
+    assert!(
+        made_names.contains(&"My Daily Discovery".to_owned()),
+        "{made_names:?}"
+    );
+    // Discovery has only songs the listener hasn't favourited.
+    let disco = made["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["Name"] == "My Daily Discovery")
+        .unwrap()["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let entries = h
+        .get(&format!("/Playlists/{disco}/Items?UserId={}", h.user))
+        .await;
+    let entries = entries["Items"].as_array().unwrap();
+    assert!(!entries.is_empty());
+    for e in entries {
+        assert_ne!(e["UserData"]["IsFavorite"], true, "{e}");
+    }
+
+    // A renamed mix keeps its name; a deleted one isn't made again.
+    let mix1 = made["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["Name"].as_str().unwrap().starts_with("My Mix 1"))
+        .unwrap()["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.state
+        .db
+        .update_playlist(mix1.parse().unwrap(), Some("Mine now"), None, None)
+        .await
+        .unwrap();
+    let (st, _) = h.call("DELETE", &format!("/Items/{disco}"), None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let result = h.run_task("RefreshPersonalMixes").await;
+    assert_eq!(result["Status"], "Completed", "{result}");
+    let after = names(&h.get(&playlists_uri).await);
+    assert!(after.contains(&"Mine now".to_owned()), "{after:?}");
+    assert!(
+        !after.contains(&"My Daily Discovery".to_owned()),
+        "{after:?}"
+    );
+    assert_eq!(after.len(), made_names.len() - 1, "{after:?}");
+    // The engine doesn't learn from its own playlists.
+    assert!(h.state.db.rec_playlist_entries().await.unwrap().is_empty());
 }

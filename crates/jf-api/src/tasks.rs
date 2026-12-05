@@ -285,6 +285,14 @@ pub static TASKS: &[TaskDef] = &[
         defaults: |_| vec![Trigger::every(Duration::from_secs(24 * 3600))],
     },
     TaskDef {
+        key: "RefreshPersonalMixes",
+        id_seed: "JellyfinRsPersonalMixesTask",
+        name: "Refresh personal music mixes",
+        description: "Rebuilds each listener's My Mix, Daily Discovery and New Arrivals playlists. Runs only when EnablePersonalMixes is on.",
+        category: LIBRARY,
+        defaults: |_| vec![Trigger::daily(5)],
+    },
+    TaskDef {
         key: "DeleteTranscodeFiles",
         id_seed: "DeleteTranscodeFileTask",
         name: "Clean Transcode Directory",
@@ -828,6 +836,7 @@ async fn run_task(key: &str, ctx: &Ctx) -> Result<(), String> {
         "DownloadLyrics" => crate::library_jobs::run_missing_lyrics(ctx).await,
         "DownloadSubtitles" => crate::library_jobs::run_missing_subtitles(ctx).await,
         "AudioNormalization" => crate::library_jobs::run_audio_normalization(ctx).await,
+        "RefreshPersonalMixes" => crate::personal_mixes::run(ctx).await,
         "DeleteTranscodeFiles" => {
             // Transcoded segments are a deliberate cache (fast restarts and
             // seeks); keep it to its size budget rather than emptying it.

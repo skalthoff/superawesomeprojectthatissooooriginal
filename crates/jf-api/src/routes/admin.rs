@@ -250,6 +250,9 @@ fn default_config() -> Value {
         "EnableSmartHomeRows": true,
         // IANA zone for home-row habits; empty: the container's TZ.
         "HomeRowsTimeZone": "",
+        // jellyfin-rs: daily My Mix / Daily Discovery / New Arrivals
+        // playlists for each music listener (personal_mixes task).
+        "EnablePersonalMixes": false,
     })
 }
 

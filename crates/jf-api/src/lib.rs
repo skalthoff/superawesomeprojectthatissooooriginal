@@ -23,6 +23,7 @@ mod library_jobs;
 pub mod lifecycle;
 mod live;
 mod network;
+mod personal_mixes;
 mod policy;
 mod query;
 mod routes;

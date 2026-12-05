@@ -7,7 +7,9 @@ use std::time::Instant;
 use chrono::{Duration, Utc};
 use jf_core::id::JfId;
 use jf_core::item::ItemKind;
-use jf_recommend::{EventInput, EventKind, ItemInput, MixSeed, Model, Params, Scope, Snapshot};
+use jf_recommend::{
+    EventInput, EventKind, ItemInput, MixSeed, Model, Params, PersonalMixOptions, Scope, Snapshot,
+};
 
 const MIN: i64 = 60 * 10_000_000;
 
@@ -160,5 +162,17 @@ fn kenmore_sized_library() {
     let s = m.similar(movies[3], &Scope::default(), 12);
     assert!(!s.is_empty());
     println!("similar movie: {:?}", t.elapsed());
+    let t = Instant::now();
+    let mixes = m.personal_mixes(music_user, &scope, &PersonalMixOptions::default(), 1);
+    assert!(mixes.len() >= 2, "{}", mixes.len());
+    println!(
+        "personal mixes ({}): {:?}",
+        mixes
+            .iter()
+            .map(|x| x.title())
+            .collect::<Vec<_>>()
+            .join(" | "),
+        t.elapsed()
+    );
     assert!(build.as_secs() < 60);
 }

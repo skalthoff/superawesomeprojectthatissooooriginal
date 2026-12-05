@@ -28,10 +28,10 @@ pub enum MixSeed {
 }
 
 /// A small, fast, seedable random source (SplitMix64).
-struct Rng(u64);
+pub(crate) struct Rng(pub u64);
 
 impl Rng {
-    fn next(&mut self) -> f32 {
+    pub(crate) fn next(&mut self) -> f32 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -46,10 +46,10 @@ const MIN_TRACK_TICKS: i64 = 40 * 10_000_000;
 /// Longer than this is a DJ mix or a live set.
 const LONG_TRACK_TICKS: i64 = 15 * 60 * 10_000_000;
 
-struct Seeds {
-    tracks: Vec<Ix>,
-    artists: Vec<u32>,
-    genre: Option<String>,
+pub(crate) struct Seeds {
+    pub tracks: Vec<Ix>,
+    pub artists: Vec<u32>,
+    pub genre: Option<String>,
 }
 
 impl Model {
@@ -162,6 +162,32 @@ impl Model {
         let Some(seeds) = self.resolve(seed) else {
             return Vec::new();
         };
+        let mut first: Vec<Ix> = Vec::new();
+        if let MixSeed::Item(id) = seed
+            && let Some(&i) = self.index.get(id)
+            && self.nodes[i as usize].kind == ItemKind::Audio
+            && self.visible(i, scope)
+        {
+            first.push(i);
+        }
+        self.grow_mix(&seeds, &first, scope, limit, nonce, &HashSet::new())
+            .into_iter()
+            .map(|i| self.nodes[i as usize].id)
+            .collect()
+    }
+
+    /// Grow a mix from resolved seeds: score candidates around the seed
+    /// artists and tracks, then sequence them. `exclude` are tracks that
+    /// must not appear (e.g. already used by another personal mix).
+    pub(crate) fn grow_mix(
+        &self,
+        seeds: &Seeds,
+        first: &[Ix],
+        scope: &Scope<'_>,
+        limit: usize,
+        nonce: u64,
+        exclude: &HashSet<Ix>,
+    ) -> Vec<Ix> {
         if limit == 0 {
             return Vec::new();
         }
@@ -235,7 +261,7 @@ impl Model {
         let mut scored: Vec<(Ix, f32)> = Vec::new();
         for c in cands {
             let n = &self.nodes[c as usize];
-            if !self.visible(c, scope) {
+            if exclude.contains(&c) || !self.visible(c, scope) {
                 continue;
             }
             if n.runtime.is_some_and(|r| r < MIN_TRACK_TICKS) && !seed_set.contains(&c) {
@@ -274,24 +300,13 @@ impl Model {
         }
         scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
 
-        let mut first: Vec<Ix> = Vec::new();
-        if let MixSeed::Item(id) = seed
-            && let Some(&i) = self.index.get(id)
-            && self.nodes[i as usize].kind == ItemKind::Audio
-            && self.visible(i, scope)
-        {
-            first.push(i);
-        }
-        self.sequence(&first, scored, &seeds.artists, limit)
-            .into_iter()
-            .map(|i| self.nodes[i as usize].id)
-            .collect()
+        self.sequence(first, scored, &seeds.artists, limit)
     }
 
     /// Order scored tracks into a playlist: an artist doesn't come back
     /// within three tracks, and no artist or album takes over the mix. The
     /// rules relax if there aren't enough tracks to follow them.
-    fn sequence(
+    pub(crate) fn sequence(
         &self,
         first: &[Ix],
         mut rest: Vec<(Ix, f32)>,

@@ -15,8 +15,10 @@
 //!    the earlier passes and the Jellyfin import left empty.
 
 mod local;
+mod personal_mixes;
 mod recommend;
 
+pub use personal_mixes::{Listener, PersonalMixReport, refresh_personal_mixes};
 pub use recommend::{RecommendError, Recommender};
 pub mod identify;
 pub mod music;

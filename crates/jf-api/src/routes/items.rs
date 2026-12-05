@@ -76,26 +76,31 @@ pub fn viewer(auth: &Authed, named: Option<JfId>) -> ApiResult<Viewer> {
         (Some(n), _) => Some(n),
         (None, m) => m,
     };
-    let libraries = auth.user.as_ref().and_then(|(u, _)| {
-        let all = u
-            .policy
-            .get("EnableAllFolders")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        (!all).then(|| {
-            u.policy
-                .get("EnabledFolders")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str()?.parse().ok())
-                .collect()
-        })
-    });
+    let libraries = auth
+        .user
+        .as_ref()
+        .and_then(|(u, _)| policy_libraries(&u.policy));
     Ok(Viewer {
         user,
         libraries,
         is_admin: auth.is_admin(),
+    })
+}
+
+/// The libraries a user policy allows, `None` for all of them.
+pub fn policy_libraries(policy: &Value) -> Option<Vec<JfId>> {
+    let all = policy
+        .get("EnableAllFolders")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    (!all).then(|| {
+        policy
+            .get("EnabledFolders")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str()?.parse().ok())
+            .collect()
     })
 }
 

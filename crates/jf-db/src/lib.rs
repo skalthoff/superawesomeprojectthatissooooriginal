@@ -15,6 +15,7 @@ mod lyrics;
 mod music;
 mod name_images;
 mod names;
+mod personal_mixes;
 mod play_events;
 mod playlists;
 mod recommend;
@@ -50,6 +51,7 @@ pub use music::{
     TrackUpdate,
 };
 pub use names::{NameQuery, name_id, year_id};
+pub use personal_mixes::GeneratedPlaylist;
 pub use play_events::{Play, PlayEvent, PlayEventKind, PlaybackSoFar};
 pub use playlists::{NewPlaylist, NewPlaylistEntry, PlaylistInfo, playlists_folder_id};
 pub use recommend::{RecEvent, RecItem, RecUserData};
