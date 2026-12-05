@@ -929,6 +929,12 @@ async fn copy_tiles(from: &Path, to: &Path, tiles: i64) -> bool {
         tokio::fs::create_dir_all(to).await?;
         for n in 0..tiles {
             let f = format!("{n}.jpg");
+            // A re-import over a kept trickplay dir: item ids are stable, so
+            // a tile of the same size is already the right one. Skipping it
+            // saves re-reading tens of GB from the media disks.
+            if same_size(&from.join(&f), &to.join(&f)).await {
+                continue;
+            }
             tokio::fs::copy(from.join(&f), to.join(&f)).await?;
         }
         Ok::<_, std::io::Error>(())
@@ -940,6 +946,13 @@ async fn copy_tiles(from: &Path, to: &Path, tiles: i64) -> bool {
             let _ = tokio::fs::remove_dir_all(to).await;
             false
         }
+    }
+}
+
+async fn same_size(a: &Path, b: &Path) -> bool {
+    match (tokio::fs::metadata(a).await, tokio::fs::metadata(b).await) {
+        (Ok(a), Ok(b)) => b.is_file() && a.len() == b.len(),
+        _ => false,
     }
 }
 
@@ -1213,6 +1226,23 @@ pub(crate) struct OldItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn copy_tiles_skips_tiles_already_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("0.jpg"), b"aaaa").unwrap();
+        std::fs::write(from.join("1.jpg"), b"bbbb").unwrap();
+        // 0.jpg kept from an earlier import (same size, marked so we can
+        // tell it wasn't rewritten); 1.jpg is stale (different size).
+        std::fs::write(to.join("0.jpg"), b"KEPT").unwrap();
+        std::fs::write(to.join("1.jpg"), b"old").unwrap();
+        assert!(copy_tiles(&from, &to, 2).await);
+        assert_eq!(std::fs::read(to.join("0.jpg")).unwrap(), b"KEPT");
+        assert_eq!(std::fs::read(to.join("1.jpg")).unwrap(), b"bbbb");
+    }
 
     #[test]
     fn dates_and_paths() {
