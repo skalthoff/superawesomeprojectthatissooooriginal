@@ -15,6 +15,12 @@
 //! right away, so a season encodes back to back while the first episode
 //! is waited for.
 //!
+//! Jellyfin for iOS saves whatever it is sent, errors included, so it
+//! can't be asked to come back. With its "transcoded downloads" setting on
+//! it asks `PlaybackInfo` first (with HLS taken out of its profile) and
+//! downloads the `TranscodingUrl`; that points at the copy, which is
+//! started at once and sent as it is written (fragmented MP4).
+//!
 //! The queue is in memory: after a restart, the apps' retries queue their
 //! copies again. Encodes run one at a time, in one of the GPU's slots.
 
@@ -23,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use axum::body::Bytes;
 use jf_core::config::Downloads as Config;
 use jf_core::media::MediaInfo;
 use jf_transcode::DeviceProfile;
@@ -38,6 +45,27 @@ const FAILED_FOR: Duration = Duration::from_secs(6 * 3600);
 const KEEP_RECENT: Duration = Duration::from_secs(3600);
 /// Encode speed assumed before one has been measured, x real time.
 const ASSUMED_SPEED: f64 = 8.0;
+/// A download being sent as it's made gets a byte at least this often,
+/// so the phone doesn't time out (iOS gives up after 60 s of nothing).
+const KEEPALIVE: Duration = Duration::from_secs(15);
+/// Room in the waiting `free` box: a byte per [`KEEPALIVE`] lasts a day
+/// and a half.
+const PAD: u64 = 8192;
+
+/// What an iPhone download gets.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Live {
+    /// The finished copy.
+    Ready(PathBuf),
+    /// Being made; send it as it grows.
+    Making(PathBuf),
+}
+
+enum Making {
+    Busy,
+    Done,
+    Failed,
+}
 
 /// What a download request gets.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,15 +160,9 @@ impl Downloads {
         let Some(id) = client.device_id.clone() else {
             return;
         };
-        let codecs = profile_video_codecs(profile);
-        if codecs.is_empty() {
+        let Some(dev) = device_from(profile, is_apple(client)) else {
             // A music player's profile, or none worth keeping.
             return;
-        }
-        let dev = Device {
-            av1: codecs.contains(&VideoCodec::Av1),
-            hevc: codecs.contains(&VideoCodec::Hevc),
-            apple: is_apple(client),
         };
         self.inner.state.lock().unwrap().devices.insert(id, dev);
     }
@@ -248,6 +270,219 @@ impl Downloads {
         }
     }
 
+    /// The copy an iPhone would download of `input`, and where it lives:
+    /// `None` when the original is about as small (unless `force`: the
+    /// phone can't play the original), too big for the cache, or the copy
+    /// failed lately.
+    pub async fn copy_for(
+        &self,
+        input: &Path,
+        info: &MediaInfo,
+        dev: Device,
+        force: bool,
+    ) -> Option<(Target, PathBuf)> {
+        if !self.enabled() {
+            return None;
+        }
+        let ext = input.extension().and_then(|e| e.to_str());
+        let enc = self.inner.transcoder.hardware().encoders;
+        let target = if force {
+            copies::target(info, ext, dev, enc, self.settings())
+        } else {
+            copies::plan(info, ext, dev, enc, self.settings())
+        }?;
+        let duration = info.run_time_ticks.map_or(0.0, |t| t as f64 / 10_000_000.0);
+        if target.estimated_size(duration) > self.budget() {
+            return None;
+        }
+        let out = self.path_for(input, &target).await?;
+        let failed = matches!(
+            self.inner.state.lock().unwrap().jobs.get(&out),
+            Some(Job { status: Status::Failed(at), .. }) if at.elapsed() < FAILED_FOR
+        );
+        (!failed).then_some((target, out))
+    }
+
+    /// An iPhone downloading `input`: the copy if it's made, else start
+    /// making it now (ahead of the queue) and say where it is being
+    /// written, to be sent as it grows (see [`Downloads::stream`]). The
+    /// iPhone app saves whatever it is sent, error or not, so it can't be
+    /// asked to come back later. `None`: send the original.
+    pub async fn live(
+        &self,
+        input: &Path,
+        info: &MediaInfo,
+        dev: Device,
+        force: bool,
+    ) -> Option<Live> {
+        let (target, out) = self.copy_for(input, info, dev, force).await?;
+        if tokio::fs::try_exists(&out).await.unwrap_or(false) {
+            jf_transcode::cache::touch(&out);
+            return Some(Live::Ready(out));
+        }
+        let start = {
+            let mut st = self.inner.state.lock().unwrap();
+            if let Some(Job {
+                status: Status::Failed(_),
+                ..
+            }) = st.jobs.get(&out)
+            {
+                st.jobs.remove(&out);
+            }
+            if !st.jobs.contains_key(&out) {
+                tracing::info!(input = %input.display(), copy = %target.name(), "iPhone download copy");
+                let duration = info.run_time_ticks.map_or(0.0, |t| t as f64 / 10_000_000.0);
+                st.jobs.insert(
+                    out.clone(),
+                    Job {
+                        spec: copies::encode_spec(input.to_owned(), info, &target),
+                        subtitles: copies::subtitle_indexes(info),
+                        target,
+                        duration,
+                        status: Status::Queued,
+                    },
+                );
+            }
+            // Queued behind other copies: take it out and start it now.
+            st.queue.retain(|p| p != &out);
+            begin(&mut st, &out)
+        };
+        if let Some(job) = start {
+            let me = self.clone();
+            let out = out.clone();
+            tokio::spawn(async move { me.run(out, job).await });
+        }
+        Some(Live::Making(out))
+    }
+
+    /// Where the copy at `out` stands.
+    fn progress_of(&self, out: &Path) -> Making {
+        match self.inner.state.lock().unwrap().jobs.get(out) {
+            Some(Job {
+                status: Status::Failed(_),
+                ..
+            }) => Making::Failed,
+            Some(_) => Making::Busy,
+            None if out.exists() => Making::Done,
+            None => Making::Failed,
+        }
+    }
+
+    /// The copy at `out` as it is written, start to end. While the GPU is
+    /// busy and nothing has been written yet, the body starts with an MP4
+    /// `free` box, fed a byte at a time so the phone doesn't give up
+    /// waiting; players skip it.
+    #[must_use]
+    pub fn stream(&self, out: PathBuf) -> tokio::sync::mpsc::Receiver<std::io::Result<Bytes>> {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let me = self.clone();
+        tokio::spawn(async move { me.feed(out, tx).await });
+        rx
+    }
+
+    async fn feed(&self, out: PathBuf, tx: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>) {
+        use tokio::io::AsyncReadExt;
+        let part = copies::part_path(&out);
+        let mut owed: Option<u64> = None;
+        let mut quiet = Instant::now();
+        // Wait for the encode to start writing.
+        let (mut file, mut finished) = loop {
+            match self.progress_of(&out) {
+                Making::Done => match tokio::fs::File::open(&out).await {
+                    Ok(f) => break (f, true),
+                    Err(_) => return,
+                },
+                Making::Failed => return,
+                Making::Busy => {
+                    if std::fs::metadata(&part).is_ok_and(|m| m.len() > 0)
+                        && let Ok(f) = tokio::fs::File::open(&part).await
+                    {
+                        break (f, false);
+                    }
+                }
+            }
+            if quiet.elapsed() >= KEEPALIVE {
+                let chunk = match owed {
+                    None => {
+                        owed = Some(PAD);
+                        let mut b = ((PAD + 8) as u32).to_be_bytes().to_vec();
+                        b.extend_from_slice(b"free");
+                        b
+                    }
+                    Some(0) => return,
+                    Some(n) => {
+                        owed = Some(n - 1);
+                        vec![0]
+                    }
+                };
+                if tx.send(Ok(Bytes::from(chunk))).await.is_err() {
+                    return;
+                }
+                quiet = Instant::now();
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        if let Some(n) = owed
+            && n > 0
+            && tx.send(Ok(Bytes::from(vec![0; n as usize]))).await.is_err()
+        {
+            return;
+        }
+        let mut sent = 0u64;
+        let mut ino = inode(&file).await;
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            match file.read(&mut buf).await {
+                Ok(0) => {}
+                Ok(n) => {
+                    sent += n as u64;
+                    if tx
+                        .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                        .await
+                        .is_err()
+                    {
+                        // The phone went away; the copy is still made,
+                        // for its next try.
+                        return;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            }
+            if finished {
+                return;
+            }
+            match self.progress_of(&out) {
+                // Written and closed: whatever is left, then the end.
+                Making::Done => finished = true,
+                Making::Failed => return,
+                Making::Busy => {
+                    // Started again on another encoder: a new file.
+                    let now = std::fs::metadata(&part).ok().map(|m| {
+                        use std::os::unix::fs::MetadataExt;
+                        m.ino()
+                    });
+                    if now.is_some() && now != ino {
+                        if sent > 0 {
+                            return;
+                        }
+                        match tokio::fs::File::open(&part).await {
+                            Ok(f) => {
+                                file = f;
+                                ino = inode(&file).await;
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        }
+    }
+
     /// Where the copy `t` of `input` lives: named by the file (path, size,
     /// modification time) and the copy's settings, so a replaced file gets
     /// a new copy.
@@ -275,58 +510,51 @@ impl Downloads {
         loop {
             let next = {
                 let mut st = self.inner.state.lock().unwrap();
-                let next = st.queue.pop_front();
-                if let Some(p) = &next
-                    && let Some(j) = st.jobs.get_mut(p)
-                {
-                    j.status = Status::Running {
-                        done: 0.0,
-                        started: Instant::now(),
-                    };
-                }
-                next.and_then(|p| {
-                    st.jobs
-                        .get(&p)
-                        .map(|j| (p.clone(), j.spec.clone(), j.target, j.subtitles.clone()))
-                })
+                st.queue
+                    .pop_front()
+                    .and_then(|p| begin(&mut st, &p).map(|j| (p, j)))
             };
-            let Some((out, spec, target, subs)) = next else {
-                self.inner.wake.notified().await;
-                continue;
-            };
-            let me = self.clone();
-            let key = out.clone();
-            let progress = move |secs: f64| {
-                let mut st = me.inner.state.lock().unwrap();
-                if let Some(Job {
-                    status: Status::Running { done, .. },
-                    ..
-                }) = st.jobs.get_mut(&key)
-                {
-                    *done = done.max(secs);
-                }
-            };
-            let result = self
-                .inner
-                .transcoder
-                .encode_file(&spec, target.container, &subs, &out, &progress)
-                .await;
+            match next {
+                Some((out, job)) => self.run(out, job).await,
+                None => self.inner.wake.notified().await,
+            }
+        }
+    }
+
+    /// Encode one copy (already marked running by [`begin`]).
+    async fn run(&self, out: PathBuf, (spec, target, subs): (EncodeSpec, Target, Vec<i32>)) {
+        let me = self.clone();
+        let key = out.clone();
+        let progress = move |secs: f64| {
+            let mut st = me.inner.state.lock().unwrap();
+            if let Some(Job {
+                status: Status::Running { done, .. },
+                ..
+            }) = st.jobs.get_mut(&key)
             {
-                let mut st = self.inner.state.lock().unwrap();
-                match result {
-                    Ok(()) => {
-                        st.jobs.remove(&out);
-                    }
-                    Err(e) => {
-                        tracing::error!(input = %spec.input.display(), error = %e, "download copy failed; the original will be served");
-                        if let Some(j) = st.jobs.get_mut(&out) {
-                            j.status = Status::Failed(Instant::now());
-                        }
+                *done = done.max(secs);
+            }
+        };
+        let result = self
+            .inner
+            .transcoder
+            .encode_file(&spec, target.container, &subs, &out, &progress)
+            .await;
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            match result {
+                Ok(()) => {
+                    st.jobs.remove(&out);
+                }
+                Err(e) => {
+                    tracing::error!(input = %spec.input.display(), error = %e, "download copy failed; the original will be served");
+                    if let Some(j) = st.jobs.get_mut(&out) {
+                        j.status = Status::Failed(Instant::now());
                     }
                 }
             }
-            self.trim().await;
         }
+        self.trim().await;
     }
 
     fn budget(&self) -> u64 {
@@ -353,6 +581,25 @@ impl Downloads {
             tracing::info!(freed_mb = freed / 1_000_000, "trimmed download copies");
         }
     }
+}
+
+/// Mark the queued job at `out` running and hand out what it needs.
+/// `None` if there is no such job or it is already running.
+fn begin(st: &mut State, out: &Path) -> Option<(EncodeSpec, Target, Vec<i32>)> {
+    let j = st.jobs.get_mut(out)?;
+    if !matches!(j.status, Status::Queued) {
+        return None;
+    }
+    j.status = Status::Running {
+        done: 0.0,
+        started: Instant::now(),
+    };
+    Some((j.spec.clone(), j.target, j.subtitles.clone()))
+}
+
+async fn inode(f: &tokio::fs::File) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    f.metadata().await.ok().map(|m| m.ino())
 }
 
 /// Seconds until the copy at `out` should be ready.
@@ -528,6 +775,35 @@ fn is_apple(client: &ClientInfo) -> bool {
     ["ios", "iphone", "ipad", "swiftfin"]
         .iter()
         .any(|k| s.contains(k))
+}
+
+/// What a device plays, from its profile. `None` for a profile without
+/// video (a music player's).
+#[must_use]
+pub fn device_from(profile: &DeviceProfile, apple: bool) -> Option<Device> {
+    let codecs = profile_video_codecs(profile);
+    if codecs.is_empty() {
+        return None;
+    }
+    Some(Device {
+        av1: codecs.contains(&VideoCodec::Av1),
+        hevc: codecs.contains(&VideoCodec::Hevc),
+        apple,
+    })
+}
+
+/// The iPhone app (Jellyfin for iOS) asking `PlaybackInfo` for a download:
+/// its download profile is its playback one with the HLS transcodes taken
+/// out, leaving whole-file (`http`) ones. Players always offer HLS.
+#[must_use]
+pub fn is_iphone_download(client: &ClientInfo, profile: &DeviceProfile) -> bool {
+    let video = |protocol: &str| {
+        profile.transcoding_profiles.iter().any(|t| {
+            t.kind.eq_ignore_ascii_case("Video") && t.protocol.eq_ignore_ascii_case(protocol)
+        })
+    };
+    let apple = is_apple(client) || profile.name.to_ascii_lowercase().contains("ios");
+    apple && video("http") && !video("hls")
 }
 
 /// The video codecs a profile plays, directly or as a transcode.

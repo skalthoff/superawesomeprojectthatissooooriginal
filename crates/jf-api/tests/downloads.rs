@@ -1,7 +1,8 @@
 //! Phone downloads end to end: the Android app's `/Items/{id}/Download`
 //! gets 503 + Retry-After while a small copy is encoded, then the copy;
 //! Findroid's downloader (Android's download manager) gets it from
-//! `/Videos/{id}/stream?static=true`; everyone else gets the original.
+//! `/Videos/{id}/stream?static=true`; the iPhone app's transcoded
+//! download gets it as it is made; everyone else gets the original.
 //! Needs ffmpeg (the CPU path, so the copy is H.264 + Opus here; on the
 //! Arc it is AV1).
 
@@ -40,6 +41,7 @@ impl H {
         for (tok, client, dev) in [
             ("android", "Jellyfin Android", "dev-android"),
             ("web", "Jellyfin Web", "dev-web"),
+            ("iphone", "Jellyfin iOS", "dev-iphone"),
         ] {
             db.create_session(
                 tok,
@@ -139,10 +141,10 @@ fn probe(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn phones_get_a_small_copy_after_a_wait() {
+/// A server with one six-second 1080p film; its id, the original bytes.
+async fn with_film() -> Option<(H, String, Vec<u8>, tempfile::TempDir)> {
     if Command::new("ffmpeg").arg("-version").output().is_err() {
-        return;
+        return None;
     }
     let media = tempfile::tempdir().unwrap();
     let dir = media.path().join("movies/Clip (2020)");
@@ -220,6 +222,14 @@ async fn phones_get_a_small_copy_after_a_wait() {
         .await;
     let items: Value = serde_json::from_slice(&r.body).unwrap();
     let id = items["Items"][0]["Id"].as_str().unwrap().to_owned();
+    Some((h, id, original, media))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn phones_get_a_small_copy_after_a_wait() {
+    let Some((h, id, original, _media)) = with_film().await else {
+        return;
+    };
     let download = format!("/Items/{id}/Download");
 
     // A browser gets the original file.
@@ -273,4 +283,90 @@ async fn phones_get_a_small_copy_after_a_wait() {
     let r = h.get(&stream, "android", None, Some("ExoPlayer")).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.body.len(), original.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn iphone_downloads_get_the_copy_as_it_is_made() {
+    let Some((h, id, _original, _media)) = with_film().await else {
+        return;
+    };
+    // Jellyfin for iOS's download profile: its playback profile with the
+    // HLS transcodes taken out.
+    let ios = |hls: bool| {
+        let mut transcoding = vec![json!({
+            "Type": "Video", "Container": "mp4", "VideoCodec": "h264",
+            "AudioCodec": "aac,mp3,ac3,eac3,flac,alac", "Protocol": "http",
+            "Context": "Static"
+        })];
+        if hls {
+            transcoding.push(json!({
+                "Type": "Video", "Container": "ts", "VideoCodec": "h264",
+                "AudioCodec": "aac,mp3", "Protocol": "hls", "Context": "Streaming"
+            }));
+        }
+        json!({"DeviceProfile": {
+            "Name": if hls { "iOS 13+ Native Profile" } else { "iOS 13+ Download Profile" },
+            "DirectPlayProfiles": [{
+                "Type": "Video", "Container": "mp4,m4v", "VideoCodec": "hevc,h264",
+                "AudioCodec": "aac,mp3,ac3,eac3,flac,alac"
+            }],
+            "TranscodingProfiles": transcoding,
+            "SubtitleProfiles": [{"Method": "Encode"}]
+        }})
+    };
+    let info = |body: Value| {
+        let svc = h.svc.clone();
+        let id = id.clone();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/Items/{id}/PlaybackInfo"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    r#"MediaBrowser Client="Jellyfin iOS", Device="iPhone", DeviceId="x-iphone", Version="1.8.0", Token="iphone""#,
+                )
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = svc.oneshot(req).await.unwrap();
+            let b = resp.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&b).unwrap()["MediaSources"][0].clone()
+        }
+    };
+
+    // Playing: HLS as usual.
+    let src = info(ios(true)).await;
+    let url = src["TranscodingUrl"].as_str().unwrap_or_default();
+    assert!(!url.contains("copy.mp4"), "{src}");
+
+    // Downloading: one MP4 file.
+    let src = info(ios(false)).await;
+    assert_eq!(src["SupportsDirectPlay"], false, "{src}");
+    assert_eq!(src["TranscodingSubProtocol"], "http");
+    assert_eq!(src["TranscodingContainer"], "mp4");
+    let url = src["TranscodingUrl"].as_str().unwrap().to_owned();
+    assert!(
+        url.contains("/copy.mp4?") && url.contains("api_key=iphone"),
+        "{url}"
+    );
+
+    // The app sends no headers, only the token in the URL; the copy
+    // arrives as it is encoded.
+    let first = h.get(&url, "iphone", None, None).await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert!(
+        first.disposition.contains("Clip (2020).mp4"),
+        "{}",
+        first.disposition
+    );
+    let p = probe(&first.body);
+    assert!(p.contains("height=720"), "{p}");
+    assert!(p.contains("codec_name=aac|channels=2"), "{p}");
+    assert!(p.contains("mp4"), "{p}");
+    assert!(first.body.windows(4).any(|w| w == b"moof"), "fragmented");
+
+    // Again, now that it's made: the same file, from the cache.
+    let again = h.get(&url, "iphone", None, None).await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert_eq!(again.body, first.body);
 }
