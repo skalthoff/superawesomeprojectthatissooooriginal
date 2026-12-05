@@ -702,17 +702,19 @@ impl Transcoder {
     /// starts from there, as it would after a seek.
     fn reclaim_paused(&self, tier: Tier) {
         let st = self.inner.state.lock().unwrap();
-        let ahead = st
-            .jobs
-            .iter()
-            .filter(|j| {
-                // Copies hold no slot.
-                !j.video_copy
-                    && j.tier.uses_gpu() == tier.uses_gpu()
-                    && j.paused.load(Ordering::Relaxed)
-                    && !j.finished()
-                    && !j.stop.load(Ordering::Relaxed)
-            })
+        // Copies hold no slot.
+        let holders = || {
+            st.jobs
+                .iter()
+                .filter(|j| !j.video_copy && j.tier.uses_gpu() == tier.uses_gpu() && !j.finished())
+        };
+        // One is already stopping (the GPU-full check stopped it): its
+        // slot is on the way.
+        if holders().any(|j| j.stop.load(Ordering::Relaxed)) {
+            return;
+        }
+        let ahead = holders()
+            .filter(|j| j.paused.load(Ordering::Relaxed))
             .max_by_key(|j| {
                 j.next
                     .load(Ordering::Relaxed)
