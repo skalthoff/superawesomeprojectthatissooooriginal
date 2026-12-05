@@ -16,7 +16,7 @@ name: Pick runner
 # skipped that way still satisfies a required check, unlike a workflow
 # skipped by an `on: paths` filter, which would leave the check pending.
 # A file is relevant when it matches `paths` and not `ignore` (both extended
-# regexes). Tags, manual runs, new branches, very large diffs and API errors
+# regexes); a renamed file counts under its old path too. Tags, manual runs, new branches, very large diffs and API errors
 # always run.
 
 on:
@@ -83,11 +83,11 @@ jobs:
           case "$EVENT" in
             pull_request)
               files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" \
-                --jq 'if length < 100 then .[].filename else error("too many") end' 2>/dev/null) || files="" ;;
+                --jq 'if length < 100 then .[] | .filename, (.previous_filename // empty) else error("too many") end' 2>/dev/null) || files="" ;;
             push)
               if [[ "$REF" == refs/heads/* && -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]]; then
                 files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" \
-                  --jq 'if (.files | length) < 300 then .files[].filename else error("too many") end' 2>/dev/null) || files=""
+                  --jq 'if (.files | length) < 300 then .files[] | .filename, (.previous_filename // empty) else error("too many") end' 2>/dev/null) || files=""
               fi ;;
           esac
           if [ -z "$files" ]; then
