@@ -475,6 +475,9 @@ pub static TASKS: &[TaskDef] = &[
         description: "Keeps each linked account's Spotify Liked Songs and Tidal collection in step with Jellyfin favourites, both ways.",
         category: LIBRARY,
         defaults: |_| vec![Trigger::every(Duration::from_secs(3600))],
+        // A few API calls per account: fine while people play.
+        class: Class::Light,
+        after: &[],
     },
     TaskDef {
         key: "AnalyzeAudio",
