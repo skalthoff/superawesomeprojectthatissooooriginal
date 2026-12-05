@@ -2,8 +2,8 @@
 # pipeline plays MKV/H.264 directly and wants subtitles as separate files.
 client = "webos"
 title = "Log in and play on an LG TV"
-source = "jellyfin-webos 1.2: webOS NativeShell and device profile; jellyfin-web 12.4 for the UI"
-identity = 'MediaBrowser Client="Jellyfin for WebOS", Device="LG Smart TV", DeviceId="d2Vib3MtY29tcGF0", Version="1.2.2"'
+source = "jellyfin-webos (reports 12.4.0): webOS NativeShell and device profile; jellyfin-web 12.4 for the UI"
+identity = 'MediaBrowser Client="Jellyfin for WebOS", Device="LG Smart TV", DeviceId="d2Vib3MtY29tcGF0", Version="12.4.0"'
 
 [[step]]
 req = "GET /System/Info/Public"

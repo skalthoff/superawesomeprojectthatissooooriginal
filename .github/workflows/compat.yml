@@ -1,7 +1,7 @@
 name: Client compatibility
 
 # The client scenarios in crates/jf-compat replay how Jellyfin Web, Android
-# TV, the Android and iOS apps, webOS, Jellify, Lyrebird
+# TV, the Android and iOS apps, webOS, Jellyfin Media Player, Jellify, Lyrebird
 # Desktop and Seerr talk to the server.
 #
 # - reference: runs them against real Jellyfin, which must pass every step.

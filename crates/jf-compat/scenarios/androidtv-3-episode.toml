@@ -1,7 +1,7 @@
 client = "android-tv"
 title = "Play the next episode of a series"
-source = "jellyfin-androidtv 0.19: series details, season rows, next-up / play-next overlay"
-identity = 'MediaBrowser Client="Android%20TV", Version="0.19.4", DeviceId="YW5kcm9pZHR2LWNvbXBhdA", Device="SHIELD%20Android%20TV"'
+source = "jellyfin-androidtv 0.20.1: series details, season rows, next-up / play-next overlay"
+identity = 'MediaBrowser Client="Android%20TV", Version="0.20.1", DeviceId="YW5kcm9pZHR2LWNvbXBhdA", Device="SHIELD%20Android%20TV"'
 
 [[step]]
 req = "POST /Users/AuthenticateByName"

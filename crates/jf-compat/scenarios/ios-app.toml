@@ -2,8 +2,8 @@
 # player, which prefers MP4/HLS and cannot play MKV directly.
 client = "ios-app"
 title = "Log in and play on iPhone"
-source = "jellyfin-expo (Jellyfin Mobile for iOS) 1.6: NativeShell, iOS device profile; jellyfin-web 12.4 for the UI"
-identity = 'MediaBrowser Client="Jellyfin%20iOS", Device="iPhone", DeviceId="aW9zLWNvbXBhdA", Version="1.6.2"'
+source = "jellyfin-expo (Jellyfin Mobile for iOS) 1.8.0: NativeShell, iOS device profile; jellyfin-web 12.4 for the UI"
+identity = 'MediaBrowser Client="Jellyfin%20iOS", Device="iPhone", DeviceId="aW9zLWNvbXBhdA", Version="1.8.0"'
 
 [[step]]
 req = "GET /System/Info/Public"
