@@ -94,6 +94,8 @@ fn a_linked_account_alone_makes_mixes_in_its_taste() {
         Some("Techno Artist 4"),
         "Techno Artist 4",
     ));
+    // A collaboration nobody has as one artist: each half counts.
+    streaming.push(signal(me, "saved", 2, None, "Nobody Else, Jazz Artist 3"));
     // Unknown kinds and unmatched names are ignored.
     streaming.push(signal(
         me,
@@ -151,4 +153,11 @@ fn a_linked_account_alone_makes_mixes_in_its_taste() {
         })
         .count();
     assert!(artist1 > 0);
+    let artist3 = tracks
+        .iter()
+        .filter(|t| {
+            (0..2).any(|al| (0..8).any(|n| id(&format!("Jazz Artist 3 album {al} {n}")) == **t))
+        })
+        .count();
+    assert!(artist3 > 0, "the collaboration's known artist counts");
 }

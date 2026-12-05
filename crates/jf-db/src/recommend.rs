@@ -194,8 +194,11 @@ impl Db {
             Option<f64>,
             Option<String>,
         )> = sqlx::query_as(
-            "SELECT user_id, kind, rank, item_id, title, artist, score, at
-               FROM streaming_taste_signals",
+            // Only accounts still linked: unlinking leaves the signals
+            // behind, but they must stop counting.
+            "SELECT s.user_id, s.kind, s.rank, s.item_id, s.title, s.artist, s.score, s.at
+               FROM streaming_taste_signals s
+               JOIN streaming_accounts a ON a.user_id = s.user_id AND a.provider = s.provider",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -308,7 +311,8 @@ impl Db {
                     || ':' || (SELECT COUNT(*) FROM item_features WHERE feature = 'embedding')
                     || ':' || (SELECT COALESCE(MAX(fetched_at), '') FROM lb_fetched)
                     || ':' || (SELECT COUNT(*) || COALESCE(MAX(refreshed_at), '')
-                               FROM streaming_taste_signals),
+                               FROM streaming_taste_signals)
+                    || ':' || (SELECT COUNT(*) FROM streaming_accounts),
                 (SELECT COUNT(*) FROM items),
                 (SELECT COALESCE(MAX(updated_at), '') FROM items),
                 -- Weighted by rowid so moving a favourite or rating from one
@@ -352,6 +356,19 @@ mod tests {
             .create_user("a", None, &json!({}), &json!({}))
             .await
             .unwrap();
+        db.save_streaming_account(&crate::StreamingAccount {
+            user_id: u.id,
+            provider: "spotify".into(),
+            external_id: None,
+            display_name: None,
+            access_token: "t".into(),
+            refresh_token: None,
+            expires_at: chrono::Utc::now(),
+            scopes: String::new(),
+            linked_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
         let before = db.rec_fingerprint().await.unwrap();
         let row = |kind: &str, title: &str, artist: &str| crate::TasteRow {
             provider: "spotify".into(),
@@ -392,6 +409,12 @@ mod tests {
             ]
         );
         assert_ne!(db.rec_fingerprint().await.unwrap(), before);
+
+        // Unlinking stops the signals counting, and the model rebuilds.
+        let linked = db.rec_fingerprint().await.unwrap();
+        assert!(db.delete_streaming_account(u.id, "spotify").await.unwrap());
+        assert!(db.rec_streaming_taste().await.unwrap().is_empty());
+        assert_ne!(db.rec_fingerprint().await.unwrap(), linked);
     }
 
     #[tokio::test]

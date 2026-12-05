@@ -745,13 +745,21 @@ fn tastes(
         }
         // Unmatched: lean on the artist, a little for a track, fully for
         // an artist signal.
-        let Some(&a) = elsewhere.artist_by_name.get(&key(&sig.artist)) else {
-            continue;
+        // A collaboration arrives as "A, B": try the whole name, then each.
+        let found: Vec<u32> = match elsewhere.artist_by_name.get(&key(&sig.artist)) {
+            Some(&a) => vec![a],
+            None => sig
+                .artist
+                .split([',', '&'])
+                .filter_map(|n| elsewhere.artist_by_name.get(&key(n)).copied())
+                .collect(),
         };
         let w = if about_artist { w } else { 0.3 * w };
-        match elsewhere.artists[a as usize].item {
-            Some(item) => *raw.entry((sig.user, item)).or_insert(0.0) += w,
-            None => *name_only.entry((sig.user, a)).or_insert(0.0) += NAME_ONLY_ARTIST * w,
+        for a in found {
+            match elsewhere.artists[a as usize].item {
+                Some(item) => *raw.entry((sig.user, item)).or_insert(0.0) += w,
+                None => *name_only.entry((sig.user, a)).or_insert(0.0) += NAME_ONLY_ARTIST * w,
+            }
         }
     }
 
