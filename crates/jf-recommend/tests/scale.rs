@@ -9,6 +9,7 @@ use jf_core::id::JfId;
 use jf_core::item::ItemKind;
 use jf_recommend::{
     EventInput, EventKind, ItemInput, MixSeed, Model, Params, PersonalMixOptions, Scope, Snapshot,
+    shrink_embedding,
 };
 
 const MIN: i64 = 60 * 10_000_000;
@@ -32,10 +33,14 @@ fn kenmore_sized_library() {
     let mut items = Vec::new();
     let mut tracks = Vec::new();
     let now = Utc::now();
+    let mut shrink_time = std::time::Duration::ZERO;
     // 5,662 artists, ~20,100 albums, ~157,700 tracks.
     for a in 0..5662 {
         let artist = format!("artist {a}");
         let g = format!("genre {}", r.next(genres));
+        // Every track carries a full-width audio embedding, shrunk as the
+        // service does when it reads them.
+        let style: Vec<f32> = (0..1280).map(|_| r.next(1000) as f32 / 1000.0).collect();
         items.push(ItemInput::new(
             JfId::new_random(),
             ItemKind::MusicArtist,
@@ -52,8 +57,16 @@ fn kenmore_sized_library() {
             for t in 0..(4 + r.next(8)) {
                 let id = JfId::new_random();
                 tracks.push(id);
+                let full: Vec<f32> = style
+                    .iter()
+                    .map(|x| x + r.next(1000) as f32 / 2000.0)
+                    .collect();
+                let t0 = Instant::now();
+                let embedding = Some(shrink_embedding(full));
+                shrink_time += t0.elapsed();
                 items.push(ItemInput {
                     parent_id: Some(album),
+                    embedding,
                     artists: vec![artist.clone()],
                     run_time_ticks: Some((2 + r.next(6) as i64) * MIN),
                     ..ItemInput::new(id, ItemKind::Audio, format!("{artist} {al}-{t}"))
@@ -78,6 +91,7 @@ fn kenmore_sized_library() {
         });
     }
     println!("{} items, {} tracks", items.len(), tracks.len());
+    println!("shrinking embeddings: {shrink_time:?}");
 
     let mut events = Vec::new();
     // 3 music users, ~60k listens each, in sessions.

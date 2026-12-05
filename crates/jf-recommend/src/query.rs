@@ -91,6 +91,9 @@ impl Model {
     /// Content similarity, blended with embeddings where both items have one.
     pub(crate) fn content_sim(&self, a: Ix, b: Ix) -> f32 {
         let c = dot(&self.content[a as usize], &self.content[b as usize]);
+        if let Some(s) = self.sound.sim(a, b) {
+            return 0.5 * c + 0.5 * s.max(0.0);
+        }
         match (
             &self.nodes[a as usize].embedding,
             &self.nodes[b as usize].embedding,

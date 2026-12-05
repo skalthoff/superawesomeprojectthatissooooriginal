@@ -137,7 +137,7 @@ mod tests {
             1
         );
         assert_eq!(db.embedding_coverage().await.unwrap(), (1, 3));
-        let stored = db.rec_embeddings().await.unwrap();
+        let stored = db.rec_embeddings(|v| v).await.unwrap();
         assert_eq!(stored, vec![(ids[0], vec![1.0, -2.5])]);
     }
 }

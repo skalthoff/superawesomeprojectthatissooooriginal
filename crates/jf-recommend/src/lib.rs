@@ -32,6 +32,7 @@ mod model;
 mod personal;
 mod query;
 mod signals;
+mod sound;
 mod sparse;
 
 pub use input::{EventInput, EventKind, ItemInput, Snapshot, UserDataInput};
@@ -39,3 +40,4 @@ pub use mix::MixSeed;
 pub use model::{Model, Params};
 pub use personal::{PersonalMix, PersonalMixKind, PersonalMixOptions};
 pub use query::{Category, RecommendationKind, Scope};
+pub use sound::{DIMS as SOUND_DIMS, shrink_embedding};

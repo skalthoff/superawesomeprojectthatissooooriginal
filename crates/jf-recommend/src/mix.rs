@@ -45,6 +45,10 @@ impl Rng {
 const MIN_TRACK_TICKS: i64 = 40 * 10_000_000;
 /// Longer than this is a DJ mix or a live set.
 const LONG_TRACK_TICKS: i64 = 15 * 60 * 10_000_000;
+/// Tracks nearest in sound added to a mix's candidates.
+pub(crate) const SOUND_CANDIDATES: usize = 300;
+/// How much sounding like the seeds adds to a candidate's score.
+pub(crate) const SOUND_WEIGHT: f32 = 0.4;
 
 pub(crate) struct Seeds {
     pub tracks: Vec<Ix>,
@@ -257,6 +261,29 @@ impl Model {
         }
         let seed_set: HashSet<Ix> = seeds.tracks.iter().copied().collect();
 
+        // How the mix should sound: the seed tracks, or a sample of the seed
+        // artists' tracks. Tracks that sound close join the candidates even
+        // when no metadata links them.
+        let sound_q = if self.sound.is_empty() {
+            None
+        } else if seeds.tracks.is_empty() {
+            self.sound.centroid(seeds.artists.iter().flat_map(|&a| {
+                self.artists[a as usize]
+                    .tracks
+                    .iter()
+                    .take(60)
+                    .map(|&t| (t, 1.0))
+            }))
+        } else {
+            self.sound.centroid(seeds.tracks.iter().map(|&t| (t, 1.0)))
+        };
+        if let Some(q) = &sound_q {
+            let near = self.sound.nearest(q, SOUND_CANDIDATES, |i| {
+                !exclude.contains(&i) && self.visible(i, scope)
+            });
+            cands.extend(near.into_iter().map(|(i, _)| i));
+        }
+
         let recent_cutoff = self.now - chrono::Duration::hours(3);
         let mut scored: Vec<(Ix, f32)> = Vec::new();
         // A fixed order, so the same nonce gives the same mix.
@@ -286,6 +313,11 @@ impl Model {
                 + 0.12 * self.popularity[c as usize]
                 + 0.2 * aff.max(0.0).tanh()
                 + 0.25 * rng.next();
+            if let Some(q) = &sound_q
+                && let Some(sim) = self.sound.sim_to(q, c)
+            {
+                s += SOUND_WEIGHT * sim.max(0.0);
+            }
             if let Some(g) = &seeds.genre
                 && !n.genres.contains(g)
             {
