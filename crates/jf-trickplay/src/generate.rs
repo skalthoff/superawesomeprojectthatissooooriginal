@@ -43,11 +43,12 @@ pub struct Generator {
     cpu_tonemap: CpuTonemap,
     /// `ionice -c 3 nice -n 19`, as far as this machine has them.
     low_priority: Vec<String>,
-    /// Filesystems (by device id) where saving beside the media failed as
-    /// read-only, e.g. a `:ro` container mount. A library imported with
-    /// "save trickplay with media" then keeps its tiles in the data folder
-    /// without trying (and warning) for every item.
-    read_only_media: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
+    /// Mount points where saving beside the media failed as read-only,
+    /// e.g. a `:ro` container mount. A library imported with "save
+    /// trickplay with media" then keeps its tiles in the data folder
+    /// without trying (and warning) for every item. Keyed by mount, not
+    /// device: a read-only and a writable bind of one filesystem differ.
+    read_only_media: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
 }
 
 impl Generator {
@@ -82,12 +83,27 @@ impl Generator {
         }
     }
 
-    /// The filesystem holding a media file's folder.
-    fn media_dev(path: &str) -> Option<u64> {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(Path::new(path).parent()?)
-            .ok()
-            .map(|m| m.dev())
+    /// The mount holding a media file: the longest mount point (from
+    /// `/proc/self/mounts`, read once) that is a prefix of its path. Without
+    /// that list, the file's own folder, so nothing beyond it is affected.
+    fn media_dev(path: &str) -> Option<PathBuf> {
+        static MOUNTS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+        let mounts = MOUNTS.get_or_init(|| {
+            std::fs::read_to_string("/proc/self/mounts")
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.split_whitespace().nth(1))
+                // Spaces in mount points are written as `\040`.
+                .map(|m| PathBuf::from(m.replace("\\040", " ")))
+                .collect()
+        });
+        let p = Path::new(path);
+        mounts
+            .iter()
+            .filter(|m| p.starts_with(m))
+            .max_by_key(|m| m.as_os_str().len())
+            .cloned()
+            .or_else(|| p.parent().map(Path::to_path_buf))
     }
 
     /// Whether tiles go beside this item's media: the library asks for it
