@@ -30,6 +30,9 @@ pub struct Play {
     /// Wall-clock time spent paused, when start and end are both known:
     /// time between them less the time actually played.
     pub paused_secs: Option<f64>,
+    /// Both the start and the end of the play were seen, so `ended` is
+    /// really when it ended. Imported history is a single row: it isn't.
+    pub timed: bool,
     /// The listener stopped listening after this track: it ended unfinished
     /// and nothing else played for a while. Set by [`mark_listening_breaks`].
     pub listening_stopped: bool,
@@ -139,7 +142,8 @@ impl Acc {
         let ended = self.last.unwrap_or(at);
         // Only a session with its start and its end tells how long it was
         // paused; imported history is a single row.
-        let paused_secs = (self.started && self.ended && ended > at).then(|| {
+        let timed = self.started && self.ended;
+        let paused_secs = (timed && ended > at).then(|| {
             let wall = (ended - at).num_milliseconds() as f64 / 1000.0;
             (wall - self.max_pos as f64 / 10_000_000.0).max(0.0)
         });
@@ -152,6 +156,7 @@ impl Acc {
             skipped: self.skipped,
             ended,
             paused_secs,
+            timed,
             listening_stopped: false,
         })
     }
@@ -208,7 +213,8 @@ pub fn mark_listening_breaks(plays: &mut [Play], is_audio: impl Fn(Ix) -> bool) 
             .find(|q| is_audio(q.item))
             .map(|q| q.at);
         let p = &plays[i];
-        let unfinished = !p.finished && p.completion.is_none_or(|c| c < 0.8);
+        // A single imported row has no real end to measure a break from.
+        let unfinished = p.timed && !p.finished && p.completion.is_none_or(|c| c < 0.8);
         // The last listen of all isn't a break yet: the listener may be
         // mid-session right now.
         plays[i].listening_stopped = unfinished && next.is_some_and(|n| n - p.ended >= gap);
@@ -333,6 +339,22 @@ mod tests {
         // Finished tracks before a break are the natural end of a session;
         // the very last listen may still be going on.
         assert_eq!(stopped, [false, false, false, true, false]);
+    }
+
+    #[test]
+    fn imported_rows_never_count_as_a_break() {
+        let item = JfId::new_random();
+        let index = HashMap::from([(item, 0)]);
+        // Unfinished imported listens an hour apart: the row's time is its
+        // start, so there's no telling when listening stopped.
+        let events = vec![
+            ev(item, None, EventKind::Stop, 10, 0),
+            ev(item, None, EventKind::Stop, 10, 3600),
+            ev(item, None, EventKind::Stop, 10, 7200),
+        ];
+        let mut p = plays(&events, &index, |_| Some(100));
+        mark_listening_breaks(&mut p, |_| true);
+        assert!(p.iter().all(|p| !p.listening_stopped && !p.timed));
     }
 
     #[test]
