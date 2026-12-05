@@ -350,7 +350,8 @@ impl Model {
             let mut loved: Vec<(Ix, f32)> = t
                 .affinity
                 .iter()
-                .filter(|&(&c, &a)| a > 0.0 && self.nodes[c as usize].kind == ItemKind::Audio)
+                // Only analysed tracks can lead to probes; spend the budget on them.
+                .filter(|&(&c, &a)| a > 0.0 && self.sound.vec(c).is_some())
                 .map(|(&c, &a)| (c, a))
                 .collect();
             loved.sort_by(|p, q| q.1.total_cmp(&p.1).then(p.0.cmp(&q.0)));
@@ -365,10 +366,9 @@ impl Model {
                 let Some(q) = self.sound.vec(seed).map(<[f32]>::to_vec) else {
                     continue;
                 };
-                for (c, sim) in self
-                    .sound
-                    .nearest(&q, PROBES_PER_SEED, |c| c != seed && fresh(c))
-                {
+                for (c, sim) in self.sound.nearest(&q, PROBES_PER_SEED, |c| {
+                    c != seed && fresh(c) && self.playable(c, scope)
+                }) {
                     let e = sound_near.entry(c).or_insert(0.0);
                     *e = e.max(sim);
                 }
