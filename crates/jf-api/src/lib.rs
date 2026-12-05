@@ -32,6 +32,7 @@ mod query;
 mod routes;
 mod state;
 mod stream_select;
+mod streaming_sync;
 pub mod tasks;
 
 use std::path::Path;

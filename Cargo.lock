@@ -1687,13 +1687,16 @@ dependencies = [
  "chrono",
  "jf-core",
  "jf-db",
+ "jf-library",
  "reqwest",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",
+ "unicode-normalization",
  "uuid",
 ]
 

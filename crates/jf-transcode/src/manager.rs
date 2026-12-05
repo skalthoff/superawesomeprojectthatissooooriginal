@@ -135,6 +135,9 @@ struct Job {
     /// The furthest segment asked of this encode.
     wanted: AtomicU32,
     last_demand: Mutex<Instant>,
+    /// ffmpeg is paused (SIGSTOP), far enough ahead of the player. It
+    /// still holds its slot, so a new encode may take it back.
+    paused: AtomicBool,
     stop: AtomicBool,
     stopped: Notify,
     progress: Notify,
@@ -439,7 +442,7 @@ impl Transcoder {
             .iter()
             .filter(|j| j.tier.uses_gpu() && !j.finished() && !j.stop.load(Ordering::Relaxed))
             .map(|j| (j.last_demand.lock().unwrap().elapsed(), j))
-            .filter(|(idle, _)| *idle > STALE)
+            .filter(|(idle, j)| *idle > STALE || j.paused.load(Ordering::Relaxed))
             .max_by_key(|(idle, _)| *idle);
         if let Some((idle, j)) = stale {
             tracing::info!(
@@ -686,7 +689,41 @@ impl Transcoder {
         } else {
             &self.inner.cpu
         };
+        if let Ok(p) = sem.clone().try_acquire_owned() {
+            return Some(p);
+        }
+        self.reclaim_paused(tier);
         sem.clone().acquire_owned().await.ok()
+    }
+
+    /// Every slot of `tier`'s kind is taken: stop a paused encode holding
+    /// one (the one furthest ahead of its player). It is only a cache of
+    /// segments nobody needs yet; when its player catches up, a new encode
+    /// starts from there, as it would after a seek.
+    fn reclaim_paused(&self, tier: Tier) {
+        let st = self.inner.state.lock().unwrap();
+        // Copies hold no slot.
+        let holders = || {
+            st.jobs
+                .iter()
+                .filter(|j| !j.video_copy && j.tier.uses_gpu() == tier.uses_gpu() && !j.finished())
+        };
+        // One is already stopping (the GPU-full check stopped it): its
+        // slot is on the way.
+        if holders().any(|j| j.stop.load(Ordering::Relaxed)) {
+            return;
+        }
+        let ahead = holders()
+            .filter(|j| j.paused.load(Ordering::Relaxed))
+            .max_by_key(|j| {
+                j.next
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(j.wanted.load(Ordering::Relaxed))
+            });
+        if let Some(j) = ahead {
+            tracing::info!(job = j.id, "slots full: stopping a paused encode");
+            j.kill();
+        }
     }
 
     /// Start an encode at segment `n`, first stopping this session's other
@@ -800,6 +837,7 @@ impl Transcoder {
             next: AtomicU32::new(n),
             wanted: AtomicU32::new(n),
             last_demand: Mutex::new(Instant::now()),
+            paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             stopped: Notify::new(),
             progress: Notify::new(),
@@ -895,6 +933,7 @@ impl Transcoder {
             let idle = job.last_demand.lock().unwrap().elapsed() > IDLE;
             if !paused && next > wanted + MAX_AHEAD {
                 paused = signal(&child, "STOP").await;
+                job.paused.store(paused, Ordering::Relaxed);
                 if paused {
                     tracing::debug!(job = job.id, next, wanted, "pausing transcode");
                 } else {
@@ -904,6 +943,7 @@ impl Transcoder {
             } else if paused && next <= wanted + RESUME_AHEAD {
                 tracing::debug!(job = job.id, next, wanted, "resuming transcode");
                 paused = !signal(&child, "CONT").await;
+                job.paused.store(paused, Ordering::Relaxed);
             }
             if job.stop.load(Ordering::Relaxed) || idle || reached_cached {
                 tracing::debug!(job = job.id, idle, reached_cached, "stopping transcode");
