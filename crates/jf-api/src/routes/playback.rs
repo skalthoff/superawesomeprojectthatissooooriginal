@@ -621,5 +621,8 @@ fn audio_transcode_url(
     if let Some(c) = ask.request.max_audio_channels {
         url.push_str(&format!("&MaxAudioChannels={c}"));
     }
+    if let Some(t) = ask.start_ticks.filter(|t| *t > 0) {
+        url.push_str(&format!("&StartTimeTicks={t}"));
+    }
     Some(url)
 }
