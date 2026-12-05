@@ -27,6 +27,7 @@ jf-segments = { path = "crates/jf-segments" }
 jf-music = { path = "crates/jf-music" }
 jf-webhook = { path = "crates/jf-webhook" }
 jf-trickplay = { path = "crates/jf-trickplay" }
+jf-streaming = { path = "crates/jf-streaming" }
 
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }

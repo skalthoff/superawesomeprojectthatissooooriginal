@@ -1424,6 +1424,7 @@ dependencies = [
  "jf-recommend",
  "jf-segments",
  "jf-service",
+ "jf-streaming",
  "jf-subtitles",
  "jf-transcode",
  "jf-trickplay",
@@ -1671,6 +1672,25 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "jf-streaming"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "jf-core",
+ "jf-db",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

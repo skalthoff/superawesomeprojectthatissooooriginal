@@ -1,0 +1,20 @@
+<div id="spotifyTidalPage" data-role="page" class="page type-interior pluginConfigurationPage spotifyTidalPage" data-controller="__plugin/spotify_tidal.js">
+    <style>
+        .spotifyTidalPage table { border-collapse: collapse; font-size: .95em; }
+        .spotifyTidalPage th { text-align: left; opacity: .7; font-weight: normal; }
+        .spotifyTidalPage td, .spotifyTidalPage th { padding: .5em 1.2em .5em 0; vertical-align: top; }
+        .spotifyTidalPage code { user-select: all; background: rgba(127,127,127,.15); padding: .15em .35em; border-radius: 3px; }
+        .spotifyTidalPage .st-hint { opacity: .7; max-width: 46em; margin-bottom: 1.2em; }
+    </style>
+    <div data-role="content">
+        <div class="content-primary">
+            <h2>Spotify and Tidal</h2>
+            <p class="st-hint">Each service is on once its app's client id is set (<code>JELLYFIN_RS_SPOTIFY_CLIENT_ID</code> / <code>_SECRET</code>, <code>JELLYFIN_RS_TIDAL_CLIENT_ID</code> / <code>_SECRET</code>) and the server restarted. Register the redirect URL below in each app. On Spotify, also add each person's Spotify email under the app's User Management (at most 5).</p>
+            <table>
+                <thead><tr><th>Service</th><th>Set up</th><th>Redirect URL</th><th>Linked users</th></tr></thead>
+                <tbody id="stProviders"></tbody>
+            </table>
+            <p class="st-hint" id="stNotes"></p>
+        </div>
+    </div>
+</div>

@@ -73,6 +73,28 @@ pub struct Config {
     pub trickplay: TrickplayConfig,
     /// Database backups (the dashboard's Backups page, and nightly ones).
     pub backup: BackupConfig,
+    /// Spotify and Tidal: account linking, sync and share links.
+    pub streaming: StreamingConfig,
+}
+
+/// The `[streaming]` section: Spotify and Tidal. Each service is on once
+/// its app's client id is set. Credentials can also come from the
+/// environment (`JELLYFIN_RS_SPOTIFY_CLIENT_ID`, `..._SPOTIFY_CLIENT_SECRET`,
+/// `..._TIDAL_CLIENT_ID`, `..._TIDAL_CLIENT_SECRET`, `..._PUBLIC_URL`,
+/// `..._SHARE_URL`), which wins over the file.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StreamingConfig {
+    /// The server's address as people's browsers reach it, such as
+    /// `https://jellyfin.example.com`. Sign-in redirect URLs are built
+    /// from it; without it they follow the request's own host.
+    pub public_url: Option<String>,
+    /// The public address of share pages, such as `https://tunez.example.com`.
+    pub share_url: Option<String>,
+    pub spotify_client_id: Option<String>,
+    pub spotify_client_secret: Option<Secret>,
+    pub tidal_client_id: Option<String>,
+    pub tidal_client_secret: Option<Secret>,
 }
 
 /// The `[trickplay]` table: seek-bar preview thumbnails, made in the
@@ -359,6 +381,7 @@ impl Default for Config {
             downloads: Downloads::default(),
             trickplay: TrickplayConfig::default(),
             backup: BackupConfig::default(),
+            streaming: StreamingConfig::default(),
         }
     }
 }
@@ -401,6 +424,30 @@ impl Config {
         }
         if let Some(p) = secret("JELLYFIN_RS_OPENSUBTITLES_PASSWORD") {
             self.opensubtitles.password = Some(p);
+        }
+        let plain = |name: &str| {
+            get(name)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        let st = &mut self.streaming;
+        if let Some(v) = plain("JELLYFIN_RS_SPOTIFY_CLIENT_ID") {
+            st.spotify_client_id = Some(v);
+        }
+        if let Some(v) = secret("JELLYFIN_RS_SPOTIFY_CLIENT_SECRET") {
+            st.spotify_client_secret = Some(v);
+        }
+        if let Some(v) = plain("JELLYFIN_RS_TIDAL_CLIENT_ID") {
+            st.tidal_client_id = Some(v);
+        }
+        if let Some(v) = secret("JELLYFIN_RS_TIDAL_CLIENT_SECRET") {
+            st.tidal_client_secret = Some(v);
+        }
+        if let Some(v) = plain("JELLYFIN_RS_PUBLIC_URL") {
+            st.public_url = Some(v);
+        }
+        if let Some(v) = plain("JELLYFIN_RS_SHARE_URL") {
+            st.share_url = Some(v);
         }
     }
 

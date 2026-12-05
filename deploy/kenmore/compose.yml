@@ -23,6 +23,14 @@ x-common: &common
     # wins when both are set; unset ones arrive empty and are ignored.
     JELLYFIN_RS_TMDB_API_KEY: ${TMDB_KEY:-}
     JELLYFIN_RS_TMDB_READ_TOKEN: ${TMDB_RAT:-}
+    # Spotify and Tidal apps (dashboard > Spotify and Tidal shows the
+    # redirect URL to register). Unset ones leave that service off.
+    JELLYFIN_RS_SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID:-}
+    JELLYFIN_RS_SPOTIFY_CLIENT_SECRET: ${SPOTIFY_CLIENT_SECRET:-}
+    JELLYFIN_RS_TIDAL_CLIENT_ID: ${TIDAL_CLIENT_ID:-}
+    JELLYFIN_RS_TIDAL_CLIENT_SECRET: ${TIDAL_CLIENT_SECRET:-}
+    JELLYFIN_RS_PUBLIC_URL: ${PUBLIC_URL:-}
+    JELLYFIN_RS_SHARE_URL: ${SHARE_URL:-https://tunez.skalthoff.com}
   # Never let watchtower swap this image: a new build can migrate the
   # database, so upgrades are done by hand (RUNBOOK.md, "Upgrades").
   labels:
