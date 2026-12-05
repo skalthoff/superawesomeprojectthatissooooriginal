@@ -24,6 +24,15 @@ const BRIEF: &str = "user_item_data.playback_position_ticks * 100 >= 5 * (SELECT
 pub const MAX_RESUME_PCT: f64 = 90.0;
 pub const MIN_RESUME_DURATION_SECONDS: i64 = 300;
 
+/// One past watch, for home-row ranking.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchRow {
+    pub item: JfId,
+    pub series: Option<JfId>,
+    pub is_movie: bool,
+    pub at: DateTime<Utc>,
+}
+
 /// A user's state for one item.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UserData {
@@ -405,6 +414,59 @@ impl Db {
         d.last_played_at = Some(Utc::now());
         self.put_user_data(user, item, &d).await?;
         Ok(played)
+    }
+
+    /// What a user watched (movies, episodes, other videos) since `since`:
+    /// stopped or finished plays from the play log, imported history
+    /// included, plus the last play saved on each item. The two overlap;
+    /// callers fold plays of one item close together.
+    pub async fn watch_history(&self, user: JfId, since: DateTime<Utc>) -> Result<Vec<WatchRow>> {
+        let since = since.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let rows: Vec<(String, Option<String>, String, String)> = sqlx::query_as(
+            "SELECT e.item_id, i.series_id, i.kind, e.occurred_at
+             FROM play_events e JOIN items i ON i.id = e.item_id
+             WHERE e.user_id = ?1 AND e.event IN ('stop', 'finish') AND e.occurred_at >= ?2
+               AND i.kind IN ('Episode', 'Movie', 'Video')
+             UNION ALL
+             SELECT u.item_id, i.series_id, i.kind, u.last_played_at
+             FROM user_item_data u JOIN items i ON i.id = u.item_id
+             WHERE u.user_id = ?1 AND u.last_played_at >= ?2
+               AND (u.played = 1 OR u.playback_position_ticks > 0)
+               AND i.kind IN ('Episode', 'Movie', 'Video')",
+        )
+        .bind(user.to_n())
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(item, series, kind, at)| {
+                Some(WatchRow {
+                    item: item.parse().ok()?,
+                    series: series.and_then(|s| s.parse().ok()),
+                    is_movie: kind == "Movie",
+                    at: parse_time(&at),
+                })
+            })
+            .collect())
+    }
+
+    /// Episodes played per series, all time.
+    pub async fn played_episode_counts(&self, user: JfId) -> Result<HashMap<JfId, usize>> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT i.series_id, COUNT(*)
+             FROM user_item_data u JOIN items i ON i.id = u.item_id
+             WHERE u.user_id = ? AND u.played = 1 AND i.kind = 'Episode'
+               AND i.series_id IS NOT NULL
+             GROUP BY i.series_id",
+        )
+        .bind(user.to_n())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(s, n)| Some((s.parse().ok()?, usize::try_from(n).ok()?)))
+            .collect())
     }
 
     /// Series a user has watched episodes of, most recently watched first.

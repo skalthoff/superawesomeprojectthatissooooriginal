@@ -25,6 +25,7 @@
 //! The model is rebuilt in the background as new plays arrive; a build over
 //! the full kenmore library takes a few seconds and a few hundred MB.
 
+pub mod home;
 mod input;
 mod mix;
 mod model;

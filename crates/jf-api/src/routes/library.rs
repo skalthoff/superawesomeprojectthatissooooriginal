@@ -193,6 +193,8 @@ async fn rename_virtual_folder(State(s): State<AppState>, _: Admin, q: Q) -> Api
         ));
     }
     s.db.rename_library(lib.id, new).await?;
+    // The made picture has the old name on it.
+    crate::library_images::remake(&s, lib.id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

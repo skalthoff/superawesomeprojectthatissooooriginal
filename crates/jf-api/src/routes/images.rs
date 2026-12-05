@@ -678,10 +678,18 @@ async fn remove(s: &AppState, id: JfId, kind: &str, index: i64) -> ApiResult<Sta
         return Ok(StatusCode::NO_CONTENT);
     };
     if let Some(gone) = s.db.delete_image(id, kind, index).await? {
-        if matches!(gone.source.as_str(), "user" | "imported" | "local") {
+        if matches!(
+            gone.source.as_str(),
+            "user" | "imported" | "local" | crate::library_images::SOURCE
+        ) {
             remove_file(&gone.path).await;
         }
         changed(s, &item).await;
+        // A library tile left without a picture gets a made one, as
+        // upstream's next refresh would give it.
+        if kind == "Primary" {
+            crate::library_images::remake(s, id).await;
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }

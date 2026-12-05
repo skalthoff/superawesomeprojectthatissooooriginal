@@ -12,7 +12,9 @@ use crate::auth::Authed;
 use crate::error::{ApiError, ApiResult};
 use crate::item_dto::{DtoOptions, item_dtos};
 use crate::query::Q;
+use crate::routes::home_rows;
 use crate::state::AppState;
+use std::collections::HashMap;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -936,7 +938,38 @@ async fn resume_items(state: &AppState, v: &Viewer, q: &Q) -> ApiResult<Json<Val
         limit: q.int("Limit"),
         ..ItemQuery::default()
     };
-    let (items, total) = state.db.query_items(&query).await?;
+    let video_only = query
+        .include_kinds
+        .iter()
+        .all(|k| matches!(k, ItemKind::Movie | ItemKind::Episode | ItemKind::Video));
+    let (items, total) = match v.user {
+        // The home screen's row: rank every resume point (see home_rows).
+        Some(user)
+            if video_only && query.search_term.is_none() && home_rows::enabled(state).await =>
+        {
+            let all = ItemQuery {
+                start_index: 0,
+                limit: None,
+                ..query.clone()
+            };
+            let (items, _) = state.db.query_items(&all).await?;
+            let ranked = home_rows::Ctx::load(state, user)
+                .await?
+                .resume(state, &items)
+                .await?;
+            let order: Vec<JfId> = ranked.iter().filter(|r| r.shown).map(|r| r.id).collect();
+            let total = order.len() as u64;
+            let mut by_id: HashMap<JfId, Item> = items.into_iter().map(|i| (i.id, i)).collect();
+            let page = order
+                .iter()
+                .skip(query.start_index as usize)
+                .take(query.limit.map_or(usize::MAX, |l| l as usize))
+                .filter_map(|id| by_id.remove(id))
+                .collect();
+            (page, total)
+        }
+        _ => state.db.query_items(&query).await?,
+    };
     let dtos = item_dtos(
         state,
         v.user,
@@ -976,80 +1009,53 @@ async fn next_up(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult
         .map(|t| t.with_timezone(&chrono::Utc));
     let asked = q.id("SeriesId")?;
     let enable_resumable = q.bool("EnableResumable").unwrap_or(true);
-    let mut series: Vec<JfId> = match asked {
-        Some(s) => vec![s],
-        None => state
-            .db
-            .watched_series(user)
+    let rewatching = q.bool("EnableRewatching").unwrap_or(false);
+    // The home screen's row: rank every started show (see home_rows).
+    let ids: Vec<JfId> = if asked.is_none() && !rewatching && home_rows::enabled(&state).await {
+        let next = next_up_candidates(&state, &v, user, parent, cutoff, enable_resumable).await?;
+        let ctx = home_rows::Ctx::load(&state, user).await?;
+        ctx.next_up(&state, &next)
             .await?
             .into_iter()
-            .filter(|(_, t)| cutoff.is_none_or(|c| *t >= c))
-            .map(|(s, _)| s)
-            .collect(),
+            .filter(|r| r.shown)
+            .map(|r| r.id)
+            .skip(start)
+            .take(limit)
+            .collect()
+    } else {
+        let series: Vec<JfId> = match asked {
+            Some(s) => visible_series(&state, &v, parent, vec![(s, ())])
+                .await?
+                .into_iter()
+                .map(|(s, ())| s)
+                .collect(),
+            None => visible_watched_series(&state, &v, user, parent, cutoff)
+                .await?
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect(),
+        };
+        let mut next = Vec::new();
+        for s in series {
+            if let Some(e) =
+                next_episode(&state, user, s, asked.is_some(), enable_resumable).await?
+            {
+                next.push(e);
+            }
+            // EnableRewatching: also the episode after the last one watched
+            // again, in finished stretches of the show.
+            if rewatching
+                && let Some(e) = state.db.rewatch_next_in_series(user, s).await?
+                && !next.contains(&e)
+            {
+                next.push(e);
+            }
+            if next.len() >= start + limit {
+                break;
+            }
+        }
+        next.into_iter().skip(start).take(limit).collect()
     };
-    // Drop series the user can't see or that sit outside the asked-for
-    // parent before paging, so they don't use up the limit.
-    let (visible, _) = state
-        .db
-        .query_items(&ItemQuery {
-            ids: series.clone(),
-            library_ids: v.libraries.clone(),
-            ..ItemQuery::default()
-        })
-        .await?;
-    let allowed: std::collections::HashSet<JfId> = visible
-        .iter()
-        .filter(|i| {
-            parent.is_none_or(|p| i.id == p || i.library_id == Some(p) || i.parent_id == Some(p))
-        })
-        .map(|i| i.id)
-        .collect();
-    series.retain(|s| allowed.contains(s));
-    let rewatching = q.bool("EnableRewatching").unwrap_or(false);
-    let mut next = Vec::new();
-    for s in series {
-        let ep = match state.db.next_up_in_series(user, s).await? {
-            Some(e) => Some(e),
-            // Asking about one series that hasn't been started: begin at
-            // the top. A finished series has nothing next.
-            None if asked.is_some() => {
-                let counts = state.db.episode_counts(user, &[s], false).await?;
-                let untouched = counts.get(&s).is_none_or(|c| c.unplayed == c.total);
-                if untouched {
-                    state.db.first_episode(s).await?
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
-        // The home screen asks without half-watched episodes: those are
-        // in Continue Watching already.
-        let ep = match ep {
-            Some(e) if !enable_resumable => {
-                let d = state.db.user_data(user, &[e]).await?;
-                d.get(&e)
-                    .is_none_or(|d| d.playback_position_ticks == 0)
-                    .then_some(e)
-            }
-            other => other,
-        };
-        if let Some(e) = ep {
-            next.push(e);
-        }
-        // EnableRewatching: also the episode after the last one watched
-        // again, in finished stretches of the show.
-        if rewatching
-            && let Some(e) = state.db.rewatch_next_in_series(user, s).await?
-            && !next.contains(&e)
-        {
-            next.push(e);
-        }
-        if next.len() >= start + limit {
-            break;
-        }
-    }
-    let ids: Vec<JfId> = next.into_iter().skip(start).take(limit).collect();
     if ids.is_empty() {
         return Ok(result(Vec::new(), 0, 0));
     }
@@ -1071,6 +1077,113 @@ async fn next_up(State(state): State<AppState>, auth: Authed, q: Q) -> ApiResult
     .await?;
     let total = dtos.len() as u64;
     Ok(result(dtos, total, u32::try_from(start).unwrap_or(0)))
+}
+
+/// Shows the user has watched episodes of, most recently watched first,
+/// that they can see, under `parent` and watched since `cutoff`.
+async fn visible_watched_series(
+    state: &AppState,
+    v: &Viewer,
+    user: JfId,
+    parent: Option<JfId>,
+    cutoff: Option<chrono::DateTime<chrono::Utc>>,
+) -> ApiResult<Vec<(JfId, chrono::DateTime<chrono::Utc>)>> {
+    let series: Vec<(JfId, chrono::DateTime<chrono::Utc>)> = state
+        .db
+        .watched_series(user)
+        .await?
+        .into_iter()
+        .filter(|(_, t)| cutoff.is_none_or(|c| *t >= c))
+        .collect();
+    visible_series(state, v, parent, series).await
+}
+
+/// `series` without the ones the user can't see or that sit outside
+/// `parent`.
+async fn visible_series<T>(
+    state: &AppState,
+    v: &Viewer,
+    parent: Option<JfId>,
+    mut series: Vec<(JfId, T)>,
+) -> ApiResult<Vec<(JfId, T)>> {
+    // An empty id list would mean "every item".
+    if series.is_empty() {
+        return Ok(series);
+    }
+    // Drop series the user can't see or that sit outside the asked-for
+    // parent before paging, so they don't use up the limit.
+    let (visible, _) = state
+        .db
+        .query_items(&ItemQuery {
+            ids: series.iter().map(|s| s.0).collect(),
+            library_ids: v.libraries.clone(),
+            ..ItemQuery::default()
+        })
+        .await?;
+    let allowed: std::collections::HashSet<JfId> = visible
+        .iter()
+        .filter(|i| {
+            parent.is_none_or(|p| i.id == p || i.library_id == Some(p) || i.parent_id == Some(p))
+        })
+        .map(|i| i.id)
+        .collect();
+    series.retain(|s| allowed.contains(&s.0));
+    Ok(series)
+}
+
+/// The episode Next Up offers for one show, if any.
+async fn next_episode(
+    state: &AppState,
+    user: JfId,
+    s: JfId,
+    asked: bool,
+    enable_resumable: bool,
+) -> ApiResult<Option<JfId>> {
+    let ep = match state.db.next_up_in_series(user, s).await? {
+        Some(e) => Some(e),
+        // Asking about one series that hasn't been started: begin at
+        // the top. A finished series has nothing next.
+        None if asked => {
+            let counts = state.db.episode_counts(user, &[s], false).await?;
+            let untouched = counts.get(&s).is_none_or(|c| c.unplayed == c.total);
+            if untouched {
+                state.db.first_episode(s).await?
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    // The home screen asks without half-watched episodes: those are
+    // in Continue Watching already.
+    Ok(match ep {
+        Some(e) if !enable_resumable => {
+            let d = state.db.user_data(user, &[e]).await?;
+            d.get(&e)
+                .is_none_or(|d| d.playback_position_ticks == 0)
+                .then_some(e)
+        }
+        other => other,
+    })
+}
+
+/// Every started show's next episode: `(series, episode, show last
+/// watched)`, for ranking.
+pub(crate) async fn next_up_candidates(
+    state: &AppState,
+    v: &Viewer,
+    user: JfId,
+    parent: Option<JfId>,
+    cutoff: Option<chrono::DateTime<chrono::Utc>>,
+    enable_resumable: bool,
+) -> ApiResult<Vec<(JfId, JfId, chrono::DateTime<chrono::Utc>)>> {
+    let mut out = Vec::new();
+    for (s, t) in visible_watched_series(state, v, user, parent, cutoff).await? {
+        if let Some(e) = next_episode(state, user, s, false, enable_resumable).await? {
+            out.push((s, e, t));
+        }
+    }
+    Ok(out)
 }
 
 async fn seasons(

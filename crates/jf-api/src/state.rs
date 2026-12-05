@@ -163,6 +163,7 @@ impl AppState {
             started: Instant::now(),
         };
         state.announce_added_items();
+        state.follow_library_images();
         state.downloads.start();
         state.close_stale_playbacks();
         Ok(state)
@@ -181,6 +182,26 @@ impl AppState {
                     chrono::Duration::minutes(10),
                 )
                 .await;
+            }
+        });
+    }
+
+    /// Give library tiles a picture: at startup, and after each refresh
+    /// (a new library's first scan brings the art to make one from).
+    fn follow_library_images(&self) {
+        let mut events = self.refresher.subscribe();
+        let state = self.clone();
+        tokio::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+            crate::library_images::fill_missing(&state).await;
+            loop {
+                match events.recv().await {
+                    Ok(jf_service::RefreshEvent::Finished { .. }) | Err(RecvError::Lagged(_)) => {
+                        crate::library_images::fill_missing(&state).await;
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Closed) => break,
+                }
             }
         });
     }

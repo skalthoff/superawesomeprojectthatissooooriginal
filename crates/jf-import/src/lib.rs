@@ -150,6 +150,8 @@ pub struct Report {
     pub trickplay_missing: usize,
     /// Photos of people (and genre and studio images), kept by name.
     pub name_images: usize,
+    /// Library tile pictures (and the Collections one).
+    pub library_images: usize,
 }
 
 /// Import every source, in order. The first source's users keep their ids;
@@ -551,6 +553,7 @@ async fn import_one(
     let people = old.people().await?;
     let locks = old.locked_fields().await?;
     let images = old.images().await?;
+    r.library_images += import_library_images(db, old, src, opts, &images).await?;
     for it in &old_items {
         let Some(&id) = id_map.get(&it.id) else {
             if it.kind.is_some_and(|k| k.media_type().is_some()) {
@@ -1088,6 +1091,48 @@ fn translate(path: &str, src: &Source) -> Option<String> {
     }
     // Media paths stay as they are unless remapped.
     path.starts_with('/').then(|| src.map_media(path))
+}
+
+/// The old server's pictures for its library tiles, uploaded or made by
+/// it, so My Media looks as it did. A picture a person uploaded here wins.
+/// The old boxsets library's picture goes to Collections.
+async fn import_library_images(
+    db: &Db,
+    old: &OldServer,
+    src: &Source,
+    opts: &Options,
+    images: &HashMap<JfId, Vec<OldImage>>,
+) -> Result<usize, ImportError> {
+    let mut n = 0;
+    for lib in old.libraries(&src.config_dir, &src.config_prefix).await? {
+        let Some(imgs) = images.get(&lib.id) else {
+            continue;
+        };
+        let id = if lib.collection_type.as_deref() == Some("boxsets") {
+            jf_db::collections_folder_id()
+        } else {
+            lib.id
+        };
+        if db.item(id).await?.is_none() {
+            continue;
+        }
+        let mine = db.item_images(id).await?;
+        if mine.iter().any(|i| i.source == "user") {
+            continue;
+        }
+        let records = image_records(imgs, src, id, &opts.image_dir);
+        if records.is_empty() {
+            continue;
+        }
+        n += records.len();
+        db.replace_images(id, "imported", &records).await?;
+        // A picture this server made before the import gives way.
+        for made in mine.iter().filter(|i| i.source == "generated") {
+            let _ = std::fs::remove_file(&made.path);
+        }
+        db.replace_images(id, "generated", &[]).await?;
+    }
+    Ok(n)
 }
 
 /// The old server's images of an item as records here, copied out of its

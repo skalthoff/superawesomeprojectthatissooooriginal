@@ -38,6 +38,7 @@ uuid.workspace = true
 futures-util = { version = "0.3", default-features = false }
 jf-trickplay.workspace = true
 zip = { version = "2", default-features = false, features = ["deflate"] }
+ab_glyph = "0.2.32"
 
 [dev-dependencies]
 http-body-util.workspace = true

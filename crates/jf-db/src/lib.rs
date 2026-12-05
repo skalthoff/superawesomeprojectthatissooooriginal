@@ -61,7 +61,7 @@ pub use settings::ServerSettings;
 pub use trickplay::{TrickplayCandidate, TrickplayInfo, TrickplayScope};
 pub use user_data::{
     EpisodeCounts, MAX_RESUME_PCT, MIN_RESUME_DURATION_SECONDS, MIN_RESUME_PCT, PlaybackStop,
-    UserData,
+    UserData, WatchRow,
 };
 pub use users::User;
 

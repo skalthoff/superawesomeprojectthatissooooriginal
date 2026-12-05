@@ -267,7 +267,10 @@ fn print_report(label: &str, r: &Report) {
         r.sessions, r.sessions_stale, r.api_keys
     );
     println!("activity log entries: {}", r.activity_log);
-    println!("libraries: {}", r.libraries);
+    println!(
+        "libraries: {} ({} tile pictures)",
+        r.libraries, r.library_images
+    );
     println!(
         "collections: {} with {} of {} entries; playlists: {} new, {} merged by name, {} of {} entries ({} already in the merged playlist); {} entries naming no item (dropped)",
         r.collections,
