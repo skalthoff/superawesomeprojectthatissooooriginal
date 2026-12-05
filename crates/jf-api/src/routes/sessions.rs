@@ -297,8 +297,8 @@ async fn capabilities(State(s): State<AppState>, auth: Authed, q: Q) -> ApiResul
     let media_control = q.bool("SupportsMediaControl").unwrap_or(false);
     let persistent = q.bool("SupportsPersistentIdentifier").unwrap_or(true);
     let caps = json!({
-        "PlayableMediaTypes": playable,
-        "SupportedCommands": commands,
+        "PlayableMediaTypes": canonical(&playable, MEDIA_TYPES),
+        "SupportedCommands": canonical(&commands, COMMANDS),
         "SupportsMediaControl": media_control,
         "SupportsPersistentIdentifier": persistent,
     });
@@ -318,10 +318,182 @@ async fn full_capabilities(
         return Ok(StatusCode::NO_CONTENT);
     }
     let sess = named_or_own(&s, &auth, q.str("Id")).await?;
-    if let Some(Json(caps)) = body {
+    if let Some(Json(mut caps)) = body {
+        if let Some(p) = caps.get_mut("DeviceProfile") {
+            normalize_device_profile(p);
+        }
+        for (key, known) in [
+            ("SupportedCommands", COMMANDS),
+            ("PlayableMediaTypes", MEDIA_TYPES),
+        ] {
+            if let Some(list) = caps.get(key).and_then(Value::as_array) {
+                let names: Vec<String> = list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                caps[key] = json!(canonical(&names, known));
+            }
+        }
         s.sessions
             .update_token(&sess.token, sess.user_id, |l| l.capabilities = caps)
             .await;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Jellyfin's `GeneralCommandType` names.
+const COMMANDS: &[&str] = &[
+    "MoveUp",
+    "MoveDown",
+    "MoveLeft",
+    "MoveRight",
+    "PageUp",
+    "PageDown",
+    "PreviousLetter",
+    "NextLetter",
+    "ToggleOsd",
+    "ToggleContextMenu",
+    "Select",
+    "Back",
+    "TakeScreenshot",
+    "SendKey",
+    "SendString",
+    "GoHome",
+    "GoToSettings",
+    "VolumeUp",
+    "VolumeDown",
+    "Mute",
+    "Unmute",
+    "ToggleMute",
+    "SetVolume",
+    "SetAudioStreamIndex",
+    "SetSubtitleStreamIndex",
+    "ToggleFullscreen",
+    "DisplayContent",
+    "GoToSearch",
+    "DisplayMessage",
+    "SetRepeatMode",
+    "ChannelUp",
+    "ChannelDown",
+    "Guide",
+    "ToggleStats",
+    "PlayMediaSource",
+    "PlayTrailers",
+    "SetShuffleQueue",
+    "PlayState",
+    "PlayNext",
+    "ToggleOsdMenu",
+    "Play",
+    "SetMaxStreamingBitrate",
+    "SetPlaybackOrder",
+];
+/// Jellyfin's `MediaType` names.
+const MEDIA_TYPES: &[&str] = &["Unknown", "Video", "Audio", "Photo", "Book"];
+
+/// Names as Jellyfin's enum parsing reads them: case-insensitively, in
+/// its spelling. Unknown names are dropped (they would break clients
+/// that decode the session list strictly, like the Kotlin SDK).
+fn canonical(names: &[String], known: &[&'static str]) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for n in names {
+        if let Some(k) = known.iter().find(|k| k.eq_ignore_ascii_case(n.trim()))
+            && !out.contains(k)
+        {
+            out.push(k);
+        }
+    }
+    out
+}
+
+/// Fill in what a `DeviceProfile` left out the way Jellyfin's model
+/// defaults do, so it reads back as a complete profile. The Kotlin SDK
+/// (Android, Android TV) fails to decode `/Sessions` otherwise.
+fn normalize_device_profile(p: &mut Value) {
+    fn defaults(v: &mut Value, fields: &[(&str, Value)]) {
+        if let Some(o) = v.as_object_mut() {
+            for (k, d) in fields {
+                if o.get(*k).is_none_or(Value::is_null) {
+                    o.insert((*k).to_owned(), d.clone());
+                }
+            }
+        }
+    }
+    fn each(p: &mut Value, list: &str, fields: &[(&str, Value)]) {
+        if let Some(items) = p.get_mut(list).and_then(Value::as_array_mut) {
+            for i in items {
+                defaults(i, fields);
+            }
+        }
+    }
+    if !p.is_object() {
+        return;
+    }
+    defaults(
+        p,
+        &[
+            ("DirectPlayProfiles", json!([])),
+            ("TranscodingProfiles", json!([])),
+            ("ContainerProfiles", json!([])),
+            ("CodecProfiles", json!([])),
+            ("SubtitleProfiles", json!([])),
+        ],
+    );
+    each(p, "DirectPlayProfiles", &[("Container", json!(""))]);
+    each(
+        p,
+        "TranscodingProfiles",
+        &[
+            ("Container", json!("")),
+            ("VideoCodec", json!("")),
+            ("AudioCodec", json!("")),
+            ("Protocol", json!("http")),
+            ("EstimateContentLength", json!(false)),
+            ("EnableMpegtsM2TsMode", json!(false)),
+            ("TranscodeSeekInfo", json!("Auto")),
+            ("CopyTimestamps", json!(false)),
+            ("Context", json!("Streaming")),
+            ("EnableSubtitlesInManifest", json!(false)),
+            ("MinSegments", json!(0)),
+            ("SegmentLength", json!(0)),
+            ("BreakOnNonKeyFrames", json!(false)),
+            ("Conditions", json!([])),
+        ],
+    );
+    each(
+        p,
+        "ContainerProfiles",
+        &[("Conditions", json!([])), ("Container", json!(""))],
+    );
+    each(
+        p,
+        "CodecProfiles",
+        &[("Conditions", json!([])), ("ApplyConditions", json!([]))],
+    );
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn sparse_profiles_get_defaults() {
+        let mut p = json!({
+            "DirectPlayProfiles": [{"Type": "Audio", "AudioCodec": "flac"}],
+            "TranscodingProfiles": [{"Type": "Audio", "Container": "mp3", "Protocol": "hls"}],
+        });
+        normalize_device_profile(&mut p);
+        assert_eq!(p["DirectPlayProfiles"][0]["Container"], "");
+        assert_eq!(p["TranscodingProfiles"][0]["AudioCodec"], "");
+        assert_eq!(p["TranscodingProfiles"][0]["Protocol"], "hls");
+        assert_eq!(p["CodecProfiles"], json!([]));
+        assert_eq!(p["SubtitleProfiles"], json!([]));
+        let sent = [
+            "Playstate".to_owned(),
+            "Bogus".into(),
+            "playstate".into(),
+            "Play".into(),
+        ];
+        assert_eq!(canonical(&sent, COMMANDS), ["PlayState", "Play"]);
+    }
 }
