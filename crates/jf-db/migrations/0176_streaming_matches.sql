@@ -26,3 +26,13 @@ CREATE TABLE isrc_recordings (
     recordings TEXT NOT NULL,
     fetched_at TEXT NOT NULL
 );
+
+-- Likes as they stood on both sides after the last favourites sync, so
+-- the next sync can tell "unliked here" from "liked there".
+CREATE TABLE streaming_favourites (
+    user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    provider    TEXT NOT NULL,
+    item_id     TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    PRIMARY KEY (user_id, provider, item_id)
+);

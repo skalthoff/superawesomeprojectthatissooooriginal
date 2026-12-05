@@ -432,3 +432,102 @@ impl Db {
         Ok(())
     }
 }
+
+impl Db {
+    /// Audio tracks a user has favourited.
+    pub async fn favourite_audio(&self, user: JfId) -> Result<Vec<JfId>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT d.item_id FROM user_item_data d JOIN items i ON i.id = d.item_id
+              WHERE d.user_id = ? AND d.is_favorite = 1 AND i.kind = 'Audio'",
+        )
+        .bind(user.to_n())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id,)| id.parse().ok())
+            .collect())
+    }
+
+    /// The likes both sides agreed on after the last favourites sync:
+    /// library item to service track.
+    pub async fn favourite_snapshot(
+        &self,
+        user: JfId,
+        provider: &str,
+    ) -> Result<Vec<(JfId, String)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT item_id, external_id FROM streaming_favourites
+              WHERE user_id = ? AND provider = ?",
+        )
+        .bind(user.to_n())
+        .bind(provider)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(i, e)| Some((i.parse().ok()?, e)))
+            .collect())
+    }
+
+    /// Replace the snapshot after a sync.
+    pub async fn save_favourite_snapshot(
+        &self,
+        user: JfId,
+        provider: &str,
+        pairs: &[(JfId, String)],
+    ) -> Result<()> {
+        let mut tx = self.write_tx().await?;
+        sqlx::query("DELETE FROM streaming_favourites WHERE user_id = ? AND provider = ?")
+            .bind(user.to_n())
+            .bind(provider)
+            .execute(&mut *tx)
+            .await?;
+        for (item, ext) in pairs {
+            sqlx::query(
+                "INSERT OR IGNORE INTO streaming_favourites (user_id, provider, item_id, external_id)
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(user.to_n())
+            .bind(provider)
+            .bind(item.to_n())
+            .bind(ext)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The service track already matched to a library track, if any
+    /// (the best-scoring one).
+    pub async fn external_for_item(&self, provider: &str, item: JfId) -> Result<Option<String>> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT external_id FROM streaming_matches WHERE provider = ? AND item_id = ?
+                AND method IS NOT 'search-miss'
+              ORDER BY manual DESC, score DESC LIMIT 1",
+        )
+        .bind(provider)
+        .bind(item.to_n())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(e,)| e))
+    }
+
+    /// A library track was searched for on the service and not found,
+    /// less than `days` ago.
+    pub async fn recent_search_miss(&self, provider: &str, item: JfId, days: i64) -> Result<bool> {
+        let cutoff = (Utc::now() - Duration::days(days))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM streaming_matches WHERE provider = ? AND external_id = ?
+                AND method = 'search-miss' AND matched_at > ?",
+        )
+        .bind(provider)
+        .bind(format!("miss:{}", item.to_n()))
+        .bind(cutoff)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+}

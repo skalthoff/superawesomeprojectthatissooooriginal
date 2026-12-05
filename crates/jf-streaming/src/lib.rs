@@ -10,9 +10,11 @@
 //! most 5 allow-listed users per app, and a sign-in lasts 6 months before
 //! the user has to link again.
 
+pub mod favourites;
 pub mod matcher;
 pub mod oauth;
 pub mod provider;
+mod services;
 
 use std::collections::HashMap;
 use std::sync::Arc;

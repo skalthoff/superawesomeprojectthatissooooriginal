@@ -28,7 +28,7 @@
 <body>
 <main>
     <h1>Spotify and Tidal</h1>
-    <p class="lead">Link your accounts so your likes and playlists can sync with your music here.</p>
+    <p class="lead">Link your accounts so your likes stay in step with your favourites here, both ways. Likes sync every hour.</p>
     <div id="note" class="note" hidden></div>
     <form id="login" hidden>
         <div>Sign in with your Jellyfin account.</div>
@@ -103,7 +103,7 @@
             else if (p.Linked) {
                 sub = `Linked${p.AccountName ? ' as ' + esc(p.AccountName) : ''} on ${when(p.LinkedAt)}.`;
                 if (p.RelinkBy) sub += ` ${esc(p.Name)} asks for a new sign-in by ${when(p.RelinkBy)}.`;
-                action = `<button class="quiet" data-unlink="${esc(p.Id)}">Unlink</button>`;
+                action = `<button data-sync="${esc(p.Id)}">Sync likes now</button> <button class="quiet" data-unlink="${esc(p.Id)}">Unlink</button>`;
             } else { sub = 'Not linked.'; action = `<button data-link="${esc(p.Id)}">Link</button>`; }
             return `<div class="card"><div class="who"><div class="name">${esc(p.Name)}</div><div class="sub">${sub}</div></div>${action}</div>`;
         }).join('');
@@ -114,6 +114,19 @@
         b.disabled = true;
         try {
             if (b.dataset.link) { const r = await call('POST', `${b.dataset.link}/link`); location.href = r.Url; return; }
+            if (b.dataset.sync) {
+                note('Syncing likes…');
+                const r = await call('POST', `${b.dataset.sync}/sync`);
+                const parts = [];
+                if (r.LikedHere) parts.push(`${r.LikedHere} new favourites here`);
+                if (r.LikedThere) parts.push(`${r.LikedThere} liked there`);
+                if (r.UnlikedHere) parts.push(`${r.UnlikedHere} unfavourited here`);
+                if (r.UnlikedThere) parts.push(`${r.UnlikedThere} unliked there`);
+                let msg = parts.length ? `Done: ${parts.join(', ')}.` : 'Done: already in step.';
+                if (r.NotInLibrary) msg += ` ${r.NotInLibrary} liked songs aren't in this library.`;
+                if (r.RemovalsHeld) msg += ' Some removals were held back to be safe; they will be checked next time.';
+                note(msg); b.disabled = false; return;
+            }
             if (b.dataset.unlink) { await call('DELETE', `${b.dataset.unlink}/link`); note('Unlinked.'); await render(); }
         } catch (e) { note('Something went wrong. Try again.', true); b.disabled = false; }
     });

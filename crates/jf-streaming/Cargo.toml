@@ -21,6 +21,8 @@ unicode-normalization.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+jf-library.workspace = true
+tempfile = "3"
 axum.workspace = true
 reqwest.workspace = true
 tokio.workspace = true

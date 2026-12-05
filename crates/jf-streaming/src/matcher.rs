@@ -65,6 +65,7 @@ struct Entry {
 
 /// The library, indexed for matching. Build once per sync run.
 pub struct LibraryIndex {
+    tracks: HashMap<JfId, ExternalTrack>,
     by_isrc: HashMap<String, JfId>,
     by_recording: HashMap<String, JfId>,
     by_title: HashMap<String, Vec<Entry>>,
@@ -76,7 +77,19 @@ impl LibraryIndex {
         let mut by_isrc = HashMap::new();
         let mut by_recording = HashMap::new();
         let mut by_title: HashMap<String, Vec<Entry>> = HashMap::new();
+        let mut tracks = HashMap::with_capacity(rows.len());
         for r in rows {
+            tracks.insert(
+                r.id,
+                ExternalTrack {
+                    id: r.id.to_n(),
+                    isrc: r.isrc.clone(),
+                    title: r.title.clone(),
+                    artists: r.artists.clone(),
+                    album: r.album.clone(),
+                    duration_ms: r.run_time_ticks.map(|t| t / 10_000),
+                },
+            );
             if let Some(i) = r.isrc.as_deref().and_then(jf_isrc) {
                 by_isrc.entry(i).or_insert(r.id);
             }
@@ -95,10 +108,18 @@ impl LibraryIndex {
             });
         }
         Self {
+            tracks,
             by_isrc,
             by_recording,
             by_title,
         }
+    }
+
+    /// A library track in the same shape as a service track (its `id` is
+    /// the item id), for searching the service.
+    #[must_use]
+    pub fn track(&self, id: JfId) -> Option<&ExternalTrack> {
+        self.tracks.get(&id)
     }
 
     /// Number of tracks with an ISRC.
@@ -167,6 +188,26 @@ impl LibraryIndex {
             }
         })
     }
+}
+
+/// Two tracks are the same recording: same ISRC, or same title, an
+/// artist in common and lengths within 3 seconds.
+#[must_use]
+pub fn same_track(a: &ExternalTrack, b: &ExternalTrack) -> bool {
+    if let (Some(x), Some(y)) = (
+        a.isrc.as_deref().and_then(jf_isrc),
+        b.isrc.as_deref().and_then(jf_isrc),
+    ) && x == y
+    {
+        return true;
+    }
+    let artists = |t: &ExternalTrack| t.artists.iter().map(|a| artist_key(a)).collect::<Vec<_>>();
+    title_key(&a.title) == title_key(&b.title)
+        && artists_overlap(&artists(a), &artists(b))
+        && match (a.duration_ms, b.duration_ms) {
+            (Some(x), Some(y)) => (x - y).abs() <= MAX_LENGTH_DIFF_MS,
+            _ => true,
+        }
 }
 
 /// Canonical ISRC, or `None` when not one.
