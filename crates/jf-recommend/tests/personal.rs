@@ -243,6 +243,13 @@ fn daily_discovery_is_unheard_and_near_the_listener() {
         .find(|x| x.kind == PersonalMixKind::DailyDiscovery)
         .unwrap();
     assert_ne!(d.tracks, d2.tracks);
+    // The same day gives the same mixes, however often they're built.
+    for _ in 0..5 {
+        let again = m.personal_mixes(me, &Scope::default(), &PersonalMixOptions::default(), 1);
+        let a: Vec<_> = again.iter().map(|x| &x.tracks).collect();
+        let b: Vec<_> = mixes.iter().map(|x| &x.tracks).collect();
+        assert_eq!(a, b);
+    }
 }
 
 #[test]

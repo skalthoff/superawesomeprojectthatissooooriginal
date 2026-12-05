@@ -331,7 +331,8 @@ impl Model {
         let (content, artist_content) = content_vectors(&items, &nodes, &children, &artists);
 
         // Taste.
-        let plays = signals::plays(&events, &index, |i| nodes[i as usize].runtime);
+        let mut plays = signals::plays(&events, &index, |i| nodes[i as usize].runtime);
+        signals::mark_listening_breaks(&mut plays, |i| nodes[i as usize].kind == ItemKind::Audio);
         let users = tastes(&nodes, &plays, &user_data, &index, &params, now);
 
         let collab = collaborative(&nodes, &users, &plays, &params);
