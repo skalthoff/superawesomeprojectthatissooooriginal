@@ -619,10 +619,8 @@ pub fn unpack(
     impl<R: Read> Read for Counting<'_, R> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             if (self.cancelled)() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "stopped",
-                ));
+                // Not `Interrupted`: `io::copy` retries that forever.
+                return Err(std::io::Error::other("stopped"));
             }
             let n = self.inner.read(buf)?;
             let before = self.read >> 26;
@@ -830,6 +828,18 @@ mod tests {
         dump.close().await;
     }
 
+    fn out_gz(dir: &Path) -> PathBuf {
+        use std::io::Write;
+        let gz = dir.join("other.gz");
+        let mut enc = flate2::write::GzEncoder::new(
+            std::fs::File::create(&gz).unwrap(),
+            flate2::Compression::fast(),
+        );
+        enc.write_all(&[1u8; 1000]).unwrap();
+        enc.finish().unwrap();
+        gz
+    }
+
     #[test]
     fn unpacks_and_cleans_up() {
         use std::io::Write;
@@ -875,6 +885,14 @@ mod tests {
         )
         .unwrap();
         assert!(resume.exists() && !stale.exists());
+
+        // Stopping part-way returns at once and leaves nothing behind.
+        let stopped = dir.path().join("stopped.sqlite3");
+        assert!(matches!(
+            unpack(&out_gz(dir.path()), &stopped, &|_| {}, &|| true),
+            Err(Error::Cancelled)
+        ));
+        assert!(!stopped.exists() && !dir.path().join("stopped.sqlite3.part").exists());
 
         // A damaged file fails and leaves nothing behind.
         std::fs::write(&gz, b"\x1f\x8bnot really gzip").unwrap();
