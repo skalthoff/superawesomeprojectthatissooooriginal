@@ -167,6 +167,63 @@ impl Db {
         }
     }
 
+    /// Every user's taste signals from linked streaming accounts:
+    /// (user, kind, rank, matched item, artist name, match score, at).
+    #[allow(clippy::type_complexity)]
+    pub async fn rec_streaming_taste(
+        &self,
+    ) -> Result<
+        Vec<(
+            JfId,
+            String,
+            i64,
+            Option<JfId>,
+            String,
+            Option<f64>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        )>,
+    > {
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            String,
+            String,
+            i64,
+            Option<String>,
+            String,
+            String,
+            Option<f64>,
+            Option<String>,
+        )> = sqlx::query_as(
+            // Only accounts still linked: unlinking leaves the signals
+            // behind, but they must stop counting.
+            "SELECT s.user_id, s.kind, s.rank, s.item_id, s.title, s.artist, s.score, s.at
+               FROM streaming_taste_signals s
+               JOIN streaming_accounts a ON a.user_id = s.user_id AND a.provider = s.provider",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(u, kind, rank, item, title, artist, score, at)| {
+                // Artist signals carry the artist's name as the title.
+                let artist = if kind.contains("artist") {
+                    title
+                } else {
+                    artist
+                };
+                Some((
+                    u.parse().ok()?,
+                    kind,
+                    rank,
+                    item.and_then(|i| i.parse().ok()),
+                    artist,
+                    score,
+                    at.as_deref().map(crate::parse_time),
+                ))
+            })
+            .collect())
+    }
+
     /// Every playlist's entries, in order.
     pub async fn rec_playlist_entries(&self) -> Result<Vec<(JfId, JfId)>> {
         let rows: Vec<(String, String)> = sqlx::query_as(
@@ -252,7 +309,10 @@ impl Db {
             "SELECT
                 (SELECT COALESCE(MAX(id), 0) FROM play_events)
                     || ':' || (SELECT COUNT(*) FROM item_features WHERE feature = 'embedding')
-                    || ':' || (SELECT COALESCE(MAX(fetched_at), '') FROM lb_fetched),
+                    || ':' || (SELECT COALESCE(MAX(fetched_at), '') FROM lb_fetched)
+                    || ':' || (SELECT COUNT(*) || COALESCE(MAX(refreshed_at), '')
+                               FROM streaming_taste_signals)
+                    || ':' || (SELECT COUNT(*) FROM streaming_accounts),
                 (SELECT COUNT(*) FROM items),
                 (SELECT COALESCE(MAX(updated_at), '') FROM items),
                 -- Weighted by rowid so moving a favourite or rating from one
@@ -287,6 +347,74 @@ mod tests {
         db.set_favorite(u.id, a, false).await.unwrap();
         db.set_favorite(u.id, b, true).await.unwrap();
         assert_ne!(db.rec_fingerprint().await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn streaming_taste_reads_artist_names_from_artist_signals() {
+        let db = Db::open_in_memory().await.unwrap();
+        let u = db
+            .create_user("a", None, &json!({}), &json!({}))
+            .await
+            .unwrap();
+        db.save_streaming_account(&crate::StreamingAccount {
+            user_id: u.id,
+            provider: "spotify".into(),
+            external_id: None,
+            display_name: None,
+            access_token: "t".into(),
+            refresh_token: None,
+            expires_at: chrono::Utc::now(),
+            scopes: String::new(),
+            linked_at: chrono::Utc::now(),
+        })
+        .await
+        .unwrap();
+        let before = db.rec_fingerprint().await.unwrap();
+        let row = |kind: &str, title: &str, artist: &str| crate::TasteRow {
+            provider: "spotify".into(),
+            kind: kind.into(),
+            rank: 0,
+            external_id: "x".into(),
+            isrc: None,
+            title: title.into(),
+            artist: artist.into(),
+            item_id: None,
+            method: None,
+            score: Some(0.8),
+            at: None,
+        };
+        db.save_taste_signals(
+            u.id,
+            "spotify",
+            &[
+                row("top_tracks_short", "Song", "Band"),
+                row("top_artists_long", "Other Band", ""),
+            ],
+        )
+        .await
+        .unwrap();
+        let mut got: Vec<(String, String)> = db
+            .rec_streaming_taste()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.1, r.4))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("top_artists_long".into(), "Other Band".into()),
+                ("top_tracks_short".into(), "Band".into()),
+            ]
+        );
+        assert_ne!(db.rec_fingerprint().await.unwrap(), before);
+
+        // Unlinking stops the signals counting, and the model rebuilds.
+        let linked = db.rec_fingerprint().await.unwrap();
+        assert!(db.delete_streaming_account(u.id, "spotify").await.unwrap());
+        assert!(db.rec_streaming_taste().await.unwrap().is_empty());
+        assert_ne!(db.rec_fingerprint().await.unwrap(), linked);
     }
 
     #[tokio::test]

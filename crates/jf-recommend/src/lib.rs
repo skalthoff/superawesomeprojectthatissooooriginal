@@ -35,7 +35,9 @@ mod signals;
 mod sound;
 mod sparse;
 
-pub use input::{EventInput, EventKind, ItemInput, Snapshot, UserDataInput, WorldInput};
+pub use input::{
+    EventInput, EventKind, ItemInput, Snapshot, StreamingSignal, UserDataInput, WorldInput,
+};
 pub use mix::MixSeed;
 pub use model::{Model, Params};
 pub use personal::{PersonalMix, PersonalMixKind, PersonalMixOptions};

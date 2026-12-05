@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use jf_core::id::JfId;
 use jf_core::item::ItemKind;
 
-use crate::input::{ItemInput, Snapshot, WorldInput};
+use crate::input::{ItemInput, Snapshot, StreamingSignal, WorldInput};
 use crate::signals::{self, Ix, Play};
 use crate::sound::Sound;
 use crate::sparse::{Bag, SparseVec, Vocab, top_k};
@@ -175,6 +175,7 @@ impl Model {
             events,
             playlists,
             world,
+            streaming,
         } = snapshot;
 
         let index: HashMap<JfId, Ix> = items
@@ -346,7 +347,19 @@ impl Model {
         // Taste.
         let mut plays = signals::plays(&events, &index, |i| nodes[i as usize].runtime);
         signals::mark_listening_breaks(&mut plays, |i| nodes[i as usize].kind == ItemKind::Audio);
-        let users = tastes(&nodes, &plays, &user_data, &index, &params, now);
+        let users = tastes(
+            &nodes,
+            &plays,
+            &user_data,
+            &Elsewhere {
+                signals: &streaming,
+                artists: &artists,
+                artist_by_name: &artist_by_name,
+            },
+            &index,
+            &params,
+            now,
+        );
 
         let collab = collaborative(&nodes, &users, &plays, &params);
         let artist_collab = artist_collaborative(&nodes, artists.len(), &plays, &params);
@@ -622,10 +635,26 @@ fn content_vectors(
     (content, artist_content)
 }
 
+/// Taste from outside this server: linked streaming accounts, and the
+/// artists they can be matched to by name.
+struct Elsewhere<'a> {
+    signals: &'a [StreamingSignal],
+    artists: &'a [Artist],
+    artist_by_name: &'a HashMap<String, u32>,
+}
+
+/// A strong streaming signal (a top track, a saved song) counts about as
+/// much as a favourite here (1.5).
+const STREAMING_WEIGHT: f32 = 1.5;
+/// An artist known only by name, with no item to hang the signal on, goes
+/// straight into artist affinity at this share.
+const NAME_ONLY_ARTIST: f32 = 0.5;
+
 fn tastes(
     nodes: &[Node],
     plays: &[Play],
     user_data: &[crate::input::UserDataInput],
+    elsewhere: &Elsewhere<'_>,
     index: &HashMap<JfId, Ix>,
     params: &Params,
     now: DateTime<Utc>,
@@ -689,6 +718,51 @@ fn tastes(
             t.ratings.insert(i, rating as f32);
         }
     }
+    // Linked Spotify/Tidal accounts: what the user loves elsewhere counts
+    // from day one, before they've played anything here.
+    let mut name_only: HashMap<(JfId, u32), f32> = HashMap::new();
+    for sig in elsewhere.signals {
+        let Some((strength, about_artist)) = sig.strength() else {
+            continue;
+        };
+        let mut w = strength * sig.confidence.clamp(0.0, 1.0) * STREAMING_WEIGHT;
+        if sig.kind == "recent"
+            && let Some(at) = sig.at
+        {
+            w *= signals::decay(now, at, params.music_half_life_days);
+        }
+        let matched = sig
+            .item
+            .and_then(|id| index.get(&id).copied())
+            .filter(|&i| {
+                let k = nodes[i as usize].kind;
+                k == ItemKind::Audio || k == ItemKind::MusicArtist
+            });
+        users.entry(sig.user).or_default();
+        if let Some(i) = matched {
+            *raw.entry((sig.user, i)).or_insert(0.0) += w;
+            continue;
+        }
+        // Unmatched: lean on the artist, a little for a track, fully for
+        // an artist signal.
+        // A collaboration arrives as "A, B": try the whole name, then each.
+        let found: Vec<u32> = match elsewhere.artist_by_name.get(&key(&sig.artist)) {
+            Some(&a) => vec![a],
+            None => sig
+                .artist
+                .split([',', '&'])
+                .filter_map(|n| elsewhere.artist_by_name.get(&key(n)).copied())
+                .collect(),
+        };
+        let w = if about_artist { w } else { 0.3 * w };
+        for a in found {
+            match elsewhere.artists[a as usize].item {
+                Some(item) => *raw.entry((sig.user, item)).or_insert(0.0) += w,
+                None => *name_only.entry((sig.user, a)).or_insert(0.0) += NAME_ONLY_ARTIST * w,
+            }
+        }
+    }
+
     for ((u, i), r) in raw {
         if r != 0.0 {
             users
@@ -753,6 +827,11 @@ fn tastes(
             *t.affinity.entry(al).or_insert(0.0) += roll(v);
         }
         t.artist_affinity = artists.into_iter().map(|(a, v)| (a, roll(v))).collect();
+    }
+    for ((u, a), w) in name_only {
+        if let Some(t) = users.get_mut(&u) {
+            *t.artist_affinity.entry(a).or_insert(0.0) += w;
+        }
     }
     users
 }

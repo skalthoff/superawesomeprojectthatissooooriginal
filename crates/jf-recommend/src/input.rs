@@ -193,6 +193,52 @@ pub struct Snapshot {
     pub playlists: Vec<(JfId, Vec<JfId>)>,
     /// What the rest of the world listens to (ListenBrainz).
     pub world: WorldInput,
+    /// What users listen to elsewhere (linked Spotify/Tidal accounts).
+    pub streaming: Vec<StreamingSignal>,
+}
+
+/// One thing a user's linked streaming account says they like.
+#[derive(Debug, Clone)]
+pub struct StreamingSignal {
+    pub user: JfId,
+    /// `top_tracks_short|medium|long`, `top_artists_short|medium|long`,
+    /// `recent`, `saved`, `followed_artist`, `collection_track`,
+    /// `collection_artist`.
+    pub kind: String,
+    /// 0 = first in the service's list.
+    pub rank: i64,
+    /// The library track or artist it matched, if any.
+    pub item: Option<JfId>,
+    /// The artist's name (for artist signals, the artist itself), used when
+    /// nothing matched.
+    pub artist: String,
+    /// Match confidence, 0 to 1 (1 when unknown).
+    pub confidence: f32,
+    /// When it was played or saved, when the service says.
+    pub at: Option<DateTime<Utc>>,
+}
+
+impl StreamingSignal {
+    /// How strongly this says "likes it", before match confidence, and
+    /// whether it is about an artist rather than a track.
+    #[must_use]
+    pub fn strength(&self) -> Option<(f32, bool)> {
+        let (base, artist) = match self.kind.as_str() {
+            "top_tracks_short" => (1.0, false),
+            "top_tracks_medium" => (0.9, false),
+            "top_tracks_long" => (0.8, false),
+            "saved" | "collection_track" => (0.7, false),
+            "recent" => (0.5, false),
+            "top_artists_short" => (0.9, true),
+            "top_artists_medium" => (0.8, true),
+            "top_artists_long" => (0.7, true),
+            "followed_artist" | "collection_artist" => (0.5, true),
+            _ => return None,
+        };
+        // The top of a list says more than its tail.
+        let rank = 1.0 / (1.0 + self.rank.max(0) as f32 / 25.0);
+        Some((base * (0.5 + 0.5 * rank), artist))
+    }
 }
 
 /// Listening data from outside the server (ListenBrainz), by MusicBrainz
