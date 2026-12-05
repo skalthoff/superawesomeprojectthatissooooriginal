@@ -1,5 +1,6 @@
 //! The "Sync Spotify and Tidal likes" scheduled task: for every linked
-//! account, two-way sync of liked tracks with Jellyfin favourites.
+//! account, two-way sync of liked tracks with Jellyfin favourites, and
+//! once a day a refresh of its taste signals for recommendations.
 
 use jf_streaming::{Provider, StreamingError};
 
@@ -34,7 +35,17 @@ pub(crate) async fn run(ctx: &Ctx) -> Result<(), String> {
             break;
         }
         match s.streaming.sync_favourites(*user, *p, &index).await {
-            Ok(_) => {}
+            Ok(_) => {
+                // Taste (top items, history) changes slowly: daily.
+                let stale =
+                    s.db.taste_refreshed_at(*user, p.key())
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .is_none_or(|t| chrono::Utc::now() - t > chrono::Duration::hours(20));
+                if stale && let Err(e) = s.streaming.refresh_taste(*user, *p, &index).await {
+                    failed.push(format!("{p} taste for {user}: {e}"));
+                }
+            }
             // A sign-in that needs renewing is the user's to fix.
             Err(StreamingError::Relink(_)) => {
                 tracing::info!(user = %user, provider = %p, "account needs linking again");

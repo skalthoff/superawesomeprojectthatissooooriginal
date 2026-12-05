@@ -531,3 +531,153 @@ impl Db {
         Ok(row.is_some())
     }
 }
+
+/// One taste signal from a linked account.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TasteRow {
+    pub provider: String,
+    /// `top_tracks_short`, `top_artists_long`, `recent`, `saved`,
+    /// `followed_artist`, `collection_track`, `collection_artist`, ...
+    pub kind: String,
+    /// 0 = first in the service's list.
+    pub rank: i64,
+    pub external_id: String,
+    pub isrc: Option<String>,
+    /// Track title, or the artist's name for artist signals.
+    pub title: String,
+    pub artist: String,
+    /// The library track or artist, when found.
+    pub item_id: Option<JfId>,
+    pub method: Option<String>,
+    pub score: Option<f64>,
+    /// Played or added at, when the service says.
+    pub at: Option<DateTime<Utc>>,
+}
+
+impl Db {
+    /// Replace one account's taste signals.
+    pub async fn save_taste_signals(
+        &self,
+        user: JfId,
+        provider: &str,
+        rows: &[TasteRow],
+    ) -> Result<()> {
+        let ts = now();
+        let mut tx = self.write_tx().await?;
+        sqlx::query("DELETE FROM streaming_taste_signals WHERE user_id = ? AND provider = ?")
+            .bind(user.to_n())
+            .bind(provider)
+            .execute(&mut *tx)
+            .await?;
+        for r in rows {
+            sqlx::query(
+                "INSERT INTO streaming_taste_signals
+                    (user_id, provider, kind, rank, external_id, isrc, title, artist,
+                     item_id, method, score, at, refreshed_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(user.to_n())
+            .bind(provider)
+            .bind(&r.kind)
+            .bind(r.rank)
+            .bind(&r.external_id)
+            .bind(&r.isrc)
+            .bind(&r.title)
+            .bind(&r.artist)
+            .bind(r.item_id.map(|i| i.to_n()))
+            .bind(&r.method)
+            .bind(r.score)
+            .bind(r.at.map(|a| a.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)))
+            .bind(&ts)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// A user's taste signals from every linked account, by provider,
+    /// kind and rank.
+    pub async fn taste_signals(&self, user: JfId) -> Result<Vec<TasteRow>> {
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            String,
+            String,
+            i64,
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<f64>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT provider, kind, rank, external_id, isrc, title, artist, item_id, method,
+                    score, at
+               FROM streaming_taste_signals WHERE user_id = ?
+              ORDER BY provider, kind, rank",
+        )
+        .bind(user.to_n())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| TasteRow {
+                provider: r.0,
+                kind: r.1,
+                rank: r.2,
+                external_id: r.3,
+                isrc: r.4,
+                title: r.5,
+                artist: r.6,
+                item_id: r.7.and_then(|s| s.parse().ok()),
+                method: r.8,
+                score: r.9,
+                at: r.10.as_deref().map(parse_time),
+            })
+            .collect())
+    }
+
+    /// When an account's taste signals were last refreshed.
+    pub async fn taste_refreshed_at(
+        &self,
+        user: JfId,
+        provider: &str,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT MAX(refreshed_at) FROM streaming_taste_signals
+              WHERE user_id = ? AND provider = ?",
+        )
+        .bind(user.to_n())
+        .bind(provider)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.and_then(|(t,)| t).as_deref().map(parse_time))
+    }
+
+    /// Library artists by name (case-insensitive), for artist signals.
+    pub async fn music_artists_by_name(
+        &self,
+        names: &[String],
+    ) -> Result<std::collections::HashMap<String, JfId>> {
+        let mut out = std::collections::HashMap::new();
+        for chunk in names.chunks(400) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT name, id FROM items WHERE kind = 'MusicArtist'
+                   AND name COLLATE NOCASE IN ({marks})"
+            );
+            let mut q = sqlx::query_as::<_, (String, String)>(&sql);
+            for n in chunk {
+                q = q.bind(n);
+            }
+            for (name, id) in q.fetch_all(&self.pool).await? {
+                if let Ok(id) = id.parse() {
+                    out.entry(name.to_lowercase()).or_insert(id);
+                }
+            }
+        }
+        Ok(out)
+    }
+}

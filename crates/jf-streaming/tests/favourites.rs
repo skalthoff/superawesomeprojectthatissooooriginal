@@ -63,7 +63,8 @@ async fn fake_spotify(liked: Arc<Mutex<Vec<Value>>>, log: Arc<Mutex<Fake>>) -> S
             "/search",
             get(
                 |Query(q): Query<std::collections::HashMap<String, String>>| async move {
-                    let items = if q.get("q").map(String::as_str) == Some("track:Bravo artist:Band") {
+                    let items = if q.get("q").map(String::as_str) == Some("track:Bravo artist:Band")
+                    {
                         vec![sp_track("spB", "Bravo", "Band", "USAAA0000002", 200)]
                     } else {
                         vec![]

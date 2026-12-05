@@ -15,6 +15,7 @@ pub mod matcher;
 pub mod oauth;
 pub mod provider;
 mod services;
+pub mod taste;
 
 use std::collections::HashMap;
 use std::sync::Arc;
