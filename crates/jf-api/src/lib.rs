@@ -22,6 +22,7 @@ mod item_dto;
 mod library_images;
 mod library_jobs;
 pub mod lifecycle;
+mod listenbrainz;
 mod live;
 mod network;
 mod personal_mixes;

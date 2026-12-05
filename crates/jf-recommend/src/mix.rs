@@ -47,6 +47,8 @@ const MIN_TRACK_TICKS: i64 = 40 * 10_000_000;
 const LONG_TRACK_TICKS: i64 = 15 * 60 * 10_000_000;
 /// Tracks nearest in sound added to a mix's candidates.
 pub(crate) const SOUND_CANDIDATES: usize = 300;
+/// How much a track's worldwide listening adds (the songs people know).
+pub(crate) const WORLD_TRACK_WEIGHT: f32 = 0.1;
 /// How much sounding like the seeds adds to a candidate's score.
 pub(crate) const SOUND_WEIGHT: f32 = 0.4;
 
@@ -311,6 +313,7 @@ impl Model {
                 + 0.35 * dot(&centroid, &self.content[c as usize])
                 + 0.5 * co.get(&c).copied().unwrap_or(0.0).min(1.0)
                 + 0.12 * self.popularity[c as usize]
+                + WORLD_TRACK_WEIGHT * self.world_popularity[c as usize]
                 + 0.2 * aff.max(0.0).tanh()
                 + 0.25 * rng.next();
             if let Some(q) = &sound_q

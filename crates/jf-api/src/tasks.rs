@@ -293,6 +293,15 @@ pub static TASKS: &[TaskDef] = &[
         defaults: |_| vec![Trigger::daily(5)],
     },
     TaskDef {
+        key: "RefreshListenBrainz",
+        id_seed: "JellyfinRsListenBrainzTask",
+        name: "Refresh ListenBrainz music data",
+        description: "Fetches similar artists and worldwide listening counts from ListenBrainz for the library's artists and songs (by MusicBrainz id), for music recommendations. Runs only when EnableListenBrainz is on.",
+        category: LIBRARY,
+        // Before the 05:00 personal mixes.
+        defaults: |_| vec![Trigger::daily(3)],
+    },
+    TaskDef {
         key: "AnalyzeAudio",
         id_seed: "JellyfinRsAudioAnalysisTask",
         name: "Analyze how music sounds",
@@ -851,6 +860,7 @@ async fn run_task(key: &str, ctx: &Ctx) -> Result<(), String> {
         "AudioNormalization" => crate::library_jobs::run_audio_normalization(ctx).await,
         "RefreshPersonalMixes" => crate::personal_mixes::run(ctx).await,
         "AnalyzeAudio" => crate::audio_analysis::run(ctx).await,
+        "RefreshListenBrainz" => crate::listenbrainz::run(ctx).await,
         "DeleteTranscodeFiles" => {
             // Transcoded segments are a deliberate cache (fast restarts and
             // seeks); keep it to its size budget rather than emptying it.

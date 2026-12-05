@@ -298,6 +298,12 @@ pub struct MetadataConfig {
     pub image_dir: Option<PathBuf>,
     /// Backdrops downloaded per movie or series.
     pub max_backdrops: usize,
+    /// ListenBrainz API base URL, instead of api.listenbrainz.org.
+    pub listenbrainz_url: Option<String>,
+    /// ListenBrainz Labs base URL, instead of labs.api.listenbrainz.org.
+    pub listenbrainz_labs_url: Option<String>,
+    /// The Labs similar-artists dataset name, when the default is retired.
+    pub listenbrainz_algorithm: Option<String>,
 }
 
 /// The `[opensubtitles]` section. Without an API key subtitle search is
@@ -324,6 +330,9 @@ impl Default for MetadataConfig {
             musicbrainz_url: None,
             image_dir: None,
             max_backdrops: 3,
+            listenbrainz_url: None,
+            listenbrainz_labs_url: None,
+            listenbrainz_algorithm: None,
         }
     }
 }

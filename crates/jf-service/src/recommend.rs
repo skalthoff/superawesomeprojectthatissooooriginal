@@ -9,8 +9,10 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use jf_core::id::JfId;
-use jf_db::{Db, DbError};
-use jf_recommend::{EventInput, EventKind, ItemInput, Model, Params, Snapshot, UserDataInput};
+use jf_db::{Db, DbError, LbKind};
+use jf_recommend::{
+    EventInput, EventKind, ItemInput, Model, Params, Snapshot, UserDataInput, WorldInput,
+};
 use tokio::sync::Mutex;
 
 /// Why a rebuild failed.
@@ -184,10 +186,16 @@ pub async fn load(db: &Db) -> Result<Snapshot, DbError> {
             _ => playlists.push((p, vec![item])),
         }
     }
+    let world = WorldInput {
+        similar_artists: db.rec_lb_similar().await?,
+        artist_listeners: db.rec_lb_listeners(LbKind::Artist).await?,
+        recording_listeners: db.rec_lb_listeners(LbKind::Recording).await?,
+    };
     Ok(Snapshot {
         items,
         user_data,
         events,
         playlists,
+        world,
     })
 }

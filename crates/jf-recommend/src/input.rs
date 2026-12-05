@@ -191,4 +191,18 @@ pub struct Snapshot {
     pub events: Vec<EventInput>,
     /// Playlists and their entries in order.
     pub playlists: Vec<(JfId, Vec<JfId>)>,
+    /// What the rest of the world listens to (ListenBrainz).
+    pub world: WorldInput,
+}
+
+/// Listening data from outside the server (ListenBrainz), by MusicBrainz
+/// id. Ids are lowercase.
+#[derive(Debug, Clone, Default)]
+pub struct WorldInput {
+    /// (artist, similar artist, 0 to 1), most alike near 1.
+    pub similar_artists: Vec<(String, String, f32)>,
+    /// Listeners per artist.
+    pub artist_listeners: Vec<(String, i64)>,
+    /// Listeners per recording (`MusicBrainzRecording` on tracks).
+    pub recording_listeners: Vec<(String, i64)>,
 }

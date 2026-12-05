@@ -5,6 +5,8 @@
 //! - [`coverart`]: album covers from the Cover Art Archive.
 //! - [`discogs`]: artist photos and biographies from Discogs (needs a token).
 //! - [`images`]: downloading artwork once into a local store.
+//! - [`listenbrainz`]: similar artists and listening popularity, for
+//!   music recommendations.
 //!
 //! Every client shares one [`http::Http`], which spaces requests to keep to
 //! each service's rate limit. Lookups return a [`RemoteMetadata`]; deciding
@@ -15,6 +17,7 @@ pub mod coverart;
 pub mod discogs;
 pub mod http;
 pub mod images;
+pub mod listenbrainz;
 pub mod musicbrainz;
 pub mod tmdb;
 
