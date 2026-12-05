@@ -547,13 +547,9 @@ async fn close_playback(
 ) {
     {
         let session = state.db.session(token).await.ok().flatten();
-        let run_time = state
-            .db
-            .item(np.item_id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|i| i.run_time_ticks);
+        let item = state.db.item(np.item_id).await.ok().flatten();
+        let name = item.as_ref().map(|i| i.name.clone()).unwrap_or_default();
+        let run_time = item.and_then(|i| i.run_time_ticks);
         // Without a runtime there's no telling it was finished: keep the
         // position only.
         let stopped = match run_time {
@@ -620,7 +616,12 @@ async fn close_playback(
         if let Err(err) = state.db.record_play_event(&e).await {
             tracing::warn!(error = %err, "recording play event");
         }
-        tracing::info!(item = %np.item_id, %user, "closed a playback whose player stopped reporting");
+        let position_secs = np.position_ticks / 10_000_000;
+        if reason == "NewPlayback" {
+            tracing::info!(item = %np.item_id, %name, position_secs, %user, "player started something else without stopping this; closed it");
+        } else {
+            tracing::info!(item = %np.item_id, %name, position_secs, %user, "closed a playback whose player stopped reporting");
+        }
     }
 }
 

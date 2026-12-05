@@ -788,3 +788,127 @@ async fn a_device_moving_on_stops_its_previous_encodes() {
     }
     assert!(tc.jobs().is_empty());
 }
+
+/// A copy's first segment comes as soon as its GOPs are written, not when
+/// ffmpeg has been through the whole file (an episode whose audio is
+/// re-encoded took longer than people wait).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_remux_starts_before_the_copy_ends() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("long.mkv");
+    let ok = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x90:rate=24",
+        ])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440"])
+        .args([
+            "-t",
+            "900",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "48",
+        ])
+        .args(["-c:a", "ac3", "-ac", "6", "-b:a", "384k"])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let kf = jf_transcode::keyframes::matroska(&input, 0)
+        .unwrap()
+        .unwrap();
+    let layout = Layout::keyframes(900.0, &kf, 3.0);
+    let mut sp = spec(input, SegmentContainer::Ts);
+    sp.layout = layout;
+    sp.video_out = VideoOut::Copy;
+    let hw = jf_transcode::detect(Path::new("ffmpeg"), &cpu_config()).await;
+    let tc = Transcoder::new("ffmpeg".into(), tmp.path().join("cache"), hw, cpu_config());
+    let stream = Stream::new(sp);
+    let t = Instant::now();
+    tc.segment(&stream, "remux", 0).await.unwrap();
+    let first = t.elapsed();
+    // The whole copy takes about 20 s here (the audio is re-encoded).
+    assert!(
+        first < std::time::Duration::from_secs(5),
+        "segment 0 took {first:?}"
+    );
+    tc.stop_owner("remux");
+}
+
+/// An encode that gets far ahead of the player pauses, and the same
+/// encode carries on when the player catches up: no restart (and no new
+/// encode starting mid-episode) every 30 segments.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encode_far_ahead_pauses_and_resumes() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("long.mkv");
+    let ok = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24",
+        ])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440"])
+        .args(["-t", "300", "-c:v", "libx264", "-preset", "ultrafast"])
+        .args(["-c:a", "aac"])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let mut sp = spec(input, SegmentContainer::Ts);
+    sp.layout = Layout::new(300.0, Some(24.0), 3.0);
+    let hw = jf_transcode::detect(Path::new("ffmpeg"), &cpu_config()).await;
+    let tc = Transcoder::new("ffmpeg".into(), tmp.path().join("cache"), hw, cpu_config());
+    let stream = Stream::new(sp);
+    tc.segment(&stream, "p", 0).await.unwrap();
+    // It runs 30 segments ahead, then holds there.
+    let mut held = 0;
+    for _ in 0..300 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        held = tc.jobs()[0].next_segment;
+        if held > 30 {
+            break;
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let jobs = tc.jobs();
+    assert_eq!(jobs.len(), 1, "paused, not stopped");
+    assert!(
+        jobs[0].next_segment <= held + 2,
+        "{} vs {held}",
+        jobs[0].next_segment
+    );
+    // The player catches up: the same encode goes on.
+    for n in 1..=25 {
+        tc.segment(&stream, "p", n).await.unwrap();
+    }
+    let mut resumed = false;
+    for _ in 0..300 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let jobs = tc.jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].start_segment, 0, "no new encode");
+        if jobs[0].next_segment > held + 10 {
+            resumed = true;
+            break;
+        }
+    }
+    assert!(resumed);
+    tc.stop_owner("p");
+}
