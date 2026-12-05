@@ -114,10 +114,22 @@ async fn playback_info(
         .as_deref()
         .is_some_and(|d| d.to_ascii_lowercase().contains("firefox"));
     crate::policy::limit_video_playback(&auth, &mut ask.request);
+    let client = crate::downloads::client_of(&auth);
     if !is_audio && let Some(p) = &ask.profile {
         // What this phone plays, for its downloads later.
-        s.downloads.remember(&crate::downloads::client_of(&auth), p);
+        s.downloads.remember(&client, p);
     }
+    // The iPhone app asking how to download: what it would get.
+    let iphone = match &ask.profile {
+        Some(p)
+            if !is_audio
+                && s.downloads.enabled()
+                && crate::downloads::is_iphone_download(&client, p) =>
+        {
+            crate::downloads::device_from(p, true)
+        }
+        _ => None,
+    };
     for src in &mut sources {
         let sid = src["Id"].as_str().unwrap_or_default().to_owned();
         let container = src["Container"].as_str().unwrap_or("mkv").to_owned();
@@ -195,11 +207,11 @@ async fn playback_info(
             .into();
         }
         let mut plan = None;
-        if let Some((source_id, m, path)) = info
+        if let Some((source_id, m, path)) = &info
             && m.streams.iter().any(|st| st.kind == "Video")
         {
-            let remuxable = match &path {
-                Some(p) => crate::routes::hls::keyframes(&s, std::path::Path::new(p), &m)
+            let remuxable = match path {
+                Some(p) => crate::routes::hls::keyframes(&s, std::path::Path::new(p), m)
                     .await
                     .is_some(),
                 None => false,
@@ -207,13 +219,56 @@ async fn playback_info(
             plan = Some(crate::routes::hls::plan_source(
                 &s,
                 &ask,
-                &m,
-                source_id,
+                m,
+                *source_id,
                 &token,
                 &play_session,
                 auth.client.device_id.as_deref(),
                 remuxable,
             ));
+        }
+        // An iPhone download: the small copy, as one file. It downloads
+        // the `TranscodingUrl` as it is (an HLS playlist would be saved as
+        // the film), so this is the only transcode it can be given.
+        if let Some(dev) = iphone
+            && let Some((_, m, Some(path))) = &info
+        {
+            let force = plan.as_ref().is_some_and(|p| p.transcoding_url.is_some());
+            if s.downloads
+                .copy_for(std::path::Path::new(path), m, dev, force)
+                .await
+                .is_some()
+            {
+                src["SupportsDirectPlay"] = false.into();
+                src["SupportsDirectStream"] = false.into();
+                src["SupportsTranscoding"] = true.into();
+                src["TranscodingUrl"] = format!(
+                    "/Videos/{sid}/copy.mp4?MediaSourceId={sid}&Av1={}&Hevc={}&Force={force}&api_key={token}",
+                    dev.av1, dev.hevc
+                )
+                .into();
+                src["TranscodingSubProtocol"] = "http".into();
+                src["TranscodingContainer"] = "mp4".into();
+                src["TranscodeReasons"] = json!(["ContainerBitrateExceedsLimit"]);
+                crate::routes::subtitles::set_delivery(
+                    src,
+                    id,
+                    &token,
+                    &profiles,
+                    jf_subtitles::delivery::PlayMethod::Transcode,
+                    Some("mp4"),
+                    false,
+                );
+                continue;
+            }
+            if force {
+                // No copy to give: the app falls back to the plain file.
+                src["SupportsTranscoding"] = false.into();
+                if let Some(o) = src.as_object_mut() {
+                    o.remove("TranscodingUrl");
+                }
+                plan = None;
+            }
         }
         let (method, out_container, hls) = match &plan {
             Some(p) if p.transcoding_url.is_some() => {
@@ -443,6 +498,9 @@ async fn video_file(
     q: Q,
     req: Request,
 ) -> ApiResult<Response> {
+    if file == "copy.mp4" {
+        return iphone_copy(&s, &auth, id, &q, req).await;
+    }
     if !(file == "stream" || file.starts_with("stream.")) {
         return Err(ApiError::NotFound);
     }
@@ -483,6 +541,75 @@ async fn download(
     };
     let path = source_path(&s, &v, id, &q).await?;
     serve_file(path, req, true).await
+}
+
+/// The iPhone app downloading the `TranscodingUrl` that `PlaybackInfo`
+/// gave it: the small copy, sent as it is made when it isn't ready (see
+/// `crate::downloads`), or the original if no copy can be made.
+async fn iphone_copy(
+    s: &AppState,
+    auth: &Authed,
+    id: JfId,
+    q: &Q,
+    req: Request,
+) -> ApiResult<Response> {
+    crate::policy::require_download(auth)?;
+    let v = viewer(auth, None)?;
+    let (item, path) = source(s, &v, id, q).await?;
+    let dev = jf_transcode::copies::Device {
+        av1: q.bool("Av1") == Some(true),
+        hevc: q.bool("Hevc") != Some(false),
+        apple: true,
+    };
+    let live = match crate::item_dto::media_info(&item) {
+        Some(info) if item.kind.media_type() == Some("Video") => {
+            s.downloads
+                .live(&path, &info, dev, q.bool("Force") == Some(true))
+                .await
+        }
+        _ => None,
+    };
+    let stem = path
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download")
+        .replace('"', "");
+    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{stem}.mp4\""));
+    match live {
+        None => serve_file(path, req, true).await,
+        Some(crate::downloads::Live::Ready(copy)) => {
+            let mut resp = serve_file(copy, req, true).await?;
+            if let Ok(d) = disposition {
+                resp.headers_mut().insert(header::CONTENT_DISPOSITION, d);
+            }
+            Ok(resp)
+        }
+        Some(crate::downloads::Live::Making(out)) => {
+            use futures_util::StreamExt;
+            let rx = s.downloads.stream(out);
+            // Fused: the compression layer can poll again after the end.
+            let body = Body::from_stream(
+                futures_util::stream::unfold(rx, |mut rx| async move {
+                    rx.recv().await.map(|chunk| (chunk, rx))
+                })
+                .fuse(),
+            );
+            let mut resp = Response::new(body);
+            let h = resp.headers_mut();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+            // Byte ranges once the copy is finished.
+            h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("none"));
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            h.insert(
+                header::CONTENT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+            if let Ok(d) = disposition {
+                h.insert(header::CONTENT_DISPOSITION, d);
+            }
+            Ok(resp)
+        }
+    }
 }
 
 /// The playback user's "Max resolution" (Dashboard, Streaming

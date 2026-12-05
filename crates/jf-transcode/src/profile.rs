@@ -9,6 +9,9 @@ use serde::{Deserialize, Deserializer};
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct DeviceProfile {
+    /// e.g. "iOS 13+ Download Profile".
+    #[serde(deserialize_with = "lenient_string")]
+    pub name: String,
     #[serde(deserialize_with = "lenient_i64")]
     pub max_streaming_bitrate: Option<i64>,
     #[serde(deserialize_with = "lenient_i64")]

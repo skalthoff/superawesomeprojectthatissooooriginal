@@ -108,6 +108,27 @@ pub fn plan(
     enc: EncoderSupport,
     s: Settings,
 ) -> Option<Target> {
+    let t = target(info, source_ext, dev, enc, s)?;
+    // Not worth it unless the copy is well under the original.
+    // Unknown: leave it, rather than encode a file that may be small.
+    let v = main_video(info)?;
+    let source = info.bitrate.or(v.bit_rate)?;
+    if source.saturating_mul(10) <= t.total_bitrate().saturating_mul(15) {
+        return None;
+    }
+    Some(t)
+}
+
+/// The copy of a file for `dev`, small or not: for a phone that can't
+/// play the original at all. `None` when there is no video.
+#[must_use]
+pub fn target(
+    info: &MediaInfo,
+    source_ext: Option<&str>,
+    dev: Device,
+    enc: EncoderSupport,
+    s: Settings,
+) -> Option<Target> {
     let v = main_video(info)?;
     let (sw, sh) = (v.width?, v.height?);
     if sw <= 0 || sh <= 0 {
@@ -137,17 +158,14 @@ pub fn plan(
         audio_bitrate,
         container: if mkv {
             FileContainer::Mkv
+        } else if dev.apple {
+            // The iPhone app downloads while the copy is made.
+            FileContainer::Fmp4
         } else {
             FileContainer::Mp4
         },
         tonemap: is_hdr(v.video_range_type.as_deref()),
     };
-    // Not worth it unless the copy is well under the original.
-    // Unknown: leave it, rather than encode a file that may be small.
-    let source = info.bitrate.or(v.bit_rate)?;
-    if source.saturating_mul(10) <= t.total_bitrate().saturating_mul(15) {
-        return None;
-    }
     Some(t)
 }
 
@@ -214,7 +232,7 @@ pub fn encode_spec(input: PathBuf, info: &MediaInfo, t: &Target) -> EncodeSpec {
         layout: Layout::new(duration.max(KEYFRAME_SECONDS), fps, KEYFRAME_SECONDS),
         // Only decides the HEVC sample entry: `hvc1` in MP4 for Apple.
         container: match t.container {
-            FileContainer::Mp4 => SegmentContainer::Mp4,
+            FileContainer::Mp4 | FileContainer::Fmp4 => SegmentContainer::Mp4,
             FileContainer::Mkv => SegmentContainer::Ts,
         },
         video_out: VideoOut::Encode {
@@ -236,6 +254,14 @@ pub fn encode_spec(input: PathBuf, info: &MediaInfo, t: &Target) -> EncodeSpec {
     }
 }
 
+/// Where the copy `out` is written until it is complete.
+#[must_use]
+pub fn part_path(out: &std::path::Path) -> PathBuf {
+    let mut p = out.as_os_str().to_owned();
+    p.push(".part");
+    PathBuf::from(p)
+}
+
 impl crate::Transcoder {
     /// Encode the copy `t` of `spec`'s input into `out`. Takes one GPU
     /// slot (shared with streaming), runs at low CPU priority, and falls
@@ -254,7 +280,7 @@ impl crate::Transcoder {
         progress: &(dyn Fn(f64) + Send + Sync),
     ) -> Result<(), crate::TranscodeError> {
         use crate::command::{Accel, Tier};
-        let part = out.with_extension(format!("{}.part", container.extension()));
+        let part = part_path(out);
         if let Some(dir) = out.parent() {
             tokio::fs::create_dir_all(dir).await?;
         }
@@ -488,7 +514,7 @@ mod tests {
         .unwrap();
         assert_eq!(t.codec, VideoCodec::Hevc);
         assert_eq!(t.audio, AudioCodec::Aac);
-        assert_eq!(t.container, FileContainer::Mp4);
+        assert_eq!(t.container, FileContainer::Fmp4);
         assert!(t.level.video_bitrate > 1_000_000);
     }
 

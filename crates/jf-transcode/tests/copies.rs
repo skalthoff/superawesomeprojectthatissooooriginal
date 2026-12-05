@@ -211,9 +211,11 @@ async fn apple_copy_is_hevc_aac_mp4() {
     assert!(p.contains("codec_name=aac"), "{p}");
     assert!(!p.contains("subtitle"), "{p}");
     assert!(p.contains("mp4"), "{p}");
-    // The index is at the front, so a player reads it as it downloads.
+    // Fragmented, with the (empty) index at the front: written front to
+    // back, so the iPhone can download it while it is made.
     let head = std::fs::read(&out).unwrap();
     let moov = head.windows(4).position(|w| w == b"moov").unwrap();
+    let moof = head.windows(4).position(|w| w == b"moof").unwrap();
     let mdat = head.windows(4).position(|w| w == b"mdat").unwrap();
-    assert!(moov < mdat);
+    assert!(moov < moof && moof < mdat);
 }
