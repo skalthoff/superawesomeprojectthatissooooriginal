@@ -259,6 +259,9 @@ impl Model {
 
         let recent_cutoff = self.now - chrono::Duration::hours(3);
         let mut scored: Vec<(Ix, f32)> = Vec::new();
+        // A fixed order, so the same nonce gives the same mix.
+        let mut cands: Vec<Ix> = cands.into_iter().collect();
+        cands.sort_unstable();
         for c in cands {
             let n = &self.nodes[c as usize];
             if exclude.contains(&c) || !self.visible(c, scope) {

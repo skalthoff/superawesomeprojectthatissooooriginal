@@ -338,7 +338,11 @@ impl Model {
             .collect();
         let mut rng = Rng(nonce ^ 0xD15C_0FE2);
         let mut scored: Vec<(Ix, f32)> = Vec::new();
-        for (&a, &as_) in &artist_score {
+        // In a fixed order, so the day's random draws land on the same
+        // tracks every time the mix is built.
+        let mut artist_score: Vec<(u32, f32)> = artist_score.into_iter().collect();
+        artist_score.sort_unstable_by_key(|&(a, _)| a);
+        for &(a, as_) in &artist_score {
             for &c in &self.artists[a as usize].tracks {
                 if !self.playable(c, scope)
                     || t.played.contains(&c)

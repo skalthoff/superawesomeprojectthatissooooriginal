@@ -63,6 +63,7 @@ pub(crate) async fn run(ctx: &Ctx) -> Result<(), String> {
         created = report.created,
         updated = report.updated,
         dismissed = report.dismissed,
+        emptied = report.emptied,
         "personal mixes refreshed"
     );
     Ok(())
