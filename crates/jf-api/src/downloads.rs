@@ -468,7 +468,32 @@ impl Downloads {
             }
             match self.progress_of(&out) {
                 // Written and closed: whatever is left, then the end.
-                Making::Done => finished = true,
+                Making::Done => {
+                    // The finished file must be the one being sent: an
+                    // encoder that failed and was replaced left this one
+                    // cut short.
+                    let done = std::fs::metadata(&out).ok().map(|m| {
+                        use std::os::unix::fs::MetadataExt;
+                        m.ino()
+                    });
+                    if done != ino {
+                        if sent > 0 {
+                            let _ = tx.send(Err(failed())).await;
+                            return;
+                        }
+                        match tokio::fs::File::open(&out).await {
+                            Ok(f) => {
+                                file = f;
+                                ino = inode(&file).await;
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Err(e)).await;
+                                return;
+                            }
+                        }
+                    }
+                    finished = true;
+                }
                 // A cut-off film must not look like a finished download:
                 // end the body with an error.
                 Making::Failed => {
