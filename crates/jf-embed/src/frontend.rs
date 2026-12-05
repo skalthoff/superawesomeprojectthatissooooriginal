@@ -1,8 +1,8 @@
 //! The model's input features: log-compressed mel bands, as Essentia's
 //! `TensorflowInputMusiCNN` computes them for the Discogs-EffNet family.
 //!
-//! 16 kHz mono; 512-sample Hann frames every 256 samples; magnitude
-//! spectrum; 96 Slaney-mel triangular bands from 0 to 8 kHz, each of unit
+//! 16 kHz mono; 512-sample Hann frames every 256 samples; power spectrum
+//! (Essentia's `MelBands` defaults to `type = power`); 96 Slaney-mel triangular bands from 0 to 8 kHz, each of unit
 //! area; then `log10(1 + 10000 x)`. Frames are grouped into patches of 128
 //! frames, a new patch every 62 frames.
 
@@ -130,7 +130,7 @@ impl Frontend {
                 let e: f32 = w
                     .iter()
                     .enumerate()
-                    .map(|(j, &wj)| wj * spectrum[first + j].norm())
+                    .map(|(j, &wj)| wj * spectrum[first + j].norm_sqr())
                     .sum();
                 mel[b] = (1.0 + 10_000.0 * e).log10();
             }

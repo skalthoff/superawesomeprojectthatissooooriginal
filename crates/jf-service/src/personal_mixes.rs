@@ -47,10 +47,6 @@ pub async fn refresh_personal_mixes(
         };
         let nonce = day.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ hash_id(l.user);
         let mixes = model.personal_mixes(l.user, &scope, opts, nonce);
-        if mixes.is_empty() {
-            continue;
-        }
-        report.users += 1;
         let existing: HashMap<String, jf_db::GeneratedPlaylist> = db
             .generated_playlists(l.user)
             .await?
@@ -66,6 +62,10 @@ pub async fn refresh_personal_mixes(
                 report.emptied += 1;
             }
         }
+        if mixes.is_empty() {
+            continue;
+        }
+        report.users += 1;
         for mix in mixes {
             let slot = mix.kind.slot();
             let title = mix.title();
@@ -212,5 +212,13 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // Nothing at all for the listener today: every mix still empties.
+        let r = refresh_personal_mixes(&db, &Model::empty(), &listeners, &opts, 3)
+            .await
+            .unwrap();
+        assert!(r.emptied >= 1, "{r:?}");
+        for g in db.generated_playlists(user).await.unwrap() {
+            assert!(db.playlist_entries(g.playlist_id).await.unwrap().is_empty());
+        }
     }
 }
