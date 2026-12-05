@@ -28,6 +28,7 @@ mod scale_tests;
 mod segments;
 mod sessions;
 mod settings;
+mod shares;
 mod streaming;
 mod trickplay;
 mod user_data;
@@ -65,6 +66,7 @@ pub use remote::{RemoteMode, RemoteStatus, RemoteTarget};
 pub use segments::SegmentCandidate;
 pub use sessions::{NewSession, Session};
 pub use settings::ServerSettings;
+pub use shares::Share;
 pub use streaming::{AudioMatchRow, StoredMatch, StreamingAccount, StreamingLinkRequest, TasteRow};
 pub use trickplay::{TrickplayCandidate, TrickplayInfo, TrickplayScope};
 pub use user_data::{

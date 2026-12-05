@@ -125,6 +125,18 @@ impl Db {
     /// same service.
     pub async fn save_streaming_account(&self, a: &StreamingAccount) -> Result<()> {
         let ts = now();
+        // A different account on the service: the likes agreed with the
+        // old one mean nothing for it, so start the two-way sync afresh.
+        sqlx::query(
+            "DELETE FROM streaming_favourites WHERE user_id = ?1 AND provider = ?2
+                AND EXISTS (SELECT 1 FROM streaming_accounts WHERE user_id = ?1
+                    AND provider = ?2 AND external_id IS NOT ?3)",
+        )
+        .bind(a.user_id.to_n())
+        .bind(&a.provider)
+        .bind(&a.external_id)
+        .execute(&self.pool)
+        .await?;
         sqlx::query(
             "INSERT INTO streaming_accounts
                 (user_id, provider, external_id, display_name, access_token,
@@ -227,6 +239,11 @@ impl Db {
 
     /// Unlink a service. True when there was a link.
     pub async fn delete_streaming_account(&self, user: JfId, provider: &str) -> Result<bool> {
+        sqlx::query("DELETE FROM streaming_favourites WHERE user_id = ? AND provider = ?")
+            .bind(user.to_n())
+            .bind(provider)
+            .execute(&self.pool)
+            .await?;
         let r = sqlx::query("DELETE FROM streaming_accounts WHERE user_id = ? AND provider = ?")
             .bind(user.to_n())
             .bind(provider)
@@ -679,5 +696,65 @@ impl Db {
             }
         }
         Ok(out)
+    }
+}
+
+impl Db {
+    /// Items of one kind carrying a provider id (an album by barcode).
+    pub async fn items_by_external(
+        &self,
+        provider: &str,
+        value: &str,
+        kind: &str,
+    ) -> Result<Vec<JfId>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT e.item_id FROM item_external_ids e JOIN items i ON i.id = e.item_id
+              WHERE e.provider = ? AND e.value = ? AND i.kind = ?",
+        )
+        .bind(provider)
+        .bind(value)
+        .bind(kind)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().filter_map(|(i,)| i.parse().ok()).collect())
+    }
+
+    /// The album of each track.
+    pub async fn albums_of(
+        &self,
+        tracks: &[JfId],
+    ) -> Result<std::collections::HashMap<JfId, JfId>> {
+        let mut out = std::collections::HashMap::new();
+        for chunk in tracks.chunks(400) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT id, album_id FROM items WHERE album_id IS NOT NULL AND id IN ({marks})"
+            );
+            let mut q = sqlx::query_as::<_, (String, String)>(&sql);
+            for t in chunk {
+                q = q.bind(t.to_n());
+            }
+            for (t, a) in q.fetch_all(&self.pool).await? {
+                if let (Ok(t), Ok(a)) = (t.parse(), a.parse()) {
+                    out.insert(t, a);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// An album's tracks with their names, in disc and track order.
+    pub async fn album_track_names(&self, album: JfId) -> Result<Vec<(JfId, String)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, name FROM items WHERE album_id = ? AND kind = 'Audio'
+              ORDER BY parent_index_number, index_number, sort_name",
+        )
+        .bind(album.to_n())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(i, n)| Some((i.parse().ok()?, n)))
+            .collect())
     }
 }

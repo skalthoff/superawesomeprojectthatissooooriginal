@@ -1,0 +1,28 @@
+/* Share page style. Override with <data_dir>/share/share.css. */
+:root { color-scheme: dark; --bg: #101014; --card: #1b1b22; --text: #f2f2f5; --muted: #9a9aa8; --accent: #aa5cc3; }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
+  font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  display: flex; flex-direction: column; align-items: center; padding: 6vh 16px 24px; }
+.card { width: 100%; max-width: 560px; background: var(--card); border-radius: 18px; padding: 24px;
+  box-shadow: 0 10px 40px rgba(0,0,0,.4); }
+.cover { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 12px; background: #2a2a33; display: block; }
+.cover.missing { visibility: hidden; height: 0; }
+.info { margin-top: 18px; }
+.kind { margin: 0; color: var(--accent); text-transform: uppercase; letter-spacing: .08em; font-size: 12px; font-weight: 600; }
+h1 { margin: 4px 0 2px; font-size: 26px; line-height: 1.2; }
+.by { margin: 0; color: var(--text); font-size: 17px; }
+.album { margin: 2px 0 0; color: var(--muted); }
+.album:empty, .by:empty { display: none; }
+.links { display: flex; flex-direction: column; gap: 10px; margin-top: 20px; }
+.links:empty { display: none; }
+.service { display: block; text-align: center; padding: 12px; border-radius: 999px; font-weight: 600;
+  text-decoration: none; color: #fff; background: #33333d; }
+.service.spotify { background: #1db954; color: #000; }
+.service.tidal { background: #fff; color: #000; }
+.service.jellyfin { background: var(--accent); }
+.tracks { margin: 22px 0 0; padding: 0 0 0 1.6em; color: var(--muted); }
+.tracks li { padding: 6px 0; border-top: 1px solid #2a2a33; }
+.tracks .name { color: var(--text); }
+.tracks .len { float: right; font-variant-numeric: tabular-nums; }
+footer { margin-top: 18px; color: var(--muted); font-size: 13px; }

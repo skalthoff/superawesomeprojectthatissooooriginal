@@ -23,6 +23,12 @@
     form { display: grid; gap: .7em; background: var(--card); padding: 1.2em; border-radius: 10px; }
     input { font: inherit; padding: .55em .7em; border-radius: 6px; border: 1px solid rgba(127,127,127,.4); background: transparent; color: inherit; }
     [hidden] { display: none !important; }
+    h2 { font-size: 1.15em; margin: 2em 0 .3em; }
+    #shareForm { grid-template-columns: 1fr auto; }
+    #shareForm .hint { grid-column: 1 / -1; color: var(--muted); font-size: .9em; }
+    .share { background: var(--card); border-radius: 10px; padding: .8em 1.2em; margin: .6em 0; display: flex; gap: .8em; align-items: center; }
+    .share .who { flex: 1; min-width: 0; }
+    .share a { color: var(--accent); word-break: break-all; }
 </style>
 </head>
 <body>
@@ -37,6 +43,16 @@
         <button type="submit">Sign in</button>
     </form>
     <div id="list"></div>
+    <section id="shares" hidden>
+        <h2>Share music</h2>
+        <p class="lead">Make a public page for a song, album, artist or playlist, with links to the same music on Spotify and Tidal where they have it. The page shows the name, cover and track list, never the audio.</p>
+        <form id="shareForm">
+            <input id="shareItem" placeholder="Paste a Jellyfin link or item id" required>
+            <button type="submit">Share</button>
+            <div class="hint">Open the song or album in Jellyfin, copy the address from the browser, and paste it here.</div>
+        </form>
+        <div id="shareList"></div>
+    </section>
 </main>
 <script>
 (() => {
@@ -97,6 +113,8 @@
         try { list = await call('GET', 'providers'); }
         catch (e) { if (e.message === 'signin') { $('login').hidden = false; $('list').innerHTML = ''; return; } note('Could not load your accounts.', true); return; }
         $('login').hidden = true;
+        $('shares').hidden = false;
+        renderShares();
         $('list').innerHTML = list.map(p => {
             let sub, action;
             if (!p.Configured) { sub = 'Not set up on this server yet.'; action = ''; }
@@ -131,6 +149,53 @@
         } catch (e) { note('Something went wrong. Try again.', true); b.disabled = false; }
     });
 
+    async function renderShares() {
+        let r;
+        try { r = await call('GET', 'shares'); } catch (e) { return; }
+        $('shareList').innerHTML = r.Items.map(s => {
+            const where = Object.keys(s.Links || {}).map(k => ({ spotify: 'Spotify', tidal: 'Tidal' }[k] || k)).join(' and ');
+            let sub = `${esc(s.Type || '')} · ${s.Views} view${s.Views === 1 ? '' : 's'}`;
+            if (where) sub += ` · links to ${esc(where)}`;
+            if (s.Expired) sub += ' · expired';
+            else if (s.ExpiresAt) sub += ` · until ${when(s.ExpiresAt)}`;
+            return `<div class="share"><div class="who"><div class="name">${esc(s.Name || 'Removed item')}</div>`
+                + `<div class="sub"><a href="${esc(s.Url)}" target="_blank" rel="noopener">${esc(s.Url)}</a></div><div class="sub">${sub}</div></div>`
+                + `<button class="quiet" data-copy="${esc(s.Url)}">Copy</button> <button class="quiet" data-unshare="${esc(s.Token)}">Remove</button></div>`;
+        }).join('');
+    }
+
+    function itemId(text) {
+        const t = text.trim();
+        const m = t.match(/[?&#]id=([0-9a-fA-F-]{32,36})/) || t.match(/^([0-9a-fA-F-]{32,36})$/);
+        return m ? m[1].replace(/-/g, '') : null;
+    }
+
+    async function share(id) {
+        note('Finding it on Spotify and Tidal…');
+        try {
+            const r = await call('POST', 'shares', { ItemId: id });
+            try { await navigator.clipboard.writeText(r.Url); note(`Link copied: ${r.Url}`); }
+            catch (e) { note(`Share link: ${r.Url}`); }
+            $('shareItem').value = '';
+            await renderShares();
+        } catch (e) {
+            note(e.message === '400' ? 'Only songs, albums, artists and playlists can be shared.' : e.message === '404' ? 'That item was not found.' : 'Could not make a share link. Try again.', true);
+        }
+    }
+
+    $('shareForm').addEventListener('submit', ev => {
+        ev.preventDefault();
+        const id = itemId($('shareItem').value);
+        if (!id) { note('That does not look like a Jellyfin link.', true); return; }
+        share(id);
+    });
+
+    $('shareList').addEventListener('click', async ev => {
+        const b = ev.target.closest('button'); if (!b) return;
+        if (b.dataset.copy) { try { await navigator.clipboard.writeText(b.dataset.copy); note('Link copied.'); } catch (e) { note(b.dataset.copy); } }
+        if (b.dataset.unshare) { b.disabled = true; try { await call('DELETE', `shares/${b.dataset.unshare}`); note('Share link removed.'); await renderShares(); } catch (e) { b.disabled = false; note('Could not remove it.', true); } }
+    });
+
     $('login').addEventListener('submit', async ev => {
         ev.preventDefault();
         try {
@@ -140,8 +205,9 @@
         } catch (e) { note('Wrong username or password.', true); }
     });
 
+    const wantShare = itemId(new URLSearchParams(location.search).get('share') || '');
     outcome();
-    render();
+    render().then(() => { if (wantShare && token) share(wantShare); });
 })();
 </script>
 </body>

@@ -14,7 +14,9 @@ pub mod favourites;
 pub mod matcher;
 pub mod oauth;
 pub mod provider;
+pub mod resolve;
 mod services;
+pub mod share;
 pub mod taste;
 
 use std::collections::HashMap;
@@ -87,6 +89,9 @@ struct Inner {
     musicbrainz: Option<String>,
     /// When the last MusicBrainz request went out (1 per second).
     mb_last: tokio::sync::Mutex<Option<std::time::Instant>>,
+    /// App-only (client credentials) tokens, for catalog lookups that
+    /// don't need a user.
+    app_tokens: tokio::sync::Mutex<HashMap<Provider, (String, DateTime<Utc>)>>,
 }
 
 impl Streaming {
@@ -129,6 +134,7 @@ impl Streaming {
                 share_url: cfg.share_url.clone().map(trim_url),
                 musicbrainz: Some(MUSICBRAINZ.to_owned()),
                 mb_last: tokio::sync::Mutex::new(None),
+                app_tokens: tokio::sync::Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -165,6 +171,7 @@ impl Streaming {
             share_url: a.share_url.clone(),
             musicbrainz: a.musicbrainz.clone(),
             mb_last: tokio::sync::Mutex::new(None),
+            app_tokens: tokio::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -342,6 +349,12 @@ impl Streaming {
     #[must_use]
     pub fn share_url(&self) -> Option<&str> {
         self.inner.share_url.as_deref()
+    }
+
+    /// The server's public address (for "Open in Jellyfin"), if set.
+    #[must_use]
+    pub fn public_url(&self) -> Option<&str> {
+        self.inner.public_url.as_deref()
     }
 
     /// The sign-in redirect URL to register with a service: under the
@@ -609,6 +622,57 @@ impl Streaming {
             }
             other => other,
         }
+    }
+
+    /// Read the service's catalog (tracks, albums, artists, playlists):
+    /// as `viewer` when they linked the service, else as the server's app
+    /// (client credentials, which needs the app's secret).
+    pub async fn catalog(&self, p: Provider, viewer: Option<JfId>, path: &str) -> Result<Value> {
+        if let Some(user) = viewer
+            && self
+                .inner
+                .db
+                .streaming_account(user, p.key())
+                .await?
+                .is_some()
+        {
+            match self.api(user, p, reqwest::Method::GET, path, None).await {
+                Err(StreamingError::Relink(_)) => {}
+                other => return other,
+            }
+        }
+        let app = self.app(p)?;
+        let url = if path.starts_with("http") {
+            path.to_owned()
+        } else {
+            format!("{}{path}", app.endpoints.api)
+        };
+        let token = self.app_token(p).await?;
+        self.send(p, reqwest::Method::GET, &url, &token, None).await
+    }
+
+    async fn app_token(&self, p: Provider) -> Result<String> {
+        let mut tokens = self.inner.app_tokens.lock().await;
+        if let Some((t, exp)) = tokens.get(&p)
+            && *exp - Utc::now() > Duration::seconds(REFRESH_MARGIN_SECONDS)
+        {
+            return Ok(t.clone());
+        }
+        let app = self.app(p)?;
+        if app.client_secret.is_none() {
+            return Err(StreamingError::NotLinked(p));
+        }
+        let t = self
+            .token_request(app, &[("grant_type", "client_credentials")])
+            .await?;
+        tokens.insert(
+            p,
+            (
+                t.access_token.clone(),
+                Utc::now() + Duration::seconds(t.expires_in),
+            ),
+        );
+        Ok(t.access_token)
     }
 
     async fn send(

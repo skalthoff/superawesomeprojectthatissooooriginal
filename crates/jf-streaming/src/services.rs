@@ -107,12 +107,10 @@ impl Streaming {
                     SearchBy::Name(t, a) => format!("track:{t} artist:{a}"),
                 };
                 let v = self
-                    .api(
-                        user,
+                    .catalog(
                         p,
-                        Method::GET,
+                        Some(user),
                         &format!("/search?type=track&limit=10&q={}", crate::oauth::encode(&q)),
-                        None,
                     )
                     .await?;
                 Ok(v["tracks"]["items"]
@@ -132,7 +130,7 @@ impl Streaming {
                         crate::oauth::encode(&format!("{t} {a}"))
                     ),
                 };
-                let v = self.api(user, p, Method::GET, &path, None).await?;
+                let v = self.catalog(p, Some(user), &path).await?;
                 let mut tracks = tidal_tracks(&v);
                 // Search results list ids; the tracks come as `included`
                 // without artists. Fetch them whole to compare.
@@ -156,8 +154,9 @@ impl Streaming {
                 out.extend(items.iter().filter_map(|i| spotify_track(&i["track"])));
             }
             next = v["next"].as_str().map(str::to_owned);
-            if out.len() >= MAX_LIKES {
-                break;
+            if next.is_some() && out.len() >= MAX_LIKES {
+                // A partial list would read as unlikes: don't sync at all.
+                return Err(too_many_likes(Provider::Spotify));
             }
         }
         Ok(out)
@@ -188,13 +187,28 @@ impl Streaming {
                     n.trim_start_matches("/v2").to_owned()
                 }
             });
-            if ids.len() >= MAX_LIKES {
-                break;
+            if next.is_some() && ids.len() >= MAX_LIKES {
+                return Err(too_many_likes(Provider::Tidal));
             }
         }
         let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(20) {
             out.extend(self.tidal_tracks_by_id(user, chunk).await?);
+        }
+        // Liked tracks the catalog no longer lists here are still liked:
+        // keep their ids so they don't read as unlikes.
+        let found: std::collections::HashSet<String> = out.iter().map(|t| t.id.clone()).collect();
+        for id in ids {
+            if !found.contains(&id) {
+                out.push(ExternalTrack {
+                    id,
+                    isrc: None,
+                    title: String::new(),
+                    artists: Vec::new(),
+                    album: None,
+                    duration_ms: None,
+                });
+            }
         }
         Ok(out)
     }
@@ -208,9 +222,7 @@ impl Streaming {
             "/tracks?countryCode={cc}&filter%5Bid%5D={}&include=artists,albums",
             crate::oauth::encode(&ids.join(","))
         );
-        let v = self
-            .api(user, Provider::Tidal, Method::GET, &path, None)
-            .await?;
+        let v = self.catalog(Provider::Tidal, Some(user), &path).await?;
         Ok(tidal_tracks(&v))
     }
 
@@ -226,6 +238,13 @@ impl Streaming {
             })
             .unwrap_or_else(|| "US".to_owned())
     }
+}
+
+fn too_many_likes(p: Provider) -> crate::StreamingError {
+    crate::StreamingError::Service(format!(
+        "more than {MAX_LIKES} liked tracks on {}; likes sync skipped",
+        p.display_name()
+    ))
 }
 
 enum SearchBy<'a> {

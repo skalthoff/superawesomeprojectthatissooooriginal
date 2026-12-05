@@ -9,6 +9,9 @@
 //! - `GET /streaming/callback/{provider}` where the service sends people
 //!   back; finishes linking and returns to the page
 //! - `POST /streaming/{provider}/sync` sync this user's likes now
+//! - `GET /link/spotify/track/{id}` (any Spotify or Tidal path after
+//!   `/link/{service}`, or `/link?url=`) the page that opens a shared
+//!   link against the library; `GET /streaming/resolve?url=` its data
 //! - `GET /streaming/status` admin: services, redirect URLs, linked users
 
 use axum::extract::{Path, Query, State};
@@ -26,12 +29,16 @@ use crate::routes::system::local_address;
 use crate::state::AppState;
 
 const PAGE_HTML: &str = include_str!("../../web/streaming_accounts.html");
+const LINK_HTML: &str = include_str!("../../web/streaming_link.html");
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/streaming/accounts", get(page))
         .route("/streaming/providers", get(providers))
         .route("/streaming/status", get(status))
+        .route("/streaming/resolve", get(resolve))
+        .route("/link", get(link_page))
+        .route("/link/{*rest}", get(link_page))
         .route("/streaming/{provider}/link", post(link).delete(unlink))
         .route("/streaming/{provider}/sync", post(sync))
         .route("/streaming/callback/{provider}", get(callback))
@@ -42,7 +49,7 @@ fn provider(name: &str) -> ApiResult<Provider> {
         .map_err(|()| ApiError::BadRequest(format!("unknown service {name}")))
 }
 
-fn api_error(e: StreamingError) -> ApiError {
+pub(super) fn api_error(e: StreamingError) -> ApiError {
     match e {
         StreamingError::NotConfigured(_) | StreamingError::NotLinked(_) => ApiError::NotFound,
         StreamingError::BadState => ApiError::BadRequest(e.to_string()),
@@ -64,6 +71,57 @@ async fn page() -> Response {
         PAGE_HTML,
     )
         .into_response()
+}
+
+async fn link_page() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        LINK_HTML,
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct ResolveQuery {
+    url: String,
+}
+
+/// What a Spotify or Tidal link is and where it is in the library.
+async fn resolve(
+    State(state): State<AppState>,
+    Query(q): Query<ResolveQuery>,
+    auth: Authed,
+) -> ApiResult<Json<Value>> {
+    let link = jf_streaming::resolve::parse_link(&q.url)
+        .ok_or_else(|| ApiError::BadRequest("not a Spotify or Tidal link".into()))?;
+    let index = state.streaming.library_index().await.map_err(api_error)?;
+    let mut r = state
+        .streaming
+        .resolve(&link, auth.user_id(), &index)
+        .await
+        .map_err(api_error)?;
+    // Only show library items this viewer may see.
+    let v = crate::routes::items::viewer(&auth, None)?;
+    if let Some(id) = r.item_id
+        && crate::routes::items::visible_item(&state, &v, id)
+            .await
+            .is_err()
+    {
+        r.item_id = None;
+    }
+    for t in &mut r.tracks {
+        if let Some(id) = t.item_id
+            && crate::routes::items::visible_item(&state, &v, id)
+                .await
+                .is_err()
+        {
+            t.item_id = None;
+        }
+    }
+    Ok(Json(serde_json::to_value(r).unwrap_or_default()))
 }
 
 async fn providers(State(state): State<AppState>, auth: Authed) -> ApiResult<Json<Value>> {

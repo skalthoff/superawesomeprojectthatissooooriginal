@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open in Jellyfin</title>
+<style>
+    :root { color-scheme: dark light; --bg: #101010; --fg: #eee; --card: #1c1c1c; --muted: #9a9a9a; --accent: #00a4dc; }
+    @media (prefers-color-scheme: light) { :root { --bg: #f4f4f4; --fg: #111; --card: #fff; --muted: #666; } }
+    body { margin: 0; font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+    main { max-width: 40em; margin: 0 auto; padding: 2em 1.2em; }
+    .head { display: flex; gap: 1.2em; align-items: center; margin-bottom: 1.2em; }
+    .head img { width: 120px; height: 120px; object-fit: cover; border-radius: 8px; background: var(--card); }
+    h1 { font-size: 1.45em; margin: 0; }
+    .sub { color: var(--muted); }
+    a.btn, button { display: inline-block; font: inherit; border: 0; border-radius: 6px; padding: .55em 1.1em; cursor: pointer; background: var(--accent); color: #fff; text-decoration: none; margin: .3em .4em .3em 0; }
+    .note { padding: .7em 1em; border-radius: 8px; background: rgba(0,164,220,.15); margin: 1em 0; }
+    .note.bad { background: rgba(220,60,60,.18); }
+    ol { padding-left: 1.4em; }
+    li { padding: .25em 0; }
+    li.missing { color: var(--muted); }
+    li a { color: inherit; }
+    form { display: grid; gap: .7em; background: var(--card); padding: 1.2em; border-radius: 10px; margin-bottom: 1em; }
+    input { font: inherit; padding: .55em .7em; border-radius: 6px; border: 1px solid rgba(127,127,127,.4); background: transparent; color: inherit; }
+    [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+    <form id="paste">
+        <div>Paste a Spotify or Tidal link to find it here.</div>
+        <input id="url" placeholder="https://open.spotify.com/track/…" autocomplete="off">
+        <button type="submit">Open</button>
+    </form>
+    <form id="login" hidden>
+        <div>Sign in with your Jellyfin account.</div>
+        <input id="user" autocomplete="username" placeholder="Username" required>
+        <input id="pass" type="password" autocomplete="current-password" placeholder="Password">
+        <button type="submit">Sign in</button>
+    </form>
+    <div id="note" class="note" hidden></div>
+    <div id="out"></div>
+</main>
+<script>
+(() => {
+    const $ = id => document.getElementById(id);
+    const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const TOKEN_KEY = 'jfrs_streaming_token';
+    // The server root, from this page's own path (works under a base URL).
+    const root = location.pathname.replace(/\/link(\/.*)?$/i, '');
+
+    function deviceId() {
+        let d = localStorage.getItem('jfrs_streaming_device');
+        if (!d) { d = crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2); localStorage.setItem('jfrs_streaming_device', d); }
+        return d;
+    }
+    function webToken() {
+        try {
+            const c = JSON.parse(localStorage.getItem('jellyfin_credentials') || '{}');
+            const s = (c.Servers || []).filter(s => s.AccessToken);
+            const same = s.find(x => [x.ManualAddress, x.LocalAddress, x.RemoteAddress].some(a => a && a.startsWith(location.origin)));
+            return (same || s[0] || {}).AccessToken || null;
+        } catch (e) { return null; }
+    }
+    let token = sessionStorage.getItem(TOKEN_KEY) || webToken();
+
+    async function call(method, path, body) {
+        const headers = { 'X-Emby-Authorization': `MediaBrowser Client="Open link", Device="Browser", DeviceId="${deviceId()}", Version="1"` };
+        if (token) headers['X-Emby-Token'] = token;
+        if (body) headers['Content-Type'] = 'application/json';
+        const r = await fetch(root + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+        if (r.status === 401) { token = null; sessionStorage.removeItem(TOKEN_KEY); throw new Error('signin'); }
+        if (!r.ok) { let m = ''; try { m = await r.text(); } catch (e) {} throw new Error(m || String(r.status)); }
+        return r.json();
+    }
+    function note(t, bad) { const n = $('note'); n.textContent = t; n.hidden = !t; n.classList.toggle('bad', !!bad); }
+    const item = id => `${root}/web/#/details?id=${encodeURIComponent(id)}`;
+    const mmss = ms => ms ? `${Math.floor(ms / 60000)}:${String(Math.round(ms / 1000) % 60).padStart(2, '0')}` : '';
+
+    // The link to open: ?url=…, else this page's own path (case kept).
+    function wanted() {
+        const q = new URLSearchParams(location.search).get('url');
+        if (q) return q;
+        const m = location.pathname.match(/\/link\/(spotify|tidal)\/(.+)$/i);
+        return m ? `${location.origin}${root}/link/${m[1].toLowerCase()}/${m[2]}` : null;
+    }
+
+    async function open(url) {
+        $('out').innerHTML = ''; note('Looking it up…');
+        let r;
+        try { r = await call('GET', `/streaming/resolve?url=${encodeURIComponent(url)}`); }
+        catch (e) {
+            if (e.message === 'signin') { note(''); $('login').hidden = false; return; }
+            note(/not a Spotify/.test(e.message) ? "That doesn't look like a Spotify or Tidal link." : 'Could not look that up. If this server has no app secret for that service, link your account on the Spotify and Tidal page first.', true);
+            return;
+        }
+        $('login').hidden = true; note(r.Note || '');
+        const svc = r.Provider === 'spotify' ? 'Spotify' : 'Tidal';
+        const kind = { Track: 'Song', Album: 'Album', Artist: 'Artist', Playlist: 'Playlist' }[r.Kind];
+        let html = `<div class="head">${r.ImageUrl ? `<img src="${esc(r.ImageUrl)}" alt="">` : ''}<div><div class="sub">${kind} on ${svc}</div><h1>${esc(r.Title)}</h1><div class="sub">${esc(r.Subtitle)}</div></div></div>`;
+        if (r.ItemId) html += `<a class="btn" href="${item(r.ItemId)}">Open in Jellyfin</a>`;
+        else if (r.Kind !== 'Playlist') html += `<div class="note">This ${kind.toLowerCase()} isn't in the library.</div>`;
+        if (r.Tracks && r.Tracks.length > (r.Kind === 'Track' ? 1 : 0)) {
+            const have = r.Tracks.filter(t => t.ItemId).length;
+            html += `<p class="sub">${have} of ${r.Tracks.length} songs are in the library.</p><ol>`;
+            html += r.Tracks.map(t => t.ItemId
+                ? `<li><a href="${item(t.ItemId)}">${esc(t.Title)}</a> <span class="sub">${esc(t.Artist)} ${mmss(t.DurationMs)}</span></li>`
+                : `<li class="missing">${esc(t.Title)} <span class="sub">${esc(t.Artist)}, not in the library</span></li>`).join('');
+            html += '</ol>';
+        }
+        $('out').innerHTML = html;
+    }
+
+    $('paste').addEventListener('submit', ev => { ev.preventDefault(); const u = $('url').value.trim(); if (u) open(u); });
+    $('login').addEventListener('submit', async ev => {
+        ev.preventDefault();
+        try {
+            const r = await call('POST', '/users/authenticatebyname', { Username: $('user').value, Pw: $('pass').value });
+            token = r.AccessToken; sessionStorage.setItem(TOKEN_KEY, token);
+            $('login').hidden = true; const w = wanted() || $('url').value; if (w) open(w);
+        } catch (e) { note('Wrong username or password.', true); }
+    });
+    const w = wanted();
+    if (w) { $('url').value = w; open(w); }
+})();
+</script>
+</body>
+</html>
