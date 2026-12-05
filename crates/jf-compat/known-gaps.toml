@@ -7,9 +7,3 @@
 #   JF_COMPAT_BLESS=1 cargo test -p jf-compat --test clients
 
 [gaps]
-"jellify" = [
-  "mark played",
-]
-"web-3-play-movie" = [
-  "now playing on the dashboard",
-]
