@@ -37,6 +37,16 @@ The PR doesn't have to be up to date with `main` before it merges. Without a mer
 
 Jobs run on the self-hosted runners birchbay and whatcom (labels `self-hosted`, `jellyfin-rs`). They fall back to GitHub's runners for PRs from forks, when the repository variable `CI_RUNNER` is `hosted`, or when no runner is online (only if the `RUNNER_STATUS_TOKEN` secret is set). See `.github/workflows/pick-runner.yml`.
 
+Jobs skip when a change can't affect them, so runners stay free for the PRs that need them. A skipped job still counts as passing for the required checks.
+
+| Job | Skips when the change only touches |
+|---|---|
+| `check` | top-level `*.md`, `LICENSE`, `.gitignore`, `tools/` |
+| `reference` | anything outside `crates/jf-compat/`, `Cargo.toml`/`Cargo.lock`, `ci/` and its own workflows (it runs against real Jellyfin, so server code can't change its result) |
+| `image` | docs, `tools/`, `crates/jf-compat/`, `ci/` (PRs only: pushes to `main` and tags always build and publish) |
+
+The patterns are the `paths`/`ignore` inputs in each workflow's `runner` job. On `main`, a newer merge cancels the older `CI` and `Client compatibility` runs; image builds are never cancelled while running.
+
 ## Merge queue
 
 GitHub only offers merge queues for repositories owned by an organization. This repository belongs to a personal account. The workflows already listen for `merge_group` events, so if the repository moves to an organization, a merge queue can be turned on in the ruleset without changing CI.
