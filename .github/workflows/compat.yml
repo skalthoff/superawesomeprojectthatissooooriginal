@@ -21,7 +21,7 @@ on:
 
 concurrency:
   group: compat-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -33,9 +33,15 @@ jobs:
   runner:
     uses: ./.github/workflows/pick-runner.yml
     secrets: inherit
+    with:
+      # The reference run talks to real Jellyfin, so server changes can't
+      # affect it: only the scenarios, the jf-compat runner and the CI
+      # tooling can.
+      paths: '^crates/jf-compat/|^Cargo\.(lock|toml)$|^ci/|^\.github/workflows/(compat|pick-runner)\.yml$'
 
   reference:
     needs: runner
+    if: needs.runner.outputs.run == 'true'
     runs-on: ${{ fromJSON(needs.runner.outputs.labels) }}
     timeout-minutes: 20
     env:
