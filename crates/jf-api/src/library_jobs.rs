@@ -915,11 +915,17 @@ pub async fn run_keyframe_extraction(ctx: &Ctx) -> Result<(), String> {
             #[allow(clippy::cast_precision_loss)]
             let duration = info.run_time_ticks.map(|t| t as f64 / 10_000_000.0);
             // A whole file is read: give way part way if a video starts.
-            let Some(probed) = ctx
-                .unless_preempted(probe_keyframes(s, &path, video.index, duration))
-                .await
-            else {
-                continue;
+            // Dropped part way: the same file again once it's quiet.
+            let probed = loop {
+                if let Some(p) = ctx
+                    .unless_preempted(probe_keyframes(s, &path, video.index, duration))
+                    .await
+                {
+                    break p;
+                }
+                if !ctx.pause_point().await {
+                    return Ok(());
+                }
             };
             if let Some(times) = probed {
                 s.db.store_keyframes(&path, size, mtime, &times)

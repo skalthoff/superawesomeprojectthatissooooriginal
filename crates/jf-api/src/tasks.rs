@@ -134,6 +134,7 @@ impl Trigger {
             "DailyTrigger" => by_time(
                 now,
                 last,
+                booted,
                 ticks(self.time_of_day_ticks?),
                 None,
                 chrono::Duration::days(1),
@@ -143,6 +144,7 @@ impl Trigger {
                 by_time(
                     now,
                     last,
+                    booted,
                     ticks(self.time_of_day_ticks?),
                     Some(day),
                     chrono::Duration::days(7),
@@ -155,10 +157,12 @@ impl Trigger {
 
 /// A "done by this time" trigger: wanted in the [`WINDOW`] before each
 /// occurrence, unless it already ran in that window. A run missed
-/// altogether is wanted at once.
+/// altogether (also a first run, if a deadline went by since startup) is
+/// wanted at once.
 fn by_time(
     now: DateTime<Utc>,
     last: Option<&TaskResult>,
+    booted: DateTime<Utc>,
     time_of_day: chrono::Duration,
     day: Option<chrono::Weekday>,
     period: chrono::Duration,
@@ -175,7 +179,12 @@ fn by_time(
             deadline: after,
         });
     }
-    if now < open && ran.is_some_and(|r| r < open - period) {
+    let missed = match ran {
+        Some(r) => r < open - period,
+        // Never run: the last deadline passed while the server was up.
+        None => next - period > booted,
+    };
+    if now < open && missed {
         // The last window went by without a run.
         return Some(Want {
             at: open - period,
@@ -1553,6 +1562,25 @@ mod tests {
         if now < open {
             assert!(w.deadline <= now);
         }
+    }
+
+    #[test]
+    fn a_first_run_that_missed_its_deadline_stays_wanted() {
+        let t = Trigger::daily(6);
+        let now = Utc::now();
+        let next = next_local(now, chrono::Duration::hours(6), None).unwrap();
+        let open = next - WINDOW;
+        if now >= open {
+            // In the window: wanted now either way.
+            return;
+        }
+        // Up since before the last 06:00 and never ran: overdue.
+        let booted = next - chrono::Duration::days(1) - chrono::Duration::hours(1);
+        let w = t.want(now, None, booted).unwrap();
+        assert!(w.at <= now && w.deadline <= now);
+        // Started after it: tonight's window.
+        let w = t.want(now, None, now).unwrap();
+        assert_eq!((w.at, w.deadline), (open, next));
     }
 
     #[test]
