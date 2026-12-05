@@ -912,3 +912,59 @@ async fn an_encode_far_ahead_pauses_and_resumes() {
     assert!(resumed);
     tc.stop_owner("p");
 }
+
+/// A paused encode holds a slot; a new viewer needing one gets it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_encode_gives_its_slot_to_a_new_viewer() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let make = |name: &str, secs: &str| {
+        let input = tmp.path().join(name);
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=320x180:rate=24")
+            .args(["-f", "lavfi", "-i", "sine=frequency=440"])
+            .args(["-t", secs, "-c:v", "libx264", "-preset", "ultrafast"])
+            .args(["-c:a", "aac"])
+            .arg(&input)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        input
+    };
+    let long = make("long.mkv", "300");
+    let other = make("other.mkv", "30");
+    let mut sp = spec(long, SegmentContainer::Ts);
+    sp.layout = Layout::new(300.0, Some(24.0), 3.0);
+    let config = Transcoding {
+        max_cpu_jobs: 1,
+        ..cpu_config()
+    };
+    let hw = jf_transcode::detect(Path::new("ffmpeg"), &config).await;
+    let tc = Transcoder::new("ffmpeg".into(), tmp.path().join("cache"), hw, config);
+    let first = Stream::new(sp);
+    tc.segment(&first, "a", 0).await.unwrap();
+    // Wait until it has run ahead and paused.
+    for _ in 0..300 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if tc.jobs()[0].next_segment > 31 {
+            break;
+        }
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    // Its player is still watching, from segments already made.
+    tc.segment(&first, "a", 2).await.unwrap();
+    let mut sp = spec(other, SegmentContainer::Ts);
+    sp.layout = Layout::new(30.0, Some(24.0), 3.0);
+    let second = Stream::new(sp);
+    let got = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tc.segment(&second, "b", 0),
+    )
+    .await;
+    assert!(got.is_ok_and(|r| r.is_ok()), "the second viewer waited");
+    tc.stop_owner("a");
+    tc.stop_owner("b");
+}
