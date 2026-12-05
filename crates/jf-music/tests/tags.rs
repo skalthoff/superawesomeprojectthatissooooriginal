@@ -58,6 +58,8 @@ fn flac_vorbis_comments() {
                 "11111111-2222-3333-4444-555555555555",
             ),
             ("REPLAYGAIN_TRACK_GAIN", "-7.25 dB"),
+            ("ISRC", "us-gf1-96-00012"),
+            ("BARCODE", "0 720642 50072 7"),
             ("LYRICS", "[00:01.00]Hello"),
         ],
     );
@@ -87,6 +89,8 @@ fn flac_vorbis_comments() {
         "MusicBrainzRecording",
         "11111111-2222-3333-4444-555555555555"
     ));
+    assert!(has(&t, "Isrc", "USGF19600012"));
+    assert!(has(&t, "Barcode", "0720642500727"));
     assert_eq!(t.normalization_gain, Some(-7.25));
     assert!(t.has_embedded_lyrics);
     assert_eq!(
@@ -218,4 +222,30 @@ fn unreadable_files_are_errors() {
     let p = d.path().join("junk.mp3");
     std::fs::write(&p, b"not audio at all").unwrap();
     assert!(tags::read(&p, &TagOptions::default()).is_err());
+}
+
+#[test]
+fn isrc_and_barcode_normalised() {
+    assert_eq!(tags::isrc("USRC17607839").as_deref(), Some("USRC17607839"));
+    assert_eq!(
+        tags::isrc("gb-aye-07-00123").as_deref(),
+        Some("GBAYE0700123")
+    );
+    // First valid value of a multi-valued tag.
+    assert_eq!(
+        tags::isrc("unknown;USRC17607839").as_deref(),
+        Some("USRC17607839")
+    );
+    assert_eq!(tags::isrc("USRC1760783"), None);
+    assert_eq!(tags::isrc("12RC17607839"), None);
+    assert_eq!(
+        tags::barcode("0 720642 50072 7").as_deref(),
+        Some("0720642500727")
+    );
+    assert_eq!(
+        tags::barcode("602537351107").as_deref(),
+        Some("602537351107")
+    );
+    assert_eq!(tags::barcode("CAT-123"), None);
+    assert_eq!(tags::barcode("none"), None);
 }

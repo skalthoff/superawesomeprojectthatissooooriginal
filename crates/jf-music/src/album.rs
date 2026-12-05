@@ -103,6 +103,7 @@ pub fn album_from_tracks(tracks: &[TrackFacts]) -> AlbumFacts {
         "MusicBrainzAlbum",
         "MusicBrainzReleaseGroup",
         "MusicBrainzAlbumArtist",
+        "Barcode",
     ] {
         if let Some(v) = common_id(tracks, p) {
             provider_ids.push((p, v));
