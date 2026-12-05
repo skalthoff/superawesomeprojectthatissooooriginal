@@ -1300,10 +1300,63 @@ async fn share_pages() {
         "<p>Record by Band (Album) </p>"
     );
 
+    // Someone else's private playlist can't be published, even by an
+    // admin; their own can.
+    let bo = h
+        .state
+        .db
+        .create_user("bo", None, &json!({}), &json!({}))
+        .await
+        .unwrap();
+    let private = jf_core::id::JfId::new_random();
+    h.state
+        .db
+        .create_playlist_with_id(&jf_db::NewPlaylist {
+            id: private,
+            name: "Secret mix".into(),
+            owner_user_id: Some(bo.id),
+            media_type: Some("Audio".into()),
+            is_public: false,
+            shares: vec![],
+            created_at: None,
+        })
+        .await
+        .unwrap();
+    let (st, _) = h
+        .call(
+            "POST",
+            "/streaming/shares",
+            Some(json!({"ItemId": private.to_n()})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, v) = h
+        .call(
+            "POST",
+            &format!("/Playlists?Name=Mine&UserId={}&MediaType=Audio", h.user),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, made_pl) = h
+        .call(
+            "POST",
+            "/streaming/shares",
+            Some(json!({"ItemId": v["Id"]})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{made_pl}");
+
     // The owner's list counts views; removing it ends the page.
     let list = h.get("/streaming/shares").await;
-    assert_eq!(list["Items"][0]["Name"], "Record");
-    assert_eq!(list["Items"][0]["Views"], 2);
+    let record = list["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["Token"] == token.as_str())
+        .unwrap();
+    assert_eq!(record["Name"], "Record");
+    assert_eq!(record["Views"], 2);
     let (st, _) = h
         .call("DELETE", &format!("/streaming/shares/{token}"), None)
         .await;

@@ -75,7 +75,7 @@ async fn fake_spotify(liked: Arc<Mutex<Vec<Value>>>, log: Arc<Mutex<Fake>>) -> S
         )
         .route(
             "/tracks/{id}",
-            get(|| async { Json(json!({"album": {"id": "spAlbum"}})) }),
+            get(|| async { Json(json!({"album": {"id": "spAlbum", "name": "Album"}})) }),
         )
         .with_state(S(liked, log));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

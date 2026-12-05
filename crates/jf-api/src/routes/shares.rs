@@ -82,6 +82,19 @@ async fn create(
     let user = auth.user_id().ok_or(ApiError::Forbidden)?;
     let v = crate::routes::items::viewer(&auth, None)?;
     let item = crate::routes::items::visible_item(&state, &v, body.item_id).await?;
+    // A playlist is shared only by someone who may see it themselves
+    // (owner, shared with them, or public); admin rights don't publish
+    // another user's private playlist.
+    if item.kind == ItemKind::Playlist {
+        let info = state
+            .db
+            .playlist_info(item.id)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        if !info.can_view(user) {
+            return Err(ApiError::NotFound);
+        }
+    }
     if !shareable(item.kind) {
         return Err(ApiError::BadRequest(
             "only songs, albums, artists and playlists can be shared".into(),
@@ -283,8 +296,26 @@ async fn page(
             }
         }
         ItemKind::Playlist => {
+            // Only what the sharer may still see: the playlist itself, and
+            // tracks in libraries their policy allows.
+            let Some(owner) = state.db.user_by_id(share.user_id).await? else {
+                return Ok(not_found());
+            };
+            let still_visible = state
+                .db
+                .playlist_info(item.id)
+                .await?
+                .is_some_and(|i| i.can_view(owner.id));
+            if !still_visible {
+                return Ok(not_found());
+            }
+            let v = crate::routes::items::Viewer {
+                user: Some(owner.id),
+                libraries: crate::routes::items::policy_libraries(&owner.policy),
+                is_admin: false,
+            };
             for (_, id) in state.db.playlist_entries(item.id).await? {
-                if let Some(t) = state.db.item(id).await? {
+                if let Ok(t) = crate::routes::items::visible_item(&state, &v, id).await {
                     let by = strings(&t.metadata, "Artists").join(", ");
                     let name = if by.is_empty() {
                         t.name.clone()

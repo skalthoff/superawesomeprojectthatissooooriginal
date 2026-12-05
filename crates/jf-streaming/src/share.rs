@@ -98,13 +98,19 @@ impl Streaming {
         {
             return Ok(Some(id));
         }
-        // Else the album of one of its tracks on the service.
+        // Else the album of one of its tracks on the service, when its
+        // name is this album's (a recording also sits on singles and
+        // compilations).
+        let want = crate::matcher::title_key(&album.name);
         let tracks = db.album_track_names(album.id).await?;
         for (track, _) in tracks.into_iter().take(ALBUM_TRACK_TRIES) {
             let Some(tid) = self.track_link(user, p, index, track).await? else {
                 continue;
             };
-            if let Some(id) = self.album_of_track(user, p, &tid).await? {
+            if let Some((id, name)) = self.album_of_track(user, p, &tid).await?
+                && !want.is_empty()
+                && crate::matcher::title_key(&name) == want
+            {
                 return Ok(Some(id));
             }
         }
@@ -145,14 +151,26 @@ impl Streaming {
         .map(str::to_owned))
     }
 
-    async fn album_of_track(&self, user: JfId, p: Provider, track: &str) -> Result<Option<String>> {
+    /// The id and name of a service track's album.
+    async fn album_of_track(
+        &self,
+        user: JfId,
+        p: Provider,
+        track: &str,
+    ) -> Result<Option<(String, String)>> {
         let id = crate::oauth::encode(track);
         Ok(match p {
             Provider::Spotify => {
                 let v = self
                     .catalog(p, Some(user), &format!("/tracks/{id}"))
                     .await?;
-                v["album"]["id"].as_str().map(str::to_owned)
+                let a = &v["album"];
+                a["id"].as_str().map(|i| {
+                    (
+                        i.to_owned(),
+                        a["name"].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
             }
             Provider::Tidal => {
                 let v = self
@@ -162,9 +180,19 @@ impl Streaming {
                         &format!("/tracks/{id}?countryCode=US&include=albums"),
                     )
                     .await?;
-                v["data"]["relationships"]["albums"]["data"][0]["id"]
-                    .as_str()
-                    .map(str::to_owned)
+                let aid = v["data"]["relationships"]["albums"]["data"][0]["id"].as_str();
+                aid.map(|aid| {
+                    let name = v["included"]
+                        .as_array()
+                        .and_then(|inc| {
+                            inc.iter()
+                                .find(|x| x["type"] == "albums" && x["id"].as_str() == Some(aid))
+                        })
+                        .and_then(|x| x["attributes"]["title"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    (aid.to_owned(), name)
+                })
             }
         })
     }

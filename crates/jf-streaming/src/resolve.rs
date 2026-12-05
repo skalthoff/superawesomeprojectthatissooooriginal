@@ -12,6 +12,10 @@ use crate::matcher::{ExternalTrack, LibraryIndex, Match};
 use crate::services::{spotify_track, tidal_tracks};
 use crate::{Provider, Result, Streaming};
 
+/// Further pages of an album's or playlist's tracks to read (of 50 or
+/// 100 each).
+const MAX_EXTRA_PAGES: usize = 20;
+
 /// What a link points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Kind {
@@ -266,6 +270,46 @@ impl Streaming {
                         t.album = Some(r.title.clone());
                     }
                 }
+            }
+        }
+
+        // Spotify embeds the first page of an album's or playlist's
+        // tracks; follow `next` for the rest, within reason.
+        if p == Provider::Spotify && matches!(link.kind, Kind::Album | Kind::Playlist) {
+            let page = if link.kind == Kind::Album {
+                &v["tracks"]
+            } else if v["items"].is_object() {
+                &v["items"]
+            } else {
+                &v["tracks"]
+            };
+            let mut next = page["next"].as_str().map(str::to_owned);
+            let mut pages = 0;
+            while let Some(url) = next.take() {
+                pages += 1;
+                if pages > MAX_EXTRA_PAGES {
+                    r.note = Some(format!("Showing the first {} songs.", tracks.len()));
+                    break;
+                }
+                let more = self.catalog(p, viewer, &url).await?;
+                if let Some(items) = more["items"].as_array() {
+                    for i in items {
+                        let t = if i["item"].is_object() {
+                            &i["item"]
+                        } else if i["track"].is_object() {
+                            &i["track"]
+                        } else {
+                            i
+                        };
+                        if let Some(mut t) = spotify_track(t) {
+                            if link.kind == Kind::Album {
+                                t.album = Some(r.title.clone());
+                            }
+                            tracks.push(t);
+                        }
+                    }
+                }
+                next = more["next"].as_str().map(str::to_owned);
             }
         }
 
