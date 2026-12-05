@@ -6,6 +6,7 @@
 mod activity;
 mod collections;
 mod edit;
+mod features;
 mod images;
 mod import;
 mod items;
@@ -40,6 +41,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 pub use activity::{Activity, ActivityQuery, ActivitySort, NewActivity};
 pub use collections::collections_folder_id;
 pub use edit::{EditField, EditValue, ItemEdit};
+pub use features::EmbedTarget;
 pub use images::{NewImage, allows_multiple};
 pub use import::{ImportedSession, ImportedUser};
 pub use items::{ExtraFilter, Item, ItemQuery, ItemSort, LinkedFilter};

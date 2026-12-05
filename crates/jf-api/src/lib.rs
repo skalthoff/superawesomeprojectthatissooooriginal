@@ -8,6 +8,7 @@
 //! lowercase.
 
 mod activity;
+mod audio_analysis;
 mod auth;
 pub mod backup;
 mod downloads;

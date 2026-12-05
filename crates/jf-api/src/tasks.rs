@@ -293,6 +293,19 @@ pub static TASKS: &[TaskDef] = &[
         defaults: |_| vec![Trigger::daily(5)],
     },
     TaskDef {
+        key: "AnalyzeAudio",
+        id_seed: "JellyfinRsAudioAnalysisTask",
+        name: "Analyze how music sounds",
+        description: "Computes an audio embedding for every track on the GPU while nothing is playing, for music recommendations. Runs only when EnableAudioAnalysis is on.",
+        category: LIBRARY,
+        // Overnight, while kenmore is idle; it waits whenever anyone plays.
+        defaults: |_| {
+            let mut t = Trigger::daily(1);
+            t.max_runtime_ticks = Some(6 * 3600 * 10_000_000);
+            vec![t]
+        },
+    },
+    TaskDef {
         key: "DeleteTranscodeFiles",
         id_seed: "DeleteTranscodeFileTask",
         name: "Clean Transcode Directory",
@@ -837,6 +850,7 @@ async fn run_task(key: &str, ctx: &Ctx) -> Result<(), String> {
         "DownloadSubtitles" => crate::library_jobs::run_missing_subtitles(ctx).await,
         "AudioNormalization" => crate::library_jobs::run_audio_normalization(ctx).await,
         "RefreshPersonalMixes" => crate::personal_mixes::run(ctx).await,
+        "AnalyzeAudio" => crate::audio_analysis::run(ctx).await,
         "DeleteTranscodeFiles" => {
             // Transcoded segments are a deliberate cache (fast restarts and
             // seeks); keep it to its size budget rather than emptying it.

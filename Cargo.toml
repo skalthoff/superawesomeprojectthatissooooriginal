@@ -20,6 +20,7 @@ jf-import = { path = "crates/jf-import" }
 jf-naming = { path = "crates/jf-naming" }
 jf-providers = { path = "crates/jf-providers" }
 jf-recommend = { path = "crates/jf-recommend" }
+jf-embed = { path = "crates/jf-embed" }
 jf-transcode = { path = "crates/jf-transcode" }
 jf-subtitles = { path = "crates/jf-subtitles" }
 jf-segments = { path = "crates/jf-segments" }

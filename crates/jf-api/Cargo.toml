@@ -12,6 +12,7 @@ jf-db.workspace = true
 jf-media.workspace = true
 jf-service.workspace = true
 jf-recommend.workspace = true
+jf-embed.workspace = true
 jf-music.workspace = true
 jf-subtitles.workspace = true
 jf-webhook.workspace = true
