@@ -158,6 +158,17 @@ impl LiveSessions {
             .collect()
     }
 
+    /// Whether anyone is playing anything (reported in the last few
+    /// minutes), so background work can wait its turn.
+    pub async fn anyone_playing(&self) -> bool {
+        let now = Utc::now();
+        self.0.read().await.values().any(|s| {
+            s.playing
+                .as_ref()
+                .is_some_and(|p| now - p.updated <= chrono::Duration::minutes(5))
+        })
+    }
+
     /// What a user is playing now, across their sessions.
     pub async fn playing_items(&self, user: JfId) -> Vec<JfId> {
         let now = Utc::now();

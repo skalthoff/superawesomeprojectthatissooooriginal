@@ -19,7 +19,28 @@ ARG IGC2_VER=2.41.5
 ARG IGC2_BUILD=22716
 ARG NEO_VER=26.35.39758.10
 
+# OpenVINO runtime for audio analysis on the Arc A380 (jf-embed), taken from
+# its Python wheel: only the C API, the ONNX/IR readers and the CPU/GPU
+# plugins are kept (~150 MB).
+ARG OPENVINO_VERSION=2026.5.0
+
 FROM ${JELLYFIN_WEB_IMAGE} AS web
+
+FROM python:3.12-slim-trixie AS openvino
+ARG OPENVINO_VERSION
+RUN pip download --quiet --no-deps --only-binary=:all: "openvino==${OPENVINO_VERSION}" -d /wheel \
+ && python -m zipfile -e /wheel/openvino-*.whl /wheel/x \
+ && mkdir -p /opt/openvino/runtime/lib/intel64 \
+ && cd /wheel/x/openvino/libs \
+ && cp -a libopenvino.so.* libopenvino_c.so.* libopenvino_onnx_frontend.so.* \
+          libopenvino_ir_frontend.so.* libopenvino_intel_cpu_plugin.so \
+          libopenvino_intel_gpu_plugin.so libopenvino_auto_plugin.so \
+          libopenvino_auto_batch_plugin.so libopenvino_hetero_plugin.so \
+          libtbb*.so.* libhwloc.so.* cache.json \
+          /opt/openvino/runtime/lib/intel64/ \
+ && cd /opt/openvino/runtime/lib/intel64 \
+ && ln -s libopenvino_c.so.* libopenvino_c.so \
+ && ln -s libopenvino.so.[0-9]* libopenvino.so
 
 # ---- build -----------------------------------------------------------------
 # Cache mounts keep the cargo registry and target dir between builds on the
@@ -81,11 +102,13 @@ RUN groupadd --system --gid 1000 jellyfin \
  && chown jellyfin:jellyfin /data /cache
 
 COPY --from=web /jellyfin/jellyfin-web /usr/share/jellyfin/web
+COPY --from=openvino /opt/openvino /opt/openvino
 COPY --from=binary /jellyfin-rs /usr/local/bin/jellyfin-rs
 COPY deploy/config.toml /etc/jellyfin-rs/config.toml
 
 ENV JELLYFIN_RS_CONFIG=/etc/jellyfin-rs/config.toml \
     XDG_CACHE_HOME=/cache \
+    OPENVINO_INSTALL_DIR=/opt/openvino \
     PATH=/usr/lib/jellyfin-ffmpeg:$PATH
 
 USER jellyfin
