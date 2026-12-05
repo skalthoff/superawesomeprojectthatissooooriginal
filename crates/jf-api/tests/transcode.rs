@@ -546,6 +546,64 @@ async fn universal_audio_direct_and_transcoded() {
         std::fs::metadata(dir.join("01 Flac.flac")).unwrap().len()
     );
 
+    // Jellify below "Original" quality: FLAC left out, 320k MP3 asked
+    // for. PlaybackInfo hands back a transcoding URL, and it plays MP3.
+    let low = json!({
+        "EnableDirectStream": false,
+        "EnableTranscoding": true,
+        "MaxStreamingBitrate": 320000,
+        "DeviceProfile": {
+            "MaxStreamingBitrate": 320000,
+            "DirectPlayProfiles": [
+                {"Container": "mp3", "Type": "Audio"},
+                {"Container": "m4a", "AudioCodec": "aac", "Type": "Audio"}
+            ],
+            "TranscodingProfiles": [
+                {"Type": "Audio", "Container": "mp3", "AudioCodec": "mp3",
+                 "Protocol": "http", "Context": "Streaming"}
+            ]
+        }
+    });
+    let (st, b, _) = h
+        .raw(
+            "POST",
+            &format!("/Items/{flac}/PlaybackInfo"),
+            Some(low.clone()),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let info: Value = serde_json::from_slice(&b).unwrap();
+    let src = &info["MediaSources"][0];
+    assert_eq!(src["SupportsDirectPlay"], false, "{src}");
+    let url = src["TranscodingUrl"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{src}"));
+    assert!(
+        url.contains("/universal?") && url.contains("MaxStreamingBitrate=320000"),
+        "{url}"
+    );
+    let (st, b, ct) = h.raw("GET", url, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ct, "audio/mpeg");
+    assert_ne!(&b[..4], b"fLaC");
+    // At "Original" (FLAC listed): no transcoding URL.
+    let mut orig = low;
+    orig["MaxStreamingBitrate"] = json!(140_000_000);
+    orig["EnableDirectStream"] = json!(true);
+    orig["DeviceProfile"]["DirectPlayProfiles"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"Container": "flac", "Type": "Audio"}));
+    orig["DeviceProfile"]["MaxStreamingBitrate"] = json!(140_000_000);
+    let (_, b, _) = h
+        .raw("POST", &format!("/Items/{flac}/PlaybackInfo"), Some(orig))
+        .await;
+    let info: Value = serde_json::from_slice(&b).unwrap();
+    assert!(
+        info["MediaSources"][0]["TranscodingUrl"].is_null(),
+        "{info}"
+    );
+
     // ALAC on Web: AAC over HLS, as upstream (master playlist from the
     // universal URL, `main.m3u8` and fMP4 segments under `/Audio/{id}`).
     let (st, b, ct) = h

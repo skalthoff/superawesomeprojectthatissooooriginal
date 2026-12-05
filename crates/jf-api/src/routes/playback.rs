@@ -127,6 +127,19 @@ async fn playback_info(
         )
         .into();
         if is_audio {
+            let info = crate::item_dto::media_info(&item).unwrap_or_default();
+            if let Some(url) = audio_transcode_url(&auth, &info, &ask, &sid, &token, &play_session)
+            {
+                src["SupportsDirectPlay"] = false.into();
+                src["SupportsDirectStream"] = false.into();
+                src["SupportsTranscoding"] = true.into();
+                src["TranscodingUrl"] = url.into();
+                src["TranscodingSubProtocol"] = "http".into();
+                src["TranscodingContainer"] = audio_transcoding_profile(&ask)
+                    .map_or("mp3", |t| t.container.as_str())
+                    .to_owned()
+                    .into();
+            }
             continue;
         }
         // Direct play, remux or transcode, from the client's profile.
@@ -504,4 +517,109 @@ async fn max_streaming_height(
         .and_then(Value::as_i64)
         .and_then(|h| i32::try_from(h).ok())
         .filter(|h| *h > 0))
+}
+
+/// The client's first audio transcoding profile.
+fn audio_transcoding_profile(
+    ask: &crate::routes::hls::PlaybackAsk,
+) -> Option<&jf_transcode::profile::TranscodingProfile> {
+    ask.profile.as_ref()?.transcoding_profiles.iter().find(|t| {
+        t.kind.eq_ignore_ascii_case("audio")
+            && !t.container.is_empty()
+            && !t.protocol.eq_ignore_ascii_case("hls")
+    })
+}
+
+/// For music: when the client's profile can't take the track as it is
+/// (format, `MaxStreamingBitrate`, or direct play switched off), the
+/// `/Audio/{id}/universal` URL that transcodes it to the client's
+/// transcoding profile, as upstream's `TranscodingUrl`. `None` plays the
+/// file directly.
+fn audio_transcode_url(
+    auth: &Authed,
+    info: &jf_core::media::MediaInfo,
+    ask: &crate::routes::hls::PlaybackAsk,
+    sid: &str,
+    token: &str,
+    play_session: &str,
+) -> Option<String> {
+    let profile = ask.profile.as_ref()?;
+    let target = audio_transcoding_profile(ask)?;
+    if !ask.request.enable_transcoding || !crate::policy::may_transcode_audio(auth) {
+        return None;
+    }
+    // One `container|codec` per pair, as `universal` takes them.
+    let mut containers = Vec::new();
+    for d in profile
+        .direct_play_profiles
+        .iter()
+        .filter(|d| d.kind.is_empty() || d.kind.eq_ignore_ascii_case("audio"))
+    {
+        let codecs: Vec<&str> = d
+            .audio_codec
+            .split(',')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .collect();
+        for c in d
+            .container
+            .split(',')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            if codecs.is_empty() {
+                containers.push(c.to_owned());
+            } else {
+                containers.extend(codecs.iter().map(|k| format!("{c}|{k}")));
+            }
+        }
+    }
+    let max_bitrate = ask
+        .request
+        .max_streaming_bitrate
+        .or(profile.music_streaming_transcoding_bitrate)
+        .or(profile.max_streaming_bitrate);
+    let codec = if target.audio_codec.is_empty() {
+        target.container.clone()
+    } else {
+        target
+            .audio_codec
+            .split(',')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    let universal = jf_transcode::audio::UniversalAsk {
+        containers: containers.clone(),
+        audio_codec: Some(codec.clone()),
+        transcoding_container: Some(target.container.clone()),
+        max_streaming_bitrate: max_bitrate,
+        max_channels: ask.request.max_audio_channels,
+        ..Default::default()
+    };
+    let direct_ok = ask.request.enable_direct_play || ask.request.enable_direct_stream;
+    if direct_ok && universal.direct_play_blocker(info).is_none() {
+        return None;
+    }
+    let mut url = format!(
+        "/Audio/{sid}/universal?MediaSourceId={sid}&PlaySessionId={play_session}&api_key={token}\
+         &TranscodingContainer={}&AudioCodec={}&TranscodingProtocol=http",
+        target.container, codec
+    );
+    if !containers.is_empty() && direct_ok {
+        url.push_str("&Container=");
+        url.push_str(&containers.join(","));
+    }
+    if let Some(device) = auth.client.device_id.as_deref() {
+        url.push_str("&DeviceId=");
+        url.push_str(&device.replace(['&', '#', ' '], "_"));
+    }
+    if let Some(b) = max_bitrate {
+        url.push_str(&format!("&MaxStreamingBitrate={b}"));
+    }
+    if let Some(c) = ask.request.max_audio_channels {
+        url.push_str(&format!("&MaxAudioChannels={c}"));
+    }
+    Some(url)
 }
