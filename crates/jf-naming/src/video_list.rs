@@ -239,6 +239,36 @@ fn episode_version_key(path: &str) -> Option<String> {
     }
 }
 
+/// The order upstream lists a video's versions in (after the primary):
+/// files with a resolution in their names first, highest first, then the
+/// rest by name.
+#[must_use]
+pub fn version_order(a_path: &str, b_path: &str) -> std::cmp::Ordering {
+    let stem = |p: &str| {
+        let name = crate::file_name(p);
+        name.rfind('.').map_or(name, |i| &name[..i]).to_owned()
+    };
+    stem_order(&stem(a_path), &stem(b_path))
+}
+
+fn stem_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let res_of = |s: &str| {
+        RESOLUTION
+            .find(s)
+            .ok()
+            .flatten()
+            .map(|m| m.as_str().to_owned())
+    };
+    match (res_of(a), res_of(b)) {
+        (Some(ra), Some(rb)) => {
+            collate::compare_numeric(&rb, &ra).then_with(|| collate::compare_numeric(a, b))
+        }
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => collate::compare_numeric(a, b),
+    }
+}
+
 fn organize_alternate_versions(
     mut videos: Vec<VideoGroup>,
     primary_override: Option<usize>,
@@ -248,27 +278,7 @@ fn organize_alternate_versions(
     let override_path = primary_override.map(|i| videos[i].files[0].path.clone());
 
     if videos.len() > 1 {
-        let (mut with_res, mut without): (Vec<_>, Vec<_>) = videos
-            .into_iter()
-            .partition(|v| RESOLUTION.is_match(base_name(&v.files[0])).unwrap_or(false));
-        let res_of = |v: &VideoGroup| {
-            RESOLUTION
-                .find(base_name(&v.files[0]))
-                .ok()
-                .flatten()
-                .map(|m| m.as_str().to_owned())
-                .unwrap_or_default()
-        };
-        with_res.sort_by(|a, b| {
-            collate::compare_numeric(&res_of(b), &res_of(a)).then_with(|| {
-                collate::compare_numeric(base_name(&a.files[0]), base_name(&b.files[0]))
-            })
-        });
-        without.sort_by(|a, b| {
-            collate::compare_numeric(base_name(&a.files[0]), base_name(&b.files[0]))
-        });
-        with_res.extend(without);
-        videos = with_res;
+        videos.sort_by(|a, b| stem_order(base_name(&a.files[0]), base_name(&b.files[0])));
     }
 
     let idx = override_path

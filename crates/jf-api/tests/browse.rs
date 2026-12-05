@@ -1861,6 +1861,9 @@ async fn merge_and_split_versions() {
             2,
             "{merged}"
         );
+        // A merged version is a "Grouping" source, as upstream marks it.
+        assert_eq!(merged["MediaSources"][0]["Type"], "Default", "{merged}");
+        assert_eq!(merged["MediaSources"][1]["Type"], "Grouping", "{merged}");
     };
     check_merged(&h.get(list).await);
 
@@ -1890,6 +1893,156 @@ async fn merge_and_split_versions() {
     assert_eq!(names(&h.get(list).await).len(), 3);
     h.state.refresher.refresh_library(lib).await.unwrap();
     assert_eq!(names(&h.get(list).await).len(), 3);
+}
+
+/// The "Version" menu: every file of a movie or episode is a media
+/// source, named and ordered as Jellyfin 12.4 does (checked against a real
+/// server), and the version a viewer picks is the one served, whether the
+/// client names it in the query (Android TV) or the body (Jellyfin Web).
+#[tokio::test]
+async fn versions_are_named_ordered_and_picked() {
+    let media = tempfile::tempdir().unwrap();
+    let m = media.path();
+    for f in [
+        "movies/Ted (2012)/Ted (2012).mkv",
+        "movies/Ted (2012)/Ted (2012) - 2160p.mkv",
+        "movies/Ted (2012)/Ted (2012) - Unrated Edition.mkv",
+        "movies/Ted (2012)/Ted (2012) - 1080p.mp4",
+        "movies/Eps (2006)/Eps (2006).mkv",
+        "movies/Eps (2006)/Eps (2006).3D.SBS.mkv",
+        "tv/Show (2020)/Season 01/Show S01E01 - 1080p.mkv",
+        "tv/Show (2020)/Season 01/Show S01E01 - 720p.mkv",
+        "tv/Show (2020)/Season 01/Show S01E02.mkv",
+    ] {
+        touch(m, f);
+    }
+    std::fs::write(
+        m.join("tv/Show (2020)/Season 01/Show S01E01 - 720p.mkv"),
+        b"the 720p file",
+    )
+    .unwrap();
+    let h = Harness::new().await;
+    for (name, kind, sub) in [("Movies", "movies", "movies"), ("Shows", "tvshows", "tv")] {
+        let lib = h
+            .state
+            .db
+            .create_library(
+                name,
+                Some(kind),
+                &[m.join(sub).to_string_lossy().into_owned()],
+                &json!({}),
+            )
+            .await
+            .unwrap();
+        h.state.refresher.refresh_library(lib.id).await.unwrap();
+    }
+    let sources = |item: &Value| -> Vec<(String, String, String)> {
+        item["MediaSources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["Name"].as_str().unwrap().to_owned(),
+                    s["Type"].as_str().unwrap().to_owned(),
+                    s["Id"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let named =
+        |item: &Value| -> Vec<String> { sources(item).into_iter().map(|(n, _, _)| n).collect() };
+    let list = h
+        .get("/Items?Recursive=true&IncludeItemTypes=Movie,Episode&SortBy=SortName&Fields=MediaSources,MediaSourceCount")
+        .await;
+    let items = list["Items"].as_array().unwrap();
+    assert_eq!(items.len(), 4, "{list}");
+    let by_path = |end: &str| {
+        items
+            .iter()
+            .find(|i| {
+                i["MediaSources"][0]["Path"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with(end))
+            })
+            .unwrap_or_else(|| panic!("no item for {end}"))
+    };
+    let ted = by_path("Ted (2012).mkv");
+    assert_eq!(
+        named(ted),
+        ["Ted (2012)", "2160p", "1080p", "Unrated Edition"]
+    );
+    assert_eq!(ted["MediaSourceCount"], 4);
+    assert_eq!(
+        named(by_path("Eps (2006).mkv")),
+        ["Eps (2006)", "3D.SBS/3D"]
+    );
+    let ep = by_path("Show S01E01 - 1080p.mkv");
+    assert_eq!(named(ep), ["1080p", "720p"]);
+    assert_eq!(named(by_path("Show S01E02.mkv")), ["Show S01E02"]);
+    assert!(by_path("Show S01E02.mkv").get("MediaSourceCount").is_none());
+
+    // Opening another version lists it first.
+    let alt = sources(ted)[1].2.clone();
+    let alt_item = h
+        .get(&format!(
+            "/Users/{}/Items/{alt}?Fields=MediaSources",
+            h.user
+        ))
+        .await;
+    assert_eq!(
+        named(&alt_item),
+        ["2160p", "Ted (2012)", "1080p", "Unrated Edition"]
+    );
+
+    // Picking a version: PlaybackInfo answers with that source only.
+    let ep_id = ep["Id"].as_str().unwrap();
+    let ep_alt = sources(ep)[1].2.clone();
+    for (uri, body) in [
+        (
+            format!("/Items/{ep_id}/PlaybackInfo?UserId={}", h.user),
+            json!({"MediaSourceId": ep_alt, "DeviceProfile": {}}),
+        ),
+        (
+            format!(
+                "/Items/{ep_id}/PlaybackInfo?UserId={}&MediaSourceId={ep_alt}",
+                h.user
+            ),
+            json!({"DeviceProfile": {}}),
+        ),
+    ] {
+        let (st, info) = h.call("POST", &uri, Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "{info}");
+        let ids: Vec<&str> = info["MediaSources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["Id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, [ep_alt.as_str()], "{uri}");
+    }
+
+    // And that version's file is what's streamed and downloaded.
+    for uri in [
+        format!("/Videos/{ep_id}/stream.mkv?Static=true&mediaSourceId={ep_alt}"),
+        format!("/Items/{ep_alt}/Download"),
+    ] {
+        let (st, bytes, _) = h.raw("GET", &uri, None).await;
+        assert_eq!(st, StatusCode::OK, "{uri}");
+        assert_eq!(bytes, b"the 720p file", "{uri}");
+    }
+    // A version of something else is not.
+    let (st, _, _) = h
+        .raw(
+            "GET",
+            &format!(
+                "/Videos/{}/stream?static=true&mediaSourceId={ep_alt}",
+                ted["Id"].as_str().unwrap()
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

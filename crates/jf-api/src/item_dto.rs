@@ -308,31 +308,78 @@ pub async fn external_streams(item: &Item) -> Vec<MediaStream> {
     .unwrap_or_default()
 }
 
-/// Every media source of a video: itself and its alternate versions.
+/// Every media source of a video: itself and its alternate versions, in
+/// Jellyfin 12.4's order (the requested one first, then the primary, the
+/// versions merged into it, and the ones grouped by file name, highest
+/// resolution first) and with its names (`2160p`, `Director's Cut`).
 pub async fn media_sources(state: &AppState, item: &Item) -> ApiResult<Vec<Value>> {
+    let primary_id = item.primary_version_id.unwrap_or(item.id);
+    let primary = if primary_id == item.id {
+        Some(item.clone())
+    } else {
+        state.db.item(primary_id).await?
+    };
     let mut versions = vec![item.clone()];
-    let primary = item.primary_version_id.unwrap_or(item.id);
-    if primary != item.id
-        && let Some(p) = state.db.item(primary).await?
-    {
-        versions.insert(0, p);
-    }
-    versions.extend(
-        state
+    let mut linked = HashSet::new();
+    if let Some(primary) = primary {
+        linked = state.db.linked_versions(primary_id).await?;
+        let (merged, mut local): (Vec<Item>, Vec<Item>) = state
             .db
-            .alternate_versions(primary)
+            .alternate_versions(primary_id)
             .await?
             .into_iter()
-            .filter(|v| v.id != item.id),
-    );
-    // The requested item first, as upstream sorts it.
-    versions.sort_by_key(|v| v.id != item.id);
+            .partition(|v| linked.contains(&v.id));
+        local.sort_by(|a, b| {
+            jf_naming::video_list::version_order(
+                a.path.as_deref().unwrap_or_default(),
+                b.path.as_deref().unwrap_or_default(),
+            )
+        });
+        versions.extend(
+            std::iter::once(primary)
+                .chain(merged)
+                .chain(local)
+                .filter(|v| v.id != item.id),
+        );
+    }
+    // Merged versions are "Grouping" sources, from either side.
+    let grouping = |v: &Item| {
+        v.id != item.id
+            && (linked.contains(&v.id) || (v.id == primary_id && linked.contains(&item.id)))
+    };
+    let three_d = |v: &Item| v.path.as_deref().is_some_and(jf_naming::versions::is_3d);
+    // Files before disc folders, 2D before 3D; otherwise as listed.
+    versions.sort_by_key(|v| (video_type(v) != "VideoFile", three_d(v)));
+    let stems: Vec<String> = versions
+        .iter()
+        .map(|v| {
+            v.path
+                .as_deref()
+                .and_then(|p| std::path::Path::new(p).file_stem())
+                .and_then(|s| s.to_str())
+                .map_or_else(|| v.name.clone(), str::to_owned)
+        })
+        .collect();
+    let stem_refs: Vec<&str> = stems.iter().map(String::as_str).collect();
+    let names = jf_naming::versions::version_names(&stem_refs);
     let mut out = Vec::new();
-    let many = versions.len() > 1;
-    for v in &versions {
+    for (v, name) in versions.iter().zip(names) {
+        let mut terms = vec![name];
+        if three_d(v) {
+            terms.push("3D".into());
+        }
+        match video_type(v) {
+            "BluRay" => terms.push("Bluray".into()),
+            "Dvd" => terms.push("DVD".into()),
+            "Iso" => terms.push("ISO".into()),
+            _ => {}
+        }
         let external = external_streams(v).await;
-        let name = many.then(|| version_name(v));
-        out.push(media_source(v, name.as_deref(), &external));
+        let mut src = media_source(v, Some(&terms.join("/")), &external);
+        if grouping(v) {
+            src["Type"] = "Grouping".into();
+        }
+        out.push(src);
     }
     let ids: Vec<JfId> = versions.iter().map(|v| v.id).collect();
     let with = state.db.items_with_segments(&ids).await?;
@@ -340,28 +387,6 @@ pub async fn media_sources(state: &AppState, item: &Item) -> ApiResult<Vec<Value
         src["HasSegments"] = with.contains(&v.id).into();
     }
     Ok(out)
-}
-
-/// A version's label: what its file name adds to the movie's name
-/// (`Movie - 2160p.mkv` gives `2160p`), else its resolution.
-fn version_name(v: &Item) -> String {
-    let stem = v
-        .path
-        .as_deref()
-        .and_then(|p| std::path::Path::new(p).file_stem())
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    if let Some((_, label)) = stem.rsplit_once(" - ") {
-        return label.trim().to_owned();
-    }
-    media_info(v)
-        .and_then(|m| {
-            m.streams
-                .iter()
-                .find(|s| s.kind == "Video")
-                .and_then(|s| s.display_title.clone())
-        })
-        .unwrap_or_else(|| stem.to_owned())
 }
 
 /// Builds DTOs for a batch of items.

@@ -69,8 +69,23 @@ async fn playback_info(
     } else {
         media_sources(&s, &item).await?
     };
-    if let Some(ms) = q.str("MediaSourceId") {
-        sources.retain(|src| src["Id"].as_str() == Some(ms));
+    // The version the viewer picked: in the query or, as Jellyfin Web
+    // sends it for episodes, the body.
+    let picked = q.str("MediaSourceId").map(str::to_owned).or_else(|| {
+        serde_json::from_slice::<Value>(&body)
+            .ok()?
+            .get("MediaSourceId")?
+            .as_str()
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+    });
+    if let Some(ms) = picked {
+        let ms = ms.replace('-', "");
+        sources.retain(|src| {
+            src["Id"]
+                .as_str()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&ms))
+        });
     }
     // The user's starting tracks; the decision below uses them when the
     // client doesn't pick tracks itself.
