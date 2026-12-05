@@ -2152,6 +2152,18 @@ async fn home_rows_decay_dedupe_and_explain() {
             .contains("no episode watched")
     );
 
+    // A configured time zone for habits: same rows.
+    let (st, _) = h
+        .call(
+            "POST",
+            "/System/Configuration",
+            Some(json!({"HomeRowsTimeZone": "America/Los_Angeles"})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let resume = h.get("/UserItems/Resume?MediaTypes=Video&Limit=12").await;
+    assert_eq!(resume["TotalRecordCount"], 2, "{resume}");
+
     // Switched off: upstream's lists, most recent first.
     let (st, _) = h
         .call(

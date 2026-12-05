@@ -248,6 +248,8 @@ fn default_config() -> Value {
         "TrickplayOptions": {},
         // jellyfin-rs: rank Continue Watching and Next Up (home_rows).
         "EnableSmartHomeRows": true,
+        // IANA zone for home-row habits; empty: the container's TZ.
+        "HomeRowsTimeZone": "",
     })
 }
 
