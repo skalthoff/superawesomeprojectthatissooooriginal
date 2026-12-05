@@ -29,6 +29,13 @@ use crate::sparse::{dot, top_k};
 const MIN_TRACK_TICKS: i64 = 40 * 10_000_000;
 /// Longer than this is a DJ mix or a live set.
 const LONG_TRACK_TICKS: i64 = 15 * 60 * 10_000_000;
+/// Best-liked tracks whose sound neighbours become discovery probes.
+const PROBE_SEEDS: usize = 40;
+/// Neighbours taken per liked track.
+const PROBES_PER_SEED: usize = 15;
+/// How much sounding like a loved track adds to a discovery candidate.
+/// A probe has no artist score, so this has to carry it.
+const SOUND_PROBE_WEIGHT: f32 = 0.6;
 
 /// Which personal mix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -336,14 +343,56 @@ impl Model {
                     .flatten()
             })
             .collect();
+        // Bold probes: tracks that sound like what the listener loves, by
+        // artists they've never played, wherever they sit in the library.
+        let mut sound_near: HashMap<Ix, f32> = HashMap::new();
+        if !self.sound.is_empty() {
+            let mut loved: Vec<(Ix, f32)> = t
+                .affinity
+                .iter()
+                .filter(|&(&c, &a)| a > 0.0 && self.nodes[c as usize].kind == ItemKind::Audio)
+                .map(|(&c, &a)| (c, a))
+                .collect();
+            loved.sort_by(|p, q| q.1.total_cmp(&p.1).then(p.0.cmp(&q.0)));
+            loved.truncate(PROBE_SEEDS);
+            let fresh = |c: Ix| {
+                self.nodes[c as usize]
+                    .artists
+                    .iter()
+                    .all(|a| t.artist_affinity.get(a).is_none_or(|&x| x.abs() < 0.05))
+            };
+            for &(seed, _) in &loved {
+                let Some(q) = self.sound.vec(seed).map(<[f32]>::to_vec) else {
+                    continue;
+                };
+                for (c, sim) in self
+                    .sound
+                    .nearest(&q, PROBES_PER_SEED, |c| c != seed && fresh(c))
+                {
+                    let e = sound_near.entry(c).or_insert(0.0);
+                    *e = e.max(sim);
+                }
+            }
+        }
         let mut rng = Rng(nonce ^ 0xD15C_0FE2);
         let mut scored: Vec<(Ix, f32)> = Vec::new();
+        // Every candidate with its artist score; sound probes come in at 0.
+        let mut cands: HashMap<Ix, f32> = HashMap::new();
+        for (&a, &as_) in &artist_score {
+            for &c in &self.artists[a as usize].tracks {
+                let e = cands.entry(c).or_insert(0.0);
+                *e = e.max(as_);
+            }
+        }
+        for &c in sound_near.keys() {
+            cands.entry(c).or_insert(0.0);
+        }
         // In a fixed order, so the day's random draws land on the same
         // tracks every time the mix is built.
-        let mut artist_score: Vec<(u32, f32)> = artist_score.into_iter().collect();
-        artist_score.sort_unstable_by_key(|&(a, _)| a);
-        for &(a, as_) in &artist_score {
-            for &c in &self.artists[a as usize].tracks {
+        let mut cands: Vec<(Ix, f32)> = cands.into_iter().collect();
+        cands.sort_unstable_by_key(|&(c, _)| c);
+        {
+            for &(c, as_) in &cands {
                 if !self.playable(c, scope)
                     || t.played.contains(&c)
                     || t.last_played.contains_key(&c)
@@ -361,6 +410,7 @@ impl Model {
                 let mut s = 0.45 * as_
                     + 0.35 * dot(&profile, &self.content[c as usize])
                     + 0.1 * self.popularity[c as usize]
+                    + SOUND_PROBE_WEIGHT * sound_near.get(&c).copied().unwrap_or(0.0).max(0.0)
                     + 0.3 * rng.next();
                 if n.runtime.is_some_and(|r| r > LONG_TRACK_TICKS) {
                     s *= 0.5;

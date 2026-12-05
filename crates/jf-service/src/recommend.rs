@@ -122,7 +122,11 @@ pub async fn load(db: &Db) -> Result<Snapshot, DbError> {
     for (id, p, v) in db.rec_external_ids().await? {
         external.entry(id).or_default().push((p, v));
     }
-    let mut embeddings: HashMap<JfId, Vec<f32>> = db.rec_embeddings().await?.into_iter().collect();
+    let mut embeddings: HashMap<JfId, Vec<f32>> = db
+        .rec_embeddings(jf_recommend::shrink_embedding)
+        .await?
+        .into_iter()
+        .collect();
     let items = rows
         .into_iter()
         .map(|r| {

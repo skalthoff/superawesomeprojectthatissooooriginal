@@ -8,6 +8,7 @@ use jf_core::item::ItemKind;
 
 use crate::input::{ItemInput, Snapshot};
 use crate::signals::{self, Ix, Play};
+use crate::sound::Sound;
 use crate::sparse::{Bag, SparseVec, Vocab, top_k};
 
 /// Tuning knobs. The defaults suit a household server.
@@ -98,6 +99,8 @@ pub struct Model {
     pub(crate) popularity: Vec<f32>,
     pub(crate) artist_popularity: Vec<f32>,
     pub(crate) users: HashMap<JfId, Taste>,
+    /// How analysed tracks sound.
+    pub(crate) sound: Sound,
 }
 
 pub(crate) fn key(s: &str) -> String {
@@ -328,6 +331,8 @@ impl Model {
             }
         }
 
+        // Tracks' audio embeddings move into their own compact table.
+        let sound = Sound::build(&mut nodes);
         let (content, artist_content) = content_vectors(&items, &nodes, &children, &artists);
 
         // Taste.
@@ -355,6 +360,7 @@ impl Model {
             popularity,
             artist_popularity,
             users,
+            sound,
         }
     }
 }

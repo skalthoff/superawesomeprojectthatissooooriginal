@@ -127,26 +127,44 @@ impl Db {
     }
 
     /// Computed embeddings (`item_features` rows named `embedding`), as
-    /// little-endian f32 vectors.
-    pub async fn rec_embeddings(&self) -> Result<Vec<(JfId, Vec<f32>)>> {
-        let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
-            "SELECT item_id, vector FROM item_features
-             WHERE feature = 'embedding' AND vector IS NOT NULL",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|(i, b)| {
+    /// little-endian f32 vectors, each passed through `shrink` as it's read.
+    ///
+    /// Read a page at a time: 157k audio embeddings are 800 MB at full
+    /// width, so they're never all held at once.
+    pub async fn rec_embeddings(
+        &self,
+        shrink: impl Fn(Vec<f32>) -> Vec<f32>,
+    ) -> Result<Vec<(JfId, Vec<f32>)>> {
+        const PAGE: i64 = 2048;
+        let mut out = Vec::new();
+        let mut after = String::new();
+        loop {
+            let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+                "SELECT item_id, vector FROM item_features
+                 WHERE feature = 'embedding' AND vector IS NOT NULL AND item_id > ?
+                 ORDER BY item_id LIMIT ?",
+            )
+            .bind(&after)
+            .bind(PAGE)
+            .fetch_all(&self.pool)
+            .await?;
+            let full = rows.len() as i64 == PAGE;
+            if let Some((last, _)) = rows.last() {
+                after.clone_from(last);
+            }
+            out.extend(rows.into_iter().filter_map(|(i, b)| {
                 let v: Vec<f32> = b
                     .as_chunks::<4>()
                     .0
                     .iter()
                     .map(|c| f32::from_le_bytes(*c))
                     .collect();
-                Some((i.parse().ok()?, v))
-            })
-            .collect())
+                Some((i.parse().ok()?, shrink(v)))
+            }));
+            if !full {
+                return Ok(out);
+            }
+        }
     }
 
     /// Every playlist's entries, in order.
@@ -267,5 +285,40 @@ mod tests {
         db.set_favorite(u.id, a, false).await.unwrap();
         db.set_favorite(u.id, b, true).await.unwrap();
         assert_ne!(db.rec_fingerprint().await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn embeddings_are_read_in_pages_and_shrunk() {
+        let db = Db::open_in_memory().await.unwrap();
+        // More than a page, so the paging has to carry on past the first.
+        for k in 0..2100u32 {
+            let id = JfId::new_random();
+            sqlx::query(
+                "INSERT INTO items (id, kind, name, sort_name, created_at, updated_at)
+                 VALUES (?, 'Audio', 't', 't', '2026-01-01', '2026-01-01')",
+            )
+            .bind(id.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+            let v: Vec<u8> = [k as f32, 1.0, 2.0]
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect();
+            sqlx::query(
+                "INSERT INTO item_features (item_id, feature, vector, model, computed_at)
+                 VALUES (?, 'embedding', ?, 'm', '2026-01-01')",
+            )
+            .bind(id.to_string())
+            .bind(v)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        let got = db.rec_embeddings(|v| v[..1].to_vec()).await.unwrap();
+        assert_eq!(got.len(), 2100);
+        let mut firsts: Vec<u32> = got.iter().map(|(_, v)| v[0] as u32).collect();
+        firsts.sort_unstable();
+        assert_eq!(firsts, (0..2100).collect::<Vec<_>>());
     }
 }
