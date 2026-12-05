@@ -129,7 +129,14 @@ impl AppState {
                     .ok()
             });
         let webhooks = jf_webhook::Webhooks::new(load_webhooks(&db).await);
-        let streaming = jf_streaming::Streaming::new(db.clone(), &config.streaming);
+        let streaming = jf_streaming::Streaming::new(db.clone(), &config.streaming)
+            .with_musicbrainz(config.metadata.musicbrainz.then(|| {
+                config
+                    .metadata
+                    .musicbrainz_url
+                    .clone()
+                    .unwrap_or_else(|| "https://musicbrainz.org/ws/2".to_owned())
+            }));
         let state = Self {
             trickplay,
             backups: crate::backup::Backups::new(&config),

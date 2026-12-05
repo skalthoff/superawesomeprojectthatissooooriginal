@@ -235,3 +235,449 @@ impl Db {
         Ok(r.rows_affected() > 0)
     }
 }
+
+/// A library track as the matcher sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioMatchRow {
+    pub id: JfId,
+    pub title: String,
+    pub artists: Vec<String>,
+    pub album: Option<String>,
+    pub run_time_ticks: Option<i64>,
+    pub isrc: Option<String>,
+    pub mb_recording: Option<String>,
+}
+
+/// A stored match (or miss) for a service track.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredMatch {
+    pub provider: String,
+    pub external_id: String,
+    pub item_id: Option<JfId>,
+    pub method: Option<String>,
+    pub score: Option<f64>,
+    pub isrc: Option<String>,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub manual: bool,
+}
+
+type MatchRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<f64>,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    Option<i64>,
+    bool,
+);
+
+fn stored(r: MatchRow) -> StoredMatch {
+    StoredMatch {
+        provider: r.0,
+        external_id: r.1,
+        item_id: r.2.and_then(|s| s.parse().ok()),
+        method: r.3,
+        score: r.4,
+        isrc: r.5,
+        title: r.6,
+        artist: r.7,
+        album: r.8,
+        duration_ms: r.9,
+        manual: r.10,
+    }
+}
+
+const MATCH_COLS: &str = "provider, external_id, item_id, method, score, isrc, title, artist, \
+     album, duration_ms, manual";
+
+impl Db {
+    /// Every audio track with what matching needs. About 160k rows on a
+    /// big library; read once per sync run.
+    pub async fn audio_match_rows(&self) -> Result<Vec<AudioMatchRow>> {
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT i.id, i.name, json_extract(i.metadata, '$.Artists'),
+                    json_extract(i.metadata, '$.Album'), i.run_time_ticks,
+                    (SELECT value FROM item_external_ids e
+                      WHERE e.item_id = i.id AND e.provider = 'Isrc'),
+                    (SELECT value FROM item_external_ids e
+                      WHERE e.item_id = i.id AND e.provider = 'MusicBrainzRecording')
+               FROM items i WHERE i.kind = 'Audio'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, title, artists, album, ticks, isrc, mb)| {
+                Some(AudioMatchRow {
+                    id: id.parse().ok()?,
+                    title,
+                    artists: artists
+                        .and_then(|a| serde_json::from_str(&a).ok())
+                        .unwrap_or_default(),
+                    album,
+                    run_time_ticks: ticks,
+                    isrc,
+                    mb_recording: mb,
+                })
+            })
+            .collect())
+    }
+
+    /// Stored matches for service tracks, by external id.
+    pub async fn streaming_matches(
+        &self,
+        provider: &str,
+        external_ids: &[String],
+    ) -> Result<Vec<StoredMatch>> {
+        let mut out = Vec::new();
+        for chunk in external_ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT {MATCH_COLS} FROM streaming_matches
+                  WHERE provider = ? AND external_id IN ({marks})"
+            );
+            let mut q = sqlx::query_as::<_, MatchRow>(&sql).bind(provider);
+            for id in chunk {
+                q = q.bind(id);
+            }
+            out.extend(q.fetch_all(&self.pool).await?.into_iter().map(stored));
+        }
+        Ok(out)
+    }
+
+    /// Store a match result. A manual pick already stored is kept unless
+    /// this one is manual too.
+    pub async fn save_streaming_match(&self, m: &StoredMatch) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO streaming_matches
+                (provider, external_id, item_id, method, score, isrc, title, artist,
+                 album, duration_ms, manual, matched_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (provider, external_id) DO UPDATE SET
+                item_id = excluded.item_id, method = excluded.method,
+                score = excluded.score, isrc = excluded.isrc, title = excluded.title,
+                artist = excluded.artist, album = excluded.album,
+                duration_ms = excluded.duration_ms, manual = excluded.manual,
+                matched_at = excluded.matched_at
+             WHERE streaming_matches.manual = 0 OR excluded.manual = 1",
+        )
+        .bind(&m.provider)
+        .bind(&m.external_id)
+        .bind(m.item_id.map(|i| i.to_n()))
+        .bind(&m.method)
+        .bind(m.score)
+        .bind(&m.isrc)
+        .bind(&m.title)
+        .bind(&m.artist)
+        .bind(&m.album)
+        .bind(m.duration_ms)
+        .bind(m.manual)
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Service tracks that were not found, newest first (to retry after
+    /// scans, and for the "missing" lists).
+    pub async fn unmatched_streaming_tracks(&self, provider: &str) -> Result<Vec<StoredMatch>> {
+        let rows: Vec<MatchRow> = sqlx::query_as(&format!(
+            "SELECT {MATCH_COLS} FROM streaming_matches
+              WHERE provider = ? AND item_id IS NULL ORDER BY matched_at DESC"
+        ))
+        .bind(provider)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(stored).collect())
+    }
+
+    /// MusicBrainz recording ids known for an ISRC: `None` when never
+    /// looked up.
+    pub async fn isrc_recordings(&self, isrc: &str) -> Result<Option<Vec<String>>> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT recordings FROM isrc_recordings WHERE isrc = ?")
+                .bind(isrc)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(r,)| serde_json::from_str(&r).unwrap_or_default()))
+    }
+
+    pub async fn save_isrc_recordings(&self, isrc: &str, recordings: &[String]) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO isrc_recordings (isrc, recordings, fetched_at) VALUES (?, ?, ?)
+             ON CONFLICT (isrc) DO UPDATE SET recordings = excluded.recordings,
+                fetched_at = excluded.fetched_at",
+        )
+        .bind(isrc)
+        .bind(serde_json::to_string(recordings).unwrap_or_else(|_| "[]".into()))
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+impl Db {
+    /// Audio tracks a user has favourited.
+    pub async fn favourite_audio(&self, user: JfId) -> Result<Vec<JfId>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT d.item_id FROM user_item_data d JOIN items i ON i.id = d.item_id
+              WHERE d.user_id = ? AND d.is_favorite = 1 AND i.kind = 'Audio'",
+        )
+        .bind(user.to_n())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id,)| id.parse().ok())
+            .collect())
+    }
+
+    /// The likes both sides agreed on after the last favourites sync:
+    /// library item to service track.
+    pub async fn favourite_snapshot(
+        &self,
+        user: JfId,
+        provider: &str,
+    ) -> Result<Vec<(JfId, String)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT item_id, external_id FROM streaming_favourites
+              WHERE user_id = ? AND provider = ?",
+        )
+        .bind(user.to_n())
+        .bind(provider)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(i, e)| Some((i.parse().ok()?, e)))
+            .collect())
+    }
+
+    /// Replace the snapshot after a sync.
+    pub async fn save_favourite_snapshot(
+        &self,
+        user: JfId,
+        provider: &str,
+        pairs: &[(JfId, String)],
+    ) -> Result<()> {
+        let mut tx = self.write_tx().await?;
+        sqlx::query("DELETE FROM streaming_favourites WHERE user_id = ? AND provider = ?")
+            .bind(user.to_n())
+            .bind(provider)
+            .execute(&mut *tx)
+            .await?;
+        for (item, ext) in pairs {
+            sqlx::query(
+                "INSERT OR IGNORE INTO streaming_favourites (user_id, provider, item_id, external_id)
+                 VALUES (?, ?, ?, ?)",
+            )
+            .bind(user.to_n())
+            .bind(provider)
+            .bind(item.to_n())
+            .bind(ext)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The service track already matched to a library track, if any
+    /// (the best-scoring one).
+    pub async fn external_for_item(&self, provider: &str, item: JfId) -> Result<Option<String>> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT external_id FROM streaming_matches WHERE provider = ? AND item_id = ?
+                AND method IS NOT 'search-miss'
+              ORDER BY manual DESC, score DESC LIMIT 1",
+        )
+        .bind(provider)
+        .bind(item.to_n())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(e,)| e))
+    }
+
+    /// A library track was searched for on the service and not found,
+    /// less than `days` ago.
+    pub async fn recent_search_miss(&self, provider: &str, item: JfId, days: i64) -> Result<bool> {
+        let cutoff = (Utc::now() - Duration::days(days))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM streaming_matches WHERE provider = ? AND external_id = ?
+                AND method = 'search-miss' AND matched_at > ?",
+        )
+        .bind(provider)
+        .bind(format!("miss:{}", item.to_n()))
+        .bind(cutoff)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+}
+
+/// One taste signal from a linked account.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TasteRow {
+    pub provider: String,
+    /// `top_tracks_short`, `top_artists_long`, `recent`, `saved`,
+    /// `followed_artist`, `collection_track`, `collection_artist`, ...
+    pub kind: String,
+    /// 0 = first in the service's list.
+    pub rank: i64,
+    pub external_id: String,
+    pub isrc: Option<String>,
+    /// Track title, or the artist's name for artist signals.
+    pub title: String,
+    pub artist: String,
+    /// The library track or artist, when found.
+    pub item_id: Option<JfId>,
+    pub method: Option<String>,
+    pub score: Option<f64>,
+    /// Played or added at, when the service says.
+    pub at: Option<DateTime<Utc>>,
+}
+
+impl Db {
+    /// Replace one account's taste signals.
+    pub async fn save_taste_signals(
+        &self,
+        user: JfId,
+        provider: &str,
+        rows: &[TasteRow],
+    ) -> Result<()> {
+        let ts = now();
+        let mut tx = self.write_tx().await?;
+        sqlx::query("DELETE FROM streaming_taste_signals WHERE user_id = ? AND provider = ?")
+            .bind(user.to_n())
+            .bind(provider)
+            .execute(&mut *tx)
+            .await?;
+        for r in rows {
+            sqlx::query(
+                "INSERT INTO streaming_taste_signals
+                    (user_id, provider, kind, rank, external_id, isrc, title, artist,
+                     item_id, method, score, at, refreshed_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(user.to_n())
+            .bind(provider)
+            .bind(&r.kind)
+            .bind(r.rank)
+            .bind(&r.external_id)
+            .bind(&r.isrc)
+            .bind(&r.title)
+            .bind(&r.artist)
+            .bind(r.item_id.map(|i| i.to_n()))
+            .bind(&r.method)
+            .bind(r.score)
+            .bind(r.at.map(|a| a.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)))
+            .bind(&ts)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// A user's taste signals from every linked account, by provider,
+    /// kind and rank.
+    pub async fn taste_signals(&self, user: JfId) -> Result<Vec<TasteRow>> {
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            String,
+            String,
+            i64,
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<f64>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT provider, kind, rank, external_id, isrc, title, artist, item_id, method,
+                    score, at
+               FROM streaming_taste_signals WHERE user_id = ?
+              ORDER BY provider, kind, rank",
+        )
+        .bind(user.to_n())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| TasteRow {
+                provider: r.0,
+                kind: r.1,
+                rank: r.2,
+                external_id: r.3,
+                isrc: r.4,
+                title: r.5,
+                artist: r.6,
+                item_id: r.7.and_then(|s| s.parse().ok()),
+                method: r.8,
+                score: r.9,
+                at: r.10.as_deref().map(parse_time),
+            })
+            .collect())
+    }
+
+    /// When an account's taste signals were last refreshed.
+    pub async fn taste_refreshed_at(
+        &self,
+        user: JfId,
+        provider: &str,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let row: Option<(Option<String>,)> = sqlx::query_as(
+            "SELECT MAX(refreshed_at) FROM streaming_taste_signals
+              WHERE user_id = ? AND provider = ?",
+        )
+        .bind(user.to_n())
+        .bind(provider)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.and_then(|(t,)| t).as_deref().map(parse_time))
+    }
+
+    /// Library artists by name (case-insensitive), for artist signals.
+    pub async fn music_artists_by_name(
+        &self,
+        names: &[String],
+    ) -> Result<std::collections::HashMap<String, JfId>> {
+        let mut out = std::collections::HashMap::new();
+        for chunk in names.chunks(400) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT name, id FROM items WHERE kind = 'MusicArtist'
+                   AND name COLLATE NOCASE IN ({marks})"
+            );
+            let mut q = sqlx::query_as::<_, (String, String)>(&sql);
+            for n in chunk {
+                q = q.bind(n);
+            }
+            for (name, id) in q.fetch_all(&self.pool).await? {
+                if let Ok(id) = id.parse() {
+                    out.entry(name.to_lowercase()).or_insert(id);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
