@@ -10,6 +10,7 @@
 mod activity;
 mod audio_analysis;
 mod auth;
+mod background;
 pub mod backup;
 mod downloads;
 mod dto;

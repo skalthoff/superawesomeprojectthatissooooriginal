@@ -1,6 +1,7 @@
 //! The "Analyze how music sounds" scheduled task: an audio embedding for
-//! every track (see `jf-embed`), computed on the Arc GPU while nobody is
-//! playing anything, for recommendations to find music that sounds alike.
+//! every track (see `jf-embed`), computed on the Arc GPU whenever no stream
+//! is being encoded, for recommendations to find music that sounds alike.
+//! It pauses between tracks while one is.
 //!
 //! Off until `EnableAudioAnalysis: true` is set in the server
 //! configuration. `AudioAnalysisDevice` picks the OpenVINO device (`GPU`
@@ -10,7 +11,6 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use jf_embed::{Embedder, OpenVinoEmbedder};
 use serde_json::Value;
@@ -70,15 +70,9 @@ pub(crate) async fn run(ctx: &Ctx) -> Result<(), String> {
         };
         after = Some(last.id);
         for t in page {
-            // Playback comes first: wait while anyone is listening or
-            // watching.
-            while s.sessions.anyone_playing().await {
-                if ctx.cancelled() {
-                    break 'pages;
-                }
-                tokio::time::sleep(Duration::from_secs(30)).await;
-            }
-            if ctx.cancelled() {
+            // Playback comes first: wait while a stream is being encoded
+            // (music played as is doesn't need the GPU).
+            if !ctx.pause_point().await {
                 break 'pages;
             }
             let secs = t.run_time_ticks.map(|r| r as f64 / 10_000_000.0);

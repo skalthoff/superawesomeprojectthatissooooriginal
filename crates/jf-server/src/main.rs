@@ -272,16 +272,7 @@ async fn serve(config: Config) -> anyhow::Result<bool> {
     // `scan_interval_minutes` unless changed on the dashboard).
     let tasks = state.tasks.spawn_scheduler(state.clone());
 
-    // Rebuilds only when plays or the library changed since the last
-    // build, and not while a library refresh is still changing items.
-    let refreshing = state.refresher.clone();
-    let recommend = state
-        .recommender
-        // Hourly: plays and metadata touch the data almost constantly, and
-        // each rebuild reads every item (several seconds on kenmore).
-        .spawn_periodic(std::time::Duration::from_secs(60 * 60), move || {
-            refreshing.any_running()
-        });
+    // Recommendations are rebuilt by the "Rebuild recommendations" task.
     // Intro and credits detection, after each library refresh.
     let detector = state.config.detect_segments.then(|| {
         jf_segments::detector::Detector::new(
@@ -289,18 +280,13 @@ async fn serve(config: Config) -> anyhow::Result<bool> {
             &state.config.ffmpeg,
             &state.config.cache_dir,
         )
+        .with_turn(state.segments_turn.clone())
         .spawn(state.refresher.subscribe())
     });
 
     // Seek-bar thumbnails, after each library refresh (or when asked).
     let trickplay = state.trickplay.clone().spawn(state.refresher.subscribe());
-    let nightly = state.config.backup.nightly.then(|| {
-        state.backups.clone().spawn_nightly(
-            state.db.clone(),
-            state.config.backup.hour,
-            state.config.backup.keep,
-        )
-    });
+    // Nightly backups are the "Back up the server" task.
     let lifecycle = state.lifecycle.clone();
     let stop = lifecycle.notify.clone();
 
@@ -320,12 +306,8 @@ async fn serve(config: Config) -> anyhow::Result<bool> {
         .await?;
 
     trickplay.abort();
-    if let Some(n) = nightly {
-        n.abort();
-    }
 
     tasks.abort();
-    recommend.abort();
     if let Some(d) = detector {
         d.abort();
     }

@@ -150,7 +150,8 @@ pub struct BackupConfig {
     pub dir: Option<PathBuf>,
     /// Make a database backup every night. Off: only on request.
     pub nightly: bool,
-    /// Hour of the day (0-23, the server's local time) of the nightly one.
+    /// Hour of the day (0-23, the server's local time) the nightly one is
+    /// ready by: it's made in a quiet moment in the eight hours before.
     pub hour: u32,
     /// Nightly backups kept; older ones are deleted. Backups made from the
     /// dashboard are never deleted automatically.

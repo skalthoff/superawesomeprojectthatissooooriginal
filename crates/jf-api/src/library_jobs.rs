@@ -65,7 +65,8 @@ pub async fn run_segment_scan(ctx: &Ctx) -> Result<(), String> {
         return Ok(());
     }
     let detector =
-        jf_segments::detector::Detector::new(s.db.clone(), &s.config.ffmpeg, &s.config.cache_dir);
+        jf_segments::detector::Detector::new(s.db.clone(), &s.config.ffmpeg, &s.config.cache_dir)
+            .with_turn(s.segments_turn.clone());
     let n = detector
         .run_pass_until(|| ctx.cancelled())
         .await
@@ -472,7 +473,8 @@ pub async fn run_audio_normalization(ctx: &Ctx) -> Result<(), String> {
             };
             after = Some(last.id);
             for t in page {
-                if ctx.cancelled() {
+                // Waits while a video plays or a stream is encoded.
+                if !ctx.pause_point().await {
                     return Ok(());
                 }
                 let (key, value) = match measure_track_loudness(&s.config.ffmpeg, &t.path).await {
@@ -709,9 +711,11 @@ fn chapter_image_command(
 /// libraries with `EnableChapterImageExtraction` on.
 pub async fn run_chapter_images(ctx: &Ctx) -> Result<(), String> {
     let s = &ctx.state;
-    let mut after = None;
+    // Resume where a stopped run got to.
+    let mut after: Option<JfId> = ctx.checkpoint().flatten();
     let mut made = 0usize;
     loop {
+        ctx.save_checkpoint(&after).await;
         let page =
             s.db.chapter_image_videos(after, PAGE)
                 .await
@@ -721,7 +725,7 @@ pub async fn run_chapter_images(ctx: &Ctx) -> Result<(), String> {
         };
         after = Some(last.0);
         for (id, path, info) in page {
-            if ctx.cancelled() {
+            if !ctx.pause_point().await {
                 return Ok(());
             }
             let Ok(info) = serde_json::from_value::<jf_core::media::MediaInfo>(info) else {
@@ -863,9 +867,11 @@ pub async fn file_stamp(path: &Path) -> Option<(i64, i64)> {
 /// triggers, as upstream: it reads every such file whole.
 pub async fn run_keyframe_extraction(ctx: &Ctx) -> Result<(), String> {
     let s = &ctx.state;
-    let mut after = None;
+    // Resume where a stopped run got to.
+    let mut after: Option<JfId> = ctx.checkpoint().flatten();
     let (mut found, mut skipped) = (0usize, 0usize);
     loop {
+        ctx.save_checkpoint(&after).await;
         let page =
             s.db.probed_videos(after, PAGE)
                 .await
@@ -875,7 +881,7 @@ pub async fn run_keyframe_extraction(ctx: &Ctx) -> Result<(), String> {
         };
         after = Some(last.0);
         for (_, path, info) in page {
-            if ctx.cancelled() {
+            if !ctx.pause_point().await {
                 return Ok(());
             }
             let Ok(info) = serde_json::from_value::<jf_core::media::MediaInfo>(info) else {
@@ -908,7 +914,14 @@ pub async fn run_keyframe_extraction(ctx: &Ctx) -> Result<(), String> {
             }
             #[allow(clippy::cast_precision_loss)]
             let duration = info.run_time_ticks.map(|t| t as f64 / 10_000_000.0);
-            if let Some(times) = probe_keyframes(s, &path, video.index, duration).await {
+            // A whole file is read: give way part way if a video starts.
+            let Some(probed) = ctx
+                .unless_preempted(probe_keyframes(s, &path, video.index, duration))
+                .await
+            else {
+                continue;
+            };
+            if let Some(times) = probed {
                 s.db.store_keyframes(&path, size, mtime, &times)
                     .await
                     .map_err(|e| e.to_string())?;

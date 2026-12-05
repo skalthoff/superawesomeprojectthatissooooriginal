@@ -3,6 +3,7 @@
 //! This crate has no I/O beyond reading the config file. Everything else
 //! (database, HTTP, media tools) depends on it, never the other way round.
 
+pub mod background;
 pub mod config;
 pub mod id;
 pub mod item;

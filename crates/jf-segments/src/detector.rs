@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use jf_core::background::Turn;
 use jf_core::media::MediaInfo;
 use jf_db::Db;
 use tokio::sync::broadcast;
@@ -22,6 +23,8 @@ pub struct Detector {
     db: Db,
     fp: Fingerprinter,
     settings: Settings,
+    /// When it may use the CPU and the disks.
+    turn: Turn,
 }
 
 impl Detector {
@@ -31,7 +34,15 @@ impl Detector {
             db,
             fp: Fingerprinter::new(ffmpeg, Some(cache_dir)),
             settings: Settings::default(),
+            turn: Turn::always(),
         }
+    }
+
+    /// Take turns with playback through `turn` (by default it never waits).
+    #[must_use]
+    pub fn with_turn(mut self, turn: Turn) -> Self {
+        self.turn = turn;
+        self
     }
 
     /// Analyse every season that needs it, one at a time. Returns how many
@@ -51,6 +62,13 @@ impl Detector {
     pub async fn run_pass_until(&self, stop: impl Fn() -> bool) -> Result<usize, jf_db::DbError> {
         static PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _one_at_a_time = PASS.lock().await;
+        let r = self.pass(stop).await;
+        // Let other background work have the machine between passes.
+        self.turn.release();
+        r
+    }
+
+    async fn pass(&self, stop: impl Fn() -> bool) -> Result<usize, jf_db::DbError> {
         let mut done = 0;
         let mut seen = std::collections::HashSet::new();
         loop {
@@ -60,10 +78,27 @@ impl Detector {
                 return Ok(done);
             }
             for season in fresh {
-                if stop() {
-                    return Ok(done);
+                // Playback first: wait while it needs the machine.
+                loop {
+                    if stop() {
+                        return Ok(done);
+                    }
+                    if self.turn.blocker().is_none() && self.turn.try_lane() {
+                        break;
+                    }
+                    tokio::select! {
+                        () = self.turn.wait() => {}
+                        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
                 }
-                self.analyze(season).await?;
+                tokio::select! {
+                    r = self.analyze(season) => r?,
+                    () = self.turn.lost() => {
+                        // Dropped part way; analysed again later.
+                        seen.remove(&season);
+                        continue;
+                    }
+                }
                 done += 1;
             }
         }
