@@ -65,7 +65,7 @@ pub use remote::{RemoteMode, RemoteStatus, RemoteTarget};
 pub use segments::SegmentCandidate;
 pub use sessions::{NewSession, Session};
 pub use settings::ServerSettings;
-pub use streaming::{StreamingAccount, StreamingLinkRequest};
+pub use streaming::{AudioMatchRow, StoredMatch, StreamingAccount, StreamingLinkRequest};
 pub use trickplay::{TrickplayCandidate, TrickplayInfo, TrickplayScope};
 pub use user_data::{
     EpisodeCounts, MAX_RESUME_PCT, MIN_RESUME_DURATION_SECONDS, MIN_RESUME_PCT, PlaybackStop,

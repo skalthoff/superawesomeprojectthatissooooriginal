@@ -10,6 +10,7 @@
 //! most 5 allow-listed users per app, and a sign-in lasts 6 months before
 //! the user has to link again.
 
+pub mod matcher;
 pub mod oauth;
 pub mod provider;
 
@@ -79,6 +80,10 @@ struct Inner {
     apps: HashMap<Provider, App>,
     public_url: Option<String>,
     share_url: Option<String>,
+    /// MusicBrainz `/ws/2` root for ISRC lookups; `None` turns them off.
+    musicbrainz: Option<String>,
+    /// When the last MusicBrainz request went out (1 per second).
+    mb_last: tokio::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl Streaming {
@@ -119,6 +124,8 @@ impl Streaming {
                 apps,
                 public_url: cfg.public_url.clone().map(trim_url),
                 share_url: cfg.share_url.clone().map(trim_url),
+                musicbrainz: Some(MUSICBRAINZ.to_owned()),
+                mb_last: tokio::sync::Mutex::new(None),
             }),
         }
     }
@@ -126,19 +133,200 @@ impl Streaming {
     /// Point a service at other endpoints (tests).
     #[must_use]
     pub fn with_endpoints(self, p: Provider, endpoints: Endpoints) -> Self {
-        let mut inner = Arc::try_unwrap(self.inner).unwrap_or_else(|a| Inner {
-            db: a.db.clone(),
-            http: a.http.clone(),
-            apps: a.apps.clone(),
-            public_url: a.public_url.clone(),
-            share_url: a.share_url.clone(),
-        });
+        let mut inner = self.into_inner();
         if let Some(app) = inner.apps.get_mut(&p) {
             app.endpoints = endpoints;
         }
         Self {
             inner: Arc::new(inner),
         }
+    }
+
+    /// Where ISRCs are looked up on MusicBrainz (a mirror's `/ws/2`), or
+    /// `None` to only match on what the library has.
+    #[must_use]
+    pub fn with_musicbrainz(self, url: Option<String>) -> Self {
+        let mut inner = self.into_inner();
+        inner.musicbrainz = url.map(trim_url);
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    fn into_inner(self) -> Inner {
+        Arc::try_unwrap(self.inner).unwrap_or_else(|a| Inner {
+            db: a.db.clone(),
+            http: a.http.clone(),
+            apps: a.apps.clone(),
+            public_url: a.public_url.clone(),
+            share_url: a.share_url.clone(),
+            musicbrainz: a.musicbrainz.clone(),
+            mb_last: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    /// The library, indexed for matching. Read once per sync run.
+    pub async fn library_index(&self) -> Result<matcher::LibraryIndex> {
+        Ok(matcher::LibraryIndex::new(
+            self.inner.db.audio_match_rows().await?,
+        ))
+    }
+
+    /// Match service tracks to library tracks, reusing stored results.
+    /// Manual picks and earlier matches stand; misses are tried again
+    /// (the library may have grown). Every result is stored. Returns one
+    /// entry per input track, in order.
+    pub async fn match_tracks(
+        &self,
+        p: Provider,
+        index: &matcher::LibraryIndex,
+        tracks: &[matcher::ExternalTrack],
+    ) -> Result<Vec<Option<matcher::Match>>> {
+        let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+        let known: HashMap<String, jf_db::StoredMatch> = self
+            .inner
+            .db
+            .streaming_matches(p.key(), &ids)
+            .await?
+            .into_iter()
+            .map(|m| (m.external_id.clone(), m))
+            .collect();
+        let mut out = Vec::with_capacity(tracks.len());
+        for t in tracks {
+            // Pinned by hand to "not in the library".
+            if known
+                .get(&t.id)
+                .is_some_and(|k| k.manual && k.item_id.is_none())
+            {
+                out.push(None);
+                continue;
+            }
+            if let Some(k) = known.get(&t.id)
+                && let Some(item) = k.item_id
+            {
+                #[allow(clippy::cast_possible_truncation)]
+                out.push(Some(matcher::Match {
+                    item,
+                    method: method_of(k.method.as_deref()),
+                    score: k.score.unwrap_or(1.0) as f32,
+                }));
+                continue;
+            }
+            let m = self.match_one(index, t).await;
+            self.inner
+                .db
+                .save_streaming_match(&jf_db::StoredMatch {
+                    provider: p.key().to_owned(),
+                    external_id: t.id.clone(),
+                    item_id: m.map(|m| m.item),
+                    method: m.map(|m| m.method.key().to_owned()),
+                    score: m.map(|m| f64::from(m.score)),
+                    isrc: t.isrc.clone(),
+                    title: t.title.clone(),
+                    artist: t.artists.join(", "),
+                    album: t.album.clone(),
+                    duration_ms: t.duration_ms,
+                    manual: false,
+                })
+                .await?;
+            out.push(m);
+        }
+        Ok(out)
+    }
+
+    /// Pin a service track to a library track (or to nothing), by hand.
+    /// The matcher never changes it afterwards.
+    pub async fn set_match(
+        &self,
+        p: Provider,
+        track: &matcher::ExternalTrack,
+        item: Option<JfId>,
+    ) -> Result<()> {
+        self.inner
+            .db
+            .save_streaming_match(&jf_db::StoredMatch {
+                provider: p.key().to_owned(),
+                external_id: track.id.clone(),
+                item_id: item,
+                method: Some(matcher::Method::Manual.key().to_owned()),
+                score: Some(1.0),
+                isrc: track.isrc.clone(),
+                title: track.title.clone(),
+                artist: track.artists.join(", "),
+                album: track.album.clone(),
+                duration_ms: track.duration_ms,
+                manual: true,
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn match_one(
+        &self,
+        index: &matcher::LibraryIndex,
+        t: &matcher::ExternalTrack,
+    ) -> Option<matcher::Match> {
+        if let Some(isrc) = &t.isrc {
+            if let Some(m) = index.by_isrc(isrc) {
+                return Some(m);
+            }
+            match self.recordings_for(isrc).await {
+                Ok(recs) => {
+                    if let Some(m) = index.by_recordings(&recs) {
+                        return Some(m);
+                    }
+                }
+                Err(e) => tracing::debug!(isrc, error = %e, "MusicBrainz ISRC lookup"),
+            }
+        }
+        index.fuzzy(t)
+    }
+
+    /// MusicBrainz recordings for an ISRC: cached, else looked up (one
+    /// request a second, as MusicBrainz asks).
+    async fn recordings_for(&self, isrc: &str) -> Result<Vec<String>> {
+        if let Some(r) = self.inner.db.isrc_recordings(isrc).await? {
+            return Ok(r);
+        }
+        let Some(base) = &self.inner.musicbrainz else {
+            return Ok(Vec::new());
+        };
+        {
+            let mut last = self.inner.mb_last.lock().await;
+            if let Some(t) = *last {
+                let wait = std::time::Duration::from_millis(1100).saturating_sub(t.elapsed());
+                tokio::time::sleep(wait).await;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        let resp = self
+            .inner
+            .http
+            .get(format!("{base}/isrc/{isrc}?fmt=json"))
+            .header(reqwest::header::USER_AGENT, MB_USER_AGENT)
+            .send()
+            .await?;
+        let recs = if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            Vec::new()
+        } else if resp.status().is_success() {
+            let v: Value = resp.json().await?;
+            v["recordings"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            // Busy or down: try again next time, don't cache.
+            return Err(StreamingError::Service(format!(
+                "MusicBrainz {}",
+                resp.status()
+            )));
+        };
+        self.inner.db.save_isrc_recordings(isrc, &recs).await?;
+        Ok(recs)
     }
 
     /// The service has an app set up.
@@ -479,6 +667,22 @@ impl Streaming {
 pub fn relink_by(account: &StreamingAccount) -> Option<DateTime<Utc>> {
     (account.provider == Provider::Spotify.key())
         .then(|| account.linked_at + Duration::days(SPOTIFY_SIGN_IN_DAYS))
+}
+
+const MUSICBRAINZ: &str = "https://musicbrainz.org/ws/2";
+const MB_USER_AGENT: &str = concat!(
+    "jellyfin-rs/",
+    env!("CARGO_PKG_VERSION"),
+    " ( https://github.com/skalthoff/superawesomeprojectthatissooooriginal )"
+);
+
+fn method_of(s: Option<&str>) -> matcher::Method {
+    match s {
+        Some("isrc") => matcher::Method::Isrc,
+        Some("mbid") => matcher::Method::MusicBrainz,
+        Some("manual") => matcher::Method::Manual,
+        _ => matcher::Method::Fuzzy,
+    }
 }
 
 fn profile_path(p: Provider) -> &'static str {

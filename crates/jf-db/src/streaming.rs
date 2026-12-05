@@ -235,3 +235,200 @@ impl Db {
         Ok(r.rows_affected() > 0)
     }
 }
+
+/// A library track as the matcher sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioMatchRow {
+    pub id: JfId,
+    pub title: String,
+    pub artists: Vec<String>,
+    pub album: Option<String>,
+    pub run_time_ticks: Option<i64>,
+    pub isrc: Option<String>,
+    pub mb_recording: Option<String>,
+}
+
+/// A stored match (or miss) for a service track.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredMatch {
+    pub provider: String,
+    pub external_id: String,
+    pub item_id: Option<JfId>,
+    pub method: Option<String>,
+    pub score: Option<f64>,
+    pub isrc: Option<String>,
+    pub title: String,
+    pub artist: String,
+    pub album: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub manual: bool,
+}
+
+type MatchRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<f64>,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    Option<i64>,
+    bool,
+);
+
+fn stored(r: MatchRow) -> StoredMatch {
+    StoredMatch {
+        provider: r.0,
+        external_id: r.1,
+        item_id: r.2.and_then(|s| s.parse().ok()),
+        method: r.3,
+        score: r.4,
+        isrc: r.5,
+        title: r.6,
+        artist: r.7,
+        album: r.8,
+        duration_ms: r.9,
+        manual: r.10,
+    }
+}
+
+const MATCH_COLS: &str = "provider, external_id, item_id, method, score, isrc, title, artist, \
+     album, duration_ms, manual";
+
+impl Db {
+    /// Every audio track with what matching needs. About 160k rows on a
+    /// big library; read once per sync run.
+    pub async fn audio_match_rows(&self) -> Result<Vec<AudioMatchRow>> {
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT i.id, i.name, json_extract(i.metadata, '$.Artists'),
+                    json_extract(i.metadata, '$.Album'), i.run_time_ticks,
+                    (SELECT value FROM item_external_ids e
+                      WHERE e.item_id = i.id AND e.provider = 'Isrc'),
+                    (SELECT value FROM item_external_ids e
+                      WHERE e.item_id = i.id AND e.provider = 'MusicBrainzRecording')
+               FROM items i WHERE i.kind = 'Audio'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, title, artists, album, ticks, isrc, mb)| {
+                Some(AudioMatchRow {
+                    id: id.parse().ok()?,
+                    title,
+                    artists: artists
+                        .and_then(|a| serde_json::from_str(&a).ok())
+                        .unwrap_or_default(),
+                    album,
+                    run_time_ticks: ticks,
+                    isrc,
+                    mb_recording: mb,
+                })
+            })
+            .collect())
+    }
+
+    /// Stored matches for service tracks, by external id.
+    pub async fn streaming_matches(
+        &self,
+        provider: &str,
+        external_ids: &[String],
+    ) -> Result<Vec<StoredMatch>> {
+        let mut out = Vec::new();
+        for chunk in external_ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT {MATCH_COLS} FROM streaming_matches
+                  WHERE provider = ? AND external_id IN ({marks})"
+            );
+            let mut q = sqlx::query_as::<_, MatchRow>(&sql).bind(provider);
+            for id in chunk {
+                q = q.bind(id);
+            }
+            out.extend(q.fetch_all(&self.pool).await?.into_iter().map(stored));
+        }
+        Ok(out)
+    }
+
+    /// Store a match result. A manual pick already stored is kept unless
+    /// this one is manual too.
+    pub async fn save_streaming_match(&self, m: &StoredMatch) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO streaming_matches
+                (provider, external_id, item_id, method, score, isrc, title, artist,
+                 album, duration_ms, manual, matched_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (provider, external_id) DO UPDATE SET
+                item_id = excluded.item_id, method = excluded.method,
+                score = excluded.score, isrc = excluded.isrc, title = excluded.title,
+                artist = excluded.artist, album = excluded.album,
+                duration_ms = excluded.duration_ms, manual = excluded.manual,
+                matched_at = excluded.matched_at
+             WHERE streaming_matches.manual = 0 OR excluded.manual = 1",
+        )
+        .bind(&m.provider)
+        .bind(&m.external_id)
+        .bind(m.item_id.map(|i| i.to_n()))
+        .bind(&m.method)
+        .bind(m.score)
+        .bind(&m.isrc)
+        .bind(&m.title)
+        .bind(&m.artist)
+        .bind(&m.album)
+        .bind(m.duration_ms)
+        .bind(m.manual)
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Service tracks that were not found, newest first (to retry after
+    /// scans, and for the "missing" lists).
+    pub async fn unmatched_streaming_tracks(&self, provider: &str) -> Result<Vec<StoredMatch>> {
+        let rows: Vec<MatchRow> = sqlx::query_as(&format!(
+            "SELECT {MATCH_COLS} FROM streaming_matches
+              WHERE provider = ? AND item_id IS NULL ORDER BY matched_at DESC"
+        ))
+        .bind(provider)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(stored).collect())
+    }
+
+    /// MusicBrainz recording ids known for an ISRC: `None` when never
+    /// looked up.
+    pub async fn isrc_recordings(&self, isrc: &str) -> Result<Option<Vec<String>>> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT recordings FROM isrc_recordings WHERE isrc = ?")
+                .bind(isrc)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(r,)| serde_json::from_str(&r).unwrap_or_default()))
+    }
+
+    pub async fn save_isrc_recordings(&self, isrc: &str, recordings: &[String]) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO isrc_recordings (isrc, recordings, fetched_at) VALUES (?, ?, ?)
+             ON CONFLICT (isrc) DO UPDATE SET recordings = excluded.recordings,
+                fetched_at = excluded.fetched_at",
+        )
+        .bind(isrc)
+        .bind(serde_json::to_string(recordings).unwrap_or_else(|_| "[]".into()))
+        .bind(now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
