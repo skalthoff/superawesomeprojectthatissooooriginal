@@ -9,13 +9,34 @@ name: Pick runner
 #     "Administration: read" on this repository) and no self-hosted runner
 #     with the jellyfin-rs label is online.
 # Without that secret, jobs wait for a self-hosted runner to come back.
+#
+# It also says whether the change touches anything the caller's job cares
+# about (`run`), so a PR that only edits docs doesn't occupy a runner. The
+# caller gates its job with `if: needs.runner.outputs.run == 'true'`: a job
+# skipped that way still satisfies a required check, unlike a workflow
+# skipped by an `on: paths` filter, which would leave the check pending.
+# A file is relevant when it matches `paths` and not `ignore` (both extended
+# regexes); a renamed file counts under its old path too. Tags, manual runs, new branches, very large diffs and API errors
+# always run.
 
 on:
   workflow_call:
+    inputs:
+      paths:
+        description: Regex of files the job cares about
+        type: string
+        default: "."
+      ignore:
+        description: Regex of files the job never needs to run for
+        type: string
+        default: "^$"
     outputs:
       labels:
         description: JSON for runs-on
         value: ${{ jobs.pick.outputs.labels }}
+      run:
+        description: "'true' when the change touches a relevant file"
+        value: ${{ jobs.pick.outputs.run }}
 
 jobs:
   pick:
@@ -23,6 +44,7 @@ jobs:
     timeout-minutes: 2
     outputs:
       labels: ${{ steps.pick.outputs.labels }}
+      run: ${{ steps.changes.outputs.run }}
     steps:
       - id: pick
         env:
@@ -47,3 +69,36 @@ jobs:
           fi
           echo "labels=$pick" >> "$GITHUB_OUTPUT"
           echo "Running on $pick: $why" | tee -a "$GITHUB_STEP_SUMMARY"
+      - id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          REF: ${{ github.ref }}
+          PATHS: ${{ inputs.paths }}
+          IGNORE: ${{ inputs.ignore }}
+        run: |
+          files=""
+          case "$EVENT" in
+            pull_request)
+              files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" \
+                --jq 'if length < 100 then .[] | .filename, (.previous_filename // empty) else error("too many") end' 2>/dev/null) || files="" ;;
+            push)
+              if [[ "$REF" == refs/heads/* && -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]]; then
+                files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" \
+                  --jq 'if (.files | length) < 300 then .files[] | .filename, (.previous_filename // empty) else error("too many") end' 2>/dev/null) || files=""
+              fi ;;
+          esac
+          if [ -z "$files" ]; then
+            run=true; why="no file list for this $EVENT, running"
+          else
+            relevant=$(grep -E -- "$PATHS" <<< "$files" | grep -Ev -- "$IGNORE" || true)
+            if [ -n "$relevant" ]; then
+              run=true; why="relevant changes: $(head -3 <<< "$relevant" | paste -sd ' ')"
+            else
+              run=false; why="no relevant changes, skipping"
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "Run: $run ($why)" | tee -a "$GITHUB_STEP_SUMMARY"

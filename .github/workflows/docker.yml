@@ -31,9 +31,17 @@ jobs:
   runner:
     uses: ./.github/workflows/pick-runner.yml
     secrets: inherit
+    with:
+      # Files that never reach the image or its smoke test. jf-compat is a
+      # workspace member but not a dependency of jellyfin-rs; ci/ is the CI
+      # toolchain image.
+      ignore: '\.md$|^LICENSE$|^\.gitignore$|^tools/|^crates/jf-compat/|^ci/|^\.github/workflows/(ci|compat)\.yml$'
 
   image:
     needs: runner
+    # Pushes to main and tags always build and publish; PRs skip when
+    # nothing that reaches the image changed.
+    if: needs.runner.outputs.run == 'true' || github.event_name != 'pull_request'
     # The hosted fallback is ubuntu-24.04: a binary built there must not
     # need a newer glibc than the image's Debian trixie (2.41). The
     # self-hosted path compiles inside the Debian build stage instead.
