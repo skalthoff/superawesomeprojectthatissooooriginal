@@ -8,6 +8,7 @@
 //! - `DELETE /streaming/{provider}/link` unlink
 //! - `GET /streaming/callback/{provider}` where the service sends people
 //!   back; finishes linking and returns to the page
+//! - `POST /streaming/{provider}/sync` sync this user's likes now
 //! - `GET /streaming/status` admin: services, redirect URLs, linked users
 
 use axum::extract::{Path, Query, State};
@@ -32,6 +33,7 @@ pub fn router() -> Router<AppState> {
         .route("/streaming/providers", get(providers))
         .route("/streaming/status", get(status))
         .route("/streaming/{provider}/link", post(link).delete(unlink))
+        .route("/streaming/{provider}/sync", post(sync))
         .route("/streaming/callback/{provider}", get(callback))
 }
 
@@ -45,6 +47,9 @@ fn api_error(e: StreamingError) -> ApiError {
         StreamingError::NotConfigured(_) | StreamingError::NotLinked(_) => ApiError::NotFound,
         StreamingError::BadState => ApiError::BadRequest(e.to_string()),
         StreamingError::RateLimited { .. } => ApiError::TooManyRequests,
+        StreamingError::Relink(p) => {
+            ApiError::BadRequest(format!("{} needs to be linked again", p.display_name()))
+        }
         StreamingError::Db(d) => ApiError::Db(d),
         other => ApiError::Internal(other.to_string()),
     }
@@ -110,6 +115,23 @@ async fn unlink(
     let user = auth.user_id().ok_or(ApiError::Forbidden)?;
     state.streaming.unlink(user, p).await.map_err(api_error)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Sync the caller's likes with one service now.
+async fn sync(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    auth: Authed,
+) -> ApiResult<Json<Value>> {
+    let p = provider(&name)?;
+    let user = auth.user_id().ok_or(ApiError::Forbidden)?;
+    let index = state.streaming.library_index().await.map_err(api_error)?;
+    let report = state
+        .streaming
+        .sync_favourites(user, p, &index)
+        .await
+        .map_err(api_error)?;
+    Ok(Json(serde_json::to_value(report).unwrap_or_default()))
 }
 
 #[derive(Deserialize)]

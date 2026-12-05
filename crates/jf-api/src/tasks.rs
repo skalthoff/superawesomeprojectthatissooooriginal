@@ -469,6 +469,14 @@ pub static TASKS: &[TaskDef] = &[
         after: &[],
     },
     TaskDef {
+        key: "SyncStreamingLikes",
+        id_seed: "JellyfinRsStreamingLikesTask",
+        name: "Sync Spotify and Tidal likes",
+        description: "Keeps each linked account's Spotify Liked Songs and Tidal collection in step with Jellyfin favourites, both ways.",
+        category: LIBRARY,
+        defaults: |_| vec![Trigger::every(Duration::from_secs(3600))],
+    },
+    TaskDef {
         key: "AnalyzeAudio",
         id_seed: "JellyfinRsAudioAnalysisTask",
         name: "Analyze how music sounds",
@@ -1357,6 +1365,7 @@ async fn run_task(key: &str, ctx: &Ctx, forced: bool) -> Result<(), String> {
             Ok(())
         }
         "RefreshListenBrainz" => crate::listenbrainz::run(ctx).await,
+        "SyncStreamingLikes" => crate::streaming_sync::run(ctx).await,
         "DeleteTranscodeFiles" => {
             // Transcoded segments are a deliberate cache (fast restarts and
             // seeks); keep it to its size budget rather than emptying it.
