@@ -574,11 +574,15 @@ fn audio_transcode_url(
             }
         }
     }
+    // The streaming limit decides direct play; the music transcoding
+    // bitrate only sets the encode's.
     let max_bitrate = ask
         .request
         .max_streaming_bitrate
-        .or(profile.music_streaming_transcoding_bitrate)
         .or(profile.max_streaming_bitrate);
+    let encode_bitrate = profile
+        .music_streaming_transcoding_bitrate
+        .filter(|b| *b > 0);
     let codec = if target.audio_codec.is_empty() {
         target.container.clone()
     } else {
@@ -595,6 +599,7 @@ fn audio_transcode_url(
         audio_codec: Some(codec.clone()),
         transcoding_container: Some(target.container.clone()),
         max_streaming_bitrate: max_bitrate,
+        audio_bitrate: encode_bitrate,
         max_channels: ask.request.max_audio_channels,
         ..Default::default()
     };
@@ -617,6 +622,9 @@ fn audio_transcode_url(
     }
     if let Some(b) = max_bitrate {
         url.push_str(&format!("&MaxStreamingBitrate={b}"));
+    }
+    if let Some(b) = encode_bitrate {
+        url.push_str(&format!("&AudioBitRate={b}"));
     }
     if let Some(c) = ask.request.max_audio_channels {
         url.push_str(&format!("&MaxAudioChannels={c}"));

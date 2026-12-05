@@ -595,6 +595,10 @@ async fn universal_audio_direct_and_transcoded() {
         .unwrap()
         .push(json!({"Container": "flac", "Type": "Audio"}));
     orig["DeviceProfile"]["MaxStreamingBitrate"] = json!(140_000_000);
+    // Jellify's profile also names a 320k music transcoding bitrate: that
+    // sets the encode, not whether FLAC plays.
+    orig["DeviceProfile"]["MusicStreamingTranscodingBitrate"] = json!(320_000);
+    orig.as_object_mut().unwrap().remove("MaxStreamingBitrate");
     let (_, b, _) = h
         .raw("POST", &format!("/Items/{flac}/PlaybackInfo"), Some(orig))
         .await;
